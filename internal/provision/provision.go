@@ -3,12 +3,9 @@ package provision
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -20,6 +17,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
@@ -301,36 +299,5 @@ func (p *Provisioner) Deploy(ctx context.Context, job dbq.Job, progress func(int
 	return nil
 }
 
-// TreeHash resume o conteudo de uma pasta: SHA-256 de (caminho relativo, SHA-256 do arquivo) em ordem.
-func TreeHash(dir string) (string, error) {
-	var files []string
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			rel, _ := filepath.Rel(dir, path)
-			files = append(files, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	slices.Sort(files)
-	h := sha256.New()
-	for _, rel := range files {
-		f, err := os.Open(filepath.Join(dir, filepath.FromSlash(rel)))
-		if err != nil {
-			return "", err
-		}
-		fh := sha256.New()
-		_, err = io.Copy(fh, f)
-		_ = f.Close()
-		if err != nil {
-			return "", err
-		}
-		fmt.Fprintf(h, "%s\x00%x\n", strings.ToLower(rel), fh.Sum(nil))
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
+// TreeHash e o hash de conteudo de uma pasta (usado para detectar mudancas no template de missao).
+func TreeHash(dir string) (string, error) { return depot.TreeHash(dir) }

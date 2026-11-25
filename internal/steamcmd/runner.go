@@ -20,6 +20,7 @@ const (
 	FailTimeout      = "timeout"       // transitorio
 	FailNoConnection = "no_connection" // transitorio
 	FailSteamGuard   = "steam_guard_required"
+	FailAuthRequired = "auth_required" // sem sessao em cache: o SteamCMD pede a senha
 	FailLogin        = "login_failed"
 	FailNoSubscribe  = "no_subscription" // a conta nao possui o app
 	FailDiskSpace    = "disk_space"
@@ -50,6 +51,7 @@ var (
 		transient bool
 	}{
 		{FailSteamGuard, regexp.MustCompile(`(?i)steam guard|two-factor|Invalid Login Auth Code|need two-factor`), false},
+		{FailAuthRequired, regexp.MustCompile(`(?i)^password:|cached credentials not found|No cached credentials`), false},
 		{FailLogin, regexp.MustCompile(`(?i)login failure|invalid password|FAILED login|rate limit exceeded`), false},
 		{FailNoSubscribe, regexp.MustCompile(`(?i)no subscription|not owned`), false},
 		{FailDiskSpace, regexp.MustCompile(`(?i)not enough disk space|disk write failure`), false},
@@ -96,6 +98,14 @@ func AppInfoArgs(appID string) []string {
 type Result struct {
 	Output   string
 	Attempts int
+}
+
+// RunOnce executa uma unica vez (sem retentativas), respeitando a mesma trava de Run.
+func (r *Runner) RunOnce(ctx context.Context, args []string, onLine func(Line)) (Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out, err := r.once(ctx, args, onLine)
+	return Result{Output: out, Attempts: 1}, err
 }
 
 // Run executa com retentativas para falhas transitorias. onLine recebe cada linha (pode ser nil).
@@ -196,12 +206,12 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line)) (st
 			pending = pending[i+1:]
 		}
 		if fail == nil && len(pending) > 0 {
-			if f := classify(string(pending)); f != nil && f.Code == FailSteamGuard {
+			if f := classify(strings.TrimSpace(string(pending))); f != nil && isPrompt(f.Code) {
 				handle(string(pending))
 				pending = nil
 			}
 		}
-		if fail != nil && fail.Code == FailSteamGuard {
+		if fail != nil && isPrompt(fail.Code) {
 			_ = cmd.Process.Kill()
 			break
 		}
@@ -249,4 +259,22 @@ func exitCode(err error) int {
 		return ee.ExitCode()
 	}
 	return 0
+}
+
+// isPrompt: o SteamCMD fica esperando entrada no stdin; o processo e encerrado na hora.
+func isPrompt(code string) bool { return code == FailSteamGuard || code == FailAuthRequired }
+
+// WorkshopDownloadArgs baixa um item no cache (spec §4.3). Usa a sessao em cache do usuario.
+func WorkshopDownloadArgs(cacheDir, user, workshopID string) []string {
+	return []string{"+force_install_dir", cacheDir, "+login", user, "+workshop_download_item", "221100", workshopID, "validate", "+quit"}
+}
+
+// LoginArgs faz login interativo (ord steam auth). A senha so existe em memoria e na linha de
+// comando do processo do SteamCMD durante o login; nunca vai para log, auditoria ou payload.
+func LoginArgs(user, password, guardCode string) []string {
+	a := []string{"+login", user, password}
+	if guardCode != "" {
+		a = append(a, guardCode)
+	}
+	return append(a, "+quit")
 }

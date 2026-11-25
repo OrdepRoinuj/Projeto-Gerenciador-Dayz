@@ -1,0 +1,84 @@
+-- name: UpsertSteamMod :exec
+INSERT INTO mods (workshop_id, name, source, remote_updated_at, remote_status, last_checked_at)
+VALUES (?, ?, 'steam', ?, ?, ?)
+ON CONFLICT (workshop_id) DO UPDATE SET
+    name = excluded.name,
+    remote_updated_at = MAX(mods.remote_updated_at, excluded.remote_updated_at),
+    remote_status = excluded.remote_status,
+    last_checked_at = excluded.last_checked_at;
+
+-- name: UpsertLocalMod :exec
+INSERT INTO mods (workshop_id, name, source, local_source_path)
+VALUES (?, ?, 'local', ?)
+ON CONFLICT (workshop_id) DO UPDATE SET name = excluded.name, local_source_path = excluded.local_source_path;
+
+-- name: GetMod :one
+SELECT workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at
+FROM mods WHERE workshop_id = ?;
+
+-- name: BumpRemoteUpdated :exec
+UPDATE mods SET remote_updated_at = MAX(remote_updated_at, CAST(sqlc.arg(new_updated_at) AS INTEGER)) WHERE workshop_id = sqlc.arg(workshop_id);
+
+-- name: InsertModVersion :exec
+INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, bikeys_json, installed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (workshop_id, version) DO NOTHING;
+
+-- name: GetModVersion :one
+SELECT workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at
+FROM mod_versions WHERE workshop_id = ? AND version = ?;
+
+-- name: LatestReadyVersion :one
+SELECT version FROM mod_versions
+WHERE workshop_id = ? AND status = 'ready'
+ORDER BY installed_at DESC, version DESC
+LIMIT 1;
+
+-- name: ListModVersions :many
+SELECT workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at
+FROM mod_versions WHERE workshop_id = ? ORDER BY installed_at DESC, version DESC;
+
+-- name: NextLoadOrder :one
+SELECT CAST(COALESCE(MAX(load_order), 0) + 1 AS INTEGER) AS next_order
+FROM instance_mods WHERE instance_id = ? AND mod_type = ?;
+
+-- name: InsertInstanceMod :exec
+INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version)
+VALUES (?, ?, ?, ?, ?, ?);
+
+-- name: DeleteInstanceMod :execrows
+DELETE FROM instance_mods WHERE instance_id = ? AND workshop_id = ?;
+
+-- name: NegateLoadOrders :exec
+UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ? AND mod_type = ?;
+
+-- name: SetLoadOrder :execrows
+UPDATE instance_mods SET load_order = ? WHERE instance_id = ? AND workshop_id = ? AND mod_type = ?;
+
+-- name: ModsOfType :many
+SELECT workshop_id FROM instance_mods WHERE instance_id = ? AND mod_type = ? ORDER BY load_order;
+
+-- name: SetPinnedVersion :execrows
+UPDATE instance_mods SET pinned_version = ? WHERE instance_id = ? AND workshop_id = ?;
+
+-- name: SetActiveVersion :exec
+UPDATE instance_mods SET active_version = ? WHERE instance_id = ? AND workshop_id = ?;
+
+-- name: ActivateFirstVersion :exec
+UPDATE instance_mods SET active_version = ? WHERE workshop_id = ? AND active_version IS NULL;
+
+-- name: GetInstanceMod :one
+SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
+FROM instance_mods WHERE instance_id = ? AND workshop_id = ?;
+
+-- name: PendingModDownload :one
+SELECT id FROM jobs
+WHERE job_type = 'download_mod' AND status IN ('queued', 'running') AND payload_json = ?
+LIMIT 1;
+
+-- name: MarkConfigPending :exec
+UPDATE instances SET config_pending_restart = 1, updated_at = ?
+WHERE id = ? AND status NOT IN ('stopped', 'crashed', 'crash_loop');
+
+-- name: ClearConfigPending :exec
+UPDATE instances SET config_pending_restart = 0 WHERE id = ?;

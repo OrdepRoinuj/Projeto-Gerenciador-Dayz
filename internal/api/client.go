@@ -164,3 +164,63 @@ func (c *Client) CancelJob(ctx context.Context, id string) (Job, error) {
 	var out Job
 	return out, c.do(ctx, http.MethodPost, "/v1/jobs/"+id+"/cancel", nil, &out)
 }
+
+// AddMod e o corpo de POST /v1/instances/{id}/mods.
+type AddMod struct {
+	Ref   string `json:"ref"`
+	Type  string `json:"type"`
+	Order int    `json:"order,omitempty"`
+	Keys  *bool  `json:"keys,omitempty"`
+}
+
+// AddedMod e a resposta.
+type AddedMod struct {
+	WorkshopID    string  `json:"workshop_id"`
+	Name          string  `json:"name"`
+	ActiveVersion *string `json:"active_version"`
+	JobID         string  `json:"job_id,omitempty"`
+}
+
+func (c *Client) AddMod(ctx context.Context, instance string, req AddMod) (AddedMod, error) {
+	var out AddedMod
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+instance+"/mods", req, &out)
+}
+
+func (c *Client) RemoveMod(ctx context.Context, instance, mod string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/instances/"+instance+"/mods/"+mod, nil, nil)
+}
+
+func (c *Client) ReorderMods(ctx context.Context, instance string, req ReorderRequest) (Instance, error) {
+	var out Instance
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+instance+"/mods/reorder", req, &out)
+}
+
+func (c *Client) PinMod(ctx context.Context, instance, mod, version string) (string, error) {
+	var out PinRequest
+	return out.Version, c.do(ctx, http.MethodPost, "/v1/instances/"+instance+"/mods/"+mod+"/pin", PinRequest{Version: version}, &out)
+}
+
+func (c *Client) UnpinMod(ctx context.Context, instance, mod string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/instances/"+instance+"/mods/"+mod+"/pin", nil, nil)
+}
+
+func (c *Client) ModVersions(ctx context.Context, mod string) ([]ModVersion, error) {
+	var out []ModVersion
+	return out, c.do(ctx, http.MethodGet, "/v1/mods/"+mod+"/versions", nil, &out)
+}
+
+func (c *Client) ImportLocal(ctx context.Context, req LocalImport) (LocalImported, error) {
+	var out LocalImported
+	return out, c.do(ctx, http.MethodPost, "/v1/mods/local", req, &out)
+}
+
+// AuthResult espelha mods.AuthResult.
+type AuthResult struct {
+	OK        bool `json:"ok"`
+	NeedGuard bool `json:"need_guard"`
+}
+
+func (c *Client) SteamAuth(ctx context.Context, req SteamAuth) (AuthResult, error) {
+	var out AuthResult
+	return out, c.do(ctx, http.MethodPost, "/v1/steam/auth", req, &out)
+}

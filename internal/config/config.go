@@ -70,7 +70,8 @@ type Config struct {
 
 	Ports Ports
 
-	SteamCMDRetries int // retentativas para falhas transitorias (spec §5.1)
+	SteamCMDRetries int    // retentativas para falhas transitorias (spec §5.1)
+	SteamUser       string // conta Steam dona do DayZ, para o Workshop (a senha nunca e guardada)
 
 	MasterKeyFile string
 	MasterKey     string // hex; so aceito com Env=development
@@ -138,7 +139,7 @@ var knownKeys = []string{
 	"port_base_game", "port_stride_game", "port_base_query", "port_stride_query", "port_rcon_offset", "port_max_slots",
 	"master_key_file", "master_key",
 	"shutdown_timeout_sec", "rpt_inspect_sec", "ready_timeout_sec", "liveness_interval_sec", "liveness_failures", "crash_loop_max",
-	"log_level", "log_format", "steamcmd_retries",
+	"log_level", "log_format", "steamcmd_retries", "steam_user",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -213,6 +214,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		LivenessFailures: v.GetInt("liveness_failures"),
 		CrashLoopMax:     v.GetInt("crash_loop_max"),
 		SteamCMDRetries:  v.GetInt("steamcmd_retries"),
+		SteamUser:        v.GetString("steam_user"),
 		LogLevel:         strings.ToLower(v.GetString("log_level")),
 		LogFormat:        strings.ToLower(v.GetString("log_format")),
 	}

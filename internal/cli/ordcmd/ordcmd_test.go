@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,12 +22,14 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli/ordcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/testutil/fakesteamcmd"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
 )
 
 func TestMain(m *testing.M) {
@@ -55,12 +59,20 @@ func newHarness(t *testing.T) *harness {
 	require.NoError(t, err)
 	key, _ := secrets.GenerateKey()
 	box, _ := secrets.NewBox(key)
-	cfg := &config.Config{InstancesDir: filepath.Join(dir, "instances"), ShutdownTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
+	cfg := &config.Config{InstancesDir: filepath.Join(dir, "instances"), DepotDir: filepath.Join(dir, "depot"), SteamUser: "dono_dayz", ShutdownTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
 		LivenessInterval: time.Hour, LivenessFailures: 2, CrashLoopMax: 3,
 		Ports: config.Ports{BaseGame: 2302, StrideGame: 100, BaseQuery: 27016, StrideQuery: 10, RConOffset: 8, MaxSlots: 5}}
 	q := jobs.New(st, nil)
 	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: &steamcmd.Runner{Path: exe, Retries: 0}}
 	q.Register("deploy", prov.Deploy)
+	wsAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		id := r.PostForm.Get("publishedfileids[0]")
+		_, _ = fmt.Fprintf(w, `{"response":{"result":1,"publishedfiledetails":[{"publishedfileid":"%s","result":1,"title":"Mod %s","time_updated":1731004800,"consumer_app_id":221100}]}}`, id, id)
+	}))
+	t.Cleanup(wsAPI.Close)
+	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: prov.Runner, Workshop: &workshop.Client{HTTP: wsAPI.Client(), BaseURL: wsAPI.URL}}
+	q.Register("download_mod", mm.Download)
 	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box})
 
 	pipe := fmt.Sprintf(`\\.\pipe\ordcmd-test-%d`, time.Now().UnixNano())
@@ -69,7 +81,7 @@ func newHarness(t *testing.T) *harness {
 	sctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{}, 2)
 	go func() { q.Run(sctx); done <- struct{}{} }()
-	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Audit: audit.New(st), Version: "teste"}
+	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Audit: audit.New(st), Version: "teste"}
 	go func() { _ = srv.Serve(sctx, ln); done <- struct{}{} }()
 	t.Cleanup(func() { cancel(); <-done; <-done; sup.Close() })
 	return &harness{pipe: pipe, st: st, box: box}
@@ -152,4 +164,79 @@ func TestCancelQueuedJob(t *testing.T) {
 	h := newHarness(t)
 	_, _, code := h.ord(t, "", "steam", "queue", "cancel", "NAOEXISTE")
 	assert.Equal(t, cli.ExitUsage, code)
+}
+
+func TestModCommands(t *testing.T) {
+	h := newHarness(t)
+	_, errOut, code := h.ord(t, "", "instance", "create", "mods_1", "--name", "M", "--map", "chernarusplus", "--wait")
+	require.Zero(t, code, errOut)
+
+	out, errOut, code := h.ord(t, "", "mod", "add", "mods_1", "1559212036", "--type", "mod")
+	require.Zero(t, code, errOut)
+	var added api.AddedMod
+	require.NoError(t, json.Unmarshal([]byte(out), &added))
+	require.NotEmpty(t, added.JobID)
+	_, errOut, code = h.ord(t, "", "steam", "queue", "watch", added.JobID)
+	require.Zero(t, code, errOut)
+	_, _, code = h.ord(t, "", "mod", "add", "mods_1", "1564026768", "--type", "mod", "--no-keys")
+	require.Zero(t, code)
+	_, _, code = h.ord(t, "", "mod", "add", "mods_1", "1", "--type", "x")
+	assert.Equal(t, cli.ExitUsage, code)
+
+	out, _, code = h.ord(t, "", "mod", "list", "mods_1")
+	require.Zero(t, code)
+	var list []api.Mod
+	require.NoError(t, json.Unmarshal([]byte(out), &list))
+	require.Len(t, list, 2)
+	assert.Equal(t, "Mod 1559212036", list[0].Name)
+	assert.Equal(t, "up_to_date", list[0].SyncStatus)
+	assert.False(t, list[1].CopyKeys)
+
+	out, _, code = h.ord(t, "", "mod", "reorder", "mods_1", "--type", "mod", "--ids", "1564026768,1559212036")
+	require.Zero(t, code)
+	require.NoError(t, json.Unmarshal([]byte(out), &list))
+	assert.Equal(t, "1564026768", list[0].WorkshopID)
+
+	out, _, code = h.ord(t, "", "mod", "versions", "1559212036")
+	require.Zero(t, code)
+	var vs []api.ModVersion
+	require.NoError(t, json.Unmarshal([]byte(out), &vs))
+	require.Len(t, vs, 1)
+	require.Len(t, vs[0].BiKeys, 1)
+
+	_, _, code = h.ord(t, "", "mod", "pin", "mods_1", "1559212036")
+	require.Zero(t, code)
+	_, _, code = h.ord(t, "", "mod", "remove", "mods_1", "1564026768")
+	require.Zero(t, code)
+
+	src := filepath.Join(t.TempDir(), "tweaks")
+	require.NoError(t, os.MkdirAll(src, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "mod.cpp"), []byte("x"), 0o640))
+	_, errOut, code = h.ord(t, "", "mod", "import-local", "tweaks", "--path", src)
+	require.Zero(t, code, errOut)
+	out, errOut, code = h.ord(t, "", "mod", "attach-local", "mods_1", "tweaks", "--type", "servermod")
+	require.Zero(t, code, errOut)
+	require.NoError(t, json.Unmarshal([]byte(out), &added))
+	assert.Equal(t, "local_tweaks", added.WorkshopID)
+}
+
+func TestSteamAuthWithGuard(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("ORD_FAKE_STEAM_MODE", "needguard")
+	_, errOut, code := h.ord(t, "certa\n12345\n", "steam", "auth", "--user", "dono_dayz", "--password-stdin")
+	require.Zero(t, code, errOut)
+	assert.Contains(t, errOut, "sessao Steam")
+
+	_, _, code = h.ord(t, "errada\n", "steam", "auth", "--user", "dono_dayz", "--password-stdin")
+	assert.Equal(t, cli.ExitAuth, code)
+	_, _, code = h.ord(t, "", "steam", "auth", "--user", "dono_dayz")
+	assert.Equal(t, cli.ExitUsage, code, "sem terminal exige --password-stdin")
+
+	rows, _ := h.st.R.ListAuditChain(context.Background())
+	for _, r := range rows {
+		assert.NotContains(t, r.MetadataJson, "certa", "a senha nunca vai para a auditoria")
+		assert.NotContains(t, r.MetadataJson, "12345")
+	}
+	require.NotEmpty(t, rows)
+	assert.Equal(t, `{"user":"dono_dayz"}`, rows[0].MetadataJson)
 }

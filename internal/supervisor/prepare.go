@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/gamecfg"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/keys"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
 )
@@ -65,6 +67,27 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	if err != nil {
 		return prepared{}, nil, fmt.Errorf("supervisor: mods de %s: %w", inst.ID, err)
 	}
+	// Com a instancia parada, cada mod passa para a versao alvo: a fixada (pin) ou, com auto_update,
+	// a mais recente publicada. E aqui que uma versao nova baixada "entra" (spec §4.3).
+	for i, m := range mods {
+		target := m.ActiveVersion
+		switch {
+		case m.PinnedVersion != nil:
+			target = m.PinnedVersion
+		case m.AutoUpdate == 1:
+			if v, err := s.st.R.LatestReadyVersion(ctx, m.WorkshopID); err == nil {
+				target = &v
+			}
+		}
+		if target != nil && (m.ActiveVersion == nil || *m.ActiveVersion != *target) {
+			if err := s.st.W.SetActiveVersion(ctx, dbq.SetActiveVersionParams{ActiveVersion: target, InstanceID: inst.ID, WorkshopID: m.WorkshopID}); err != nil {
+				return prepared{}, nil, err
+			}
+			s.log.Info("mod atualizado para o boot", "instance", inst.ID, "mod", m.WorkshopID, "from", deref(m.ActiveVersion), "to", *target)
+			mods[i].ActiveVersion = target
+		}
+	}
+
 	// §4.3: as junctions server/@<id> sao recriadas a partir do banco a cada boot (instancia parada).
 	links := make([]depot.ModLink, 0, len(mods))
 	for _, m := range mods {
@@ -77,6 +100,30 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	if _, err := depot.Relink(server, s.cfg.DepotDir, links); err != nil {
 		return diag(bootdiag.MissingAddon, "junctions de mods: %v", err)
 	}
+	// §4.7: server/keys/ e totalmente gerenciada.
+	var keySources []keys.Source
+	for _, m := range mods {
+		if m.CopyKeys != 1 || m.ActiveVersion == nil {
+			continue
+		}
+		mv, err := s.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: m.WorkshopID, Version: *m.ActiveVersion})
+		if err != nil {
+			return prepared{}, nil, fmt.Errorf("supervisor: versao %s de %s: %w", *m.ActiveVersion, m.WorkshopID, err)
+		}
+		var idx []depot.BiKey
+		_ = json.Unmarshal([]byte(mv.BikeysJson), &idx)
+		for _, k := range idx {
+			keySources = append(keySources, keys.Source{Origin: "mod " + m.WorkshopID, Path: filepath.Join(mv.Path, filepath.FromSlash(k.Rel)), File: k.File, SHA256: k.SHA256})
+		}
+	}
+	if _, err := keys.Sync(filepath.Join(server, "keys"), keySources, filepath.Join(root, "keys_extra")); err != nil {
+		var ce *keys.ConflictError
+		if errors.As(err, &ce) {
+			return prepared{}, &bootdiag.Diagnosis{Code: bootdiag.BiKeyConflict, Message: ce.Error()}, err
+		}
+		return prepared{}, nil, err
+	}
+
 	var clientMods, serverMods []string
 	for _, m := range mods {
 		dir := "@" + m.WorkshopID
@@ -141,7 +188,15 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 			return prepared{}, nil, fmt.Errorf("supervisor: gravando %s: %w", path, err)
 		}
 	}
+	_ = s.st.W.ClearConfigPending(ctx, inst.ID) // os arquivos acabaram de ser regerados a partir do banco
 	return prepared{cmd: cmd, affinity: affinity}, nil, nil
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return "-"
+	}
+	return *s
 }
 
 func removeActiveCfgs(beDir string) {

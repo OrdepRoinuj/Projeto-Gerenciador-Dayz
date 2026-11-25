@@ -85,7 +85,7 @@ func New(version string, stdio IO) *cobra.Command {
 
 	inst := &cobra.Command{Use: "instance", Short: "Ciclo de vida de instancias"}
 	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g))
-	root.AddCommand(inst, steamCmd(g))
+	root.AddCommand(inst, steamCmd(g), modCmd(g))
 	return root
 }
 

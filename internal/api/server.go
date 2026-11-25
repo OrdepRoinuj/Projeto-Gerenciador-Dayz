@@ -35,6 +35,7 @@ type Server struct {
 	Sup     Lifecycle
 	Prov    Provisioning // opcional nos testes
 	Jobs    JobControl
+	Mods    ModControl
 	Audit   *audit.Logger
 	Log     *slog.Logger
 	Version string
@@ -57,6 +58,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/instances/{id}/relink", s.relink)
 	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
 	s.routesJobs(mux)
+	s.routesMods(mux)
 	return mux
 }
 

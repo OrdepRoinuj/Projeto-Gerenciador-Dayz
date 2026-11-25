@@ -22,6 +22,7 @@ const (
 	EconomyLoad     = "economy_load"
 	ScriptCompile   = "script_compile"
 	BattlEyeInit    = "battleye_init"
+	BiKeyConflict   = "bikey_conflict"
 	Unknown         = "unknown"
 )
 

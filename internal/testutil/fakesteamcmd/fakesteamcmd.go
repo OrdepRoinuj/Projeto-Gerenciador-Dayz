@@ -27,7 +27,8 @@ const BuildID = "16492811"
 // Main roda e encerra o processo.
 func Main() {
 	args := os.Args[1:]
-	var installDir, appID string
+	var installDir, appID, workshopID string
+	var login []string
 	info := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -37,7 +38,19 @@ func Main() {
 			appID = args[i+1]
 		case "+app_info_print":
 			info = args[i+1]
+		case "+workshop_download_item":
+			workshopID = args[i+2]
+		case "+login":
+			for j := i + 1; j < len(args) && !strings.HasPrefix(args[j], "+"); j++ {
+				login = append(login, args[j])
+			}
 		}
+	}
+	if len(login) > 0 && login[0] != "anonymous" {
+		fakeLogin(login)
+	}
+	if workshopID != "" {
+		fakeWorkshop(installDir, workshopID)
 	}
 	fmt.Println("Redirecting stderr to 'logs\\stderr.txt'")
 	fmt.Println("Loading Steam API...OK")
@@ -102,5 +115,59 @@ func Main() {
 		}
 	}
 	fmt.Printf("Success! App '%s' fully installed.\n", strings.TrimSpace(appID))
+	os.Exit(0)
+}
+
+// fakeLogin: login com usuario e, opcionalmente, senha e codigo.
+//   - so usuario: com ORD_FAKE_STEAM_SESSION=none pede a senha (sem sessao em cache);
+//   - senha "errada": falha; senha certa sem codigo com modo needguard: pede o Steam Guard;
+//   - codigo "12345": aceito.
+func fakeLogin(l []string) {
+	user := l[0]
+	if len(l) == 1 {
+		if os.Getenv("ORD_FAKE_STEAM_SESSION") == "none" {
+			fmt.Print("password: ")
+			time.Sleep(time.Minute)
+			os.Exit(5)
+		}
+		fmt.Printf("Logging in user '%s' to Steam Public...OK\n", user)
+		return
+	}
+	pw := l[1]
+	if pw == "errada" {
+		fmt.Printf("Logging in user '%s' to Steam Public...\nFAILED (Invalid Password)\n", user)
+		os.Exit(5)
+	}
+	if os.Getenv("ORD_FAKE_STEAM_MODE") == "needguard" && (len(l) < 3 || l[2] != "12345") {
+		fmt.Print("Steam Guard code:")
+		time.Sleep(time.Minute)
+		os.Exit(5)
+	}
+	fmt.Printf("Logging in user '%s' to Steam Public...OK\nWaiting for user info...OK\n", user)
+}
+
+// fakeWorkshop grava o item no cache e atualiza appworkshop_221100.acf como o SteamCMD.
+// ORD_FAKE_WS_TIME define o timeupdated (versao); padrao 1731004800.
+func fakeWorkshop(cache, id string) {
+	ts := os.Getenv("ORD_FAKE_WS_TIME")
+	if ts == "" {
+		ts = "1731004800"
+	}
+	dir := filepath.Join(cache, "steamapps", "workshop", "content", "221100", id)
+	files := map[string]string{
+		filepath.Join("addons", "mod_"+id+".pbo"):                "pbo " + ts,
+		filepath.Join("addons", "mod_"+id+".pbo.k"+id+".bisign"): "sig",
+		filepath.Join("keys", "k"+id+".bikey"):                   "chave " + os.Getenv("ORD_FAKE_WS_KEY_"+id),
+		"mod.cpp":                                                "name = \"mod " + id + "\";",
+	}
+	for rel, content := range files {
+		p := filepath.Join(dir, rel)
+		_ = os.MkdirAll(filepath.Dir(p), 0o750)
+		_ = os.WriteFile(p, []byte(content), 0o640)
+	}
+	acf := filepath.Join(cache, "steamapps", "workshop", "appworkshop_221100.acf")
+	_ = os.WriteFile(acf, []byte(fmt.Sprintf("\"AppWorkshop\"\n{\n\t\"appid\"\t\t\"221100\"\n\t\"WorkshopItemsInstalled\"\n\t{\n\t\t\"%s\"\n\t\t{\n\t\t\t\"size\"\t\t\"100\"\n\t\t\t\"timeupdated\"\t\t\"%s\"\n\t\t\t\"manifest\"\t\t\"1\"\n\t\t}\n\t}\n}\n", id, ts)), 0o640)
+	fmt.Printf(" Downloading item %s ...\n", id)
+	fmt.Printf("Success. Downloaded item %s to \"%s\" (100 bytes)\n", id, dir)
 	os.Exit(0)
 }

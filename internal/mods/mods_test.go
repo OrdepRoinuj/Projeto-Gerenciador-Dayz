@@ -1,0 +1,267 @@
+package mods_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/testutil/fakesteamcmd"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
+)
+
+func TestMain(m *testing.M) {
+	if fakesteamcmd.Enabled() {
+		fakesteamcmd.Main()
+	}
+	os.Exit(m.Run())
+}
+
+type env struct {
+	st  *store.Store
+	m   *mods.Manager
+	cfg *config.Config
+	dir string
+}
+
+// fakeAPI responde GetPublishedFileDetails: IDs que comecam com 9 nao existem.
+func fakeAPI(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		v, _ := url.ParseQuery(string(b))
+		var out []map[string]any
+		for i := 0; ; i++ {
+			id := v.Get(fmt.Sprintf("publishedfileids[%d]", i))
+			if id == "" {
+				break
+			}
+			if strings.HasPrefix(id, "9") {
+				out = append(out, map[string]any{"publishedfileid": id, "result": 9})
+				continue
+			}
+			out = append(out, map[string]any{"publishedfileid": id, "result": 1, "title": "Mod " + id,
+				"time_updated": 1731004800, "consumer_app_id": 221100, "visibility": 0, "banned": 0})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"result": 1, "publishedfiledetails": out}})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func setup(t *testing.T, steamUser string) *env {
+	t.Helper()
+	exe, _ := os.Executable()
+	t.Setenv("ORD_FAKE_STEAMCMD", "1")
+	t.Setenv("ORD_FAKE_STEAM_MODE", "ok")
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+	for i, id := range []string{"chernarus_1", "enoch_1"} {
+		require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{ID: id, Name: id, RootPath: filepath.Join(dir, id),
+			MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus", PortSlot: int64(i),
+			GamePort: int64(2302 + 100*i), QueryPort: int64(27016 + 10*i), RconPort: int64(2310 + 100*i), RconPasswordEnc: "x",
+			CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
+	}
+	cfg := &config.Config{DepotDir: filepath.Join(dir, "depot"), SteamUser: steamUser}
+	q := jobs.New(st, nil)
+	api := fakeAPI(t)
+	m := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: &steamcmd.Runner{Path: exe, Retries: 0},
+		Workshop: &workshop.Client{HTTP: api.Client(), BaseURL: api.URL}}
+	q.Register("download_mod", m.Download)
+	qctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { q.Run(qctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return &env{st: st, m: m, cfg: cfg, dir: dir}
+}
+
+func (e *env) waitJob(t *testing.T, id string) dbq.Job {
+	t.Helper()
+	var j dbq.Job
+	require.Eventually(t, func() bool {
+		j, _ = e.st.R.GetJob(context.Background(), id)
+		return jobs.Terminal(j.Status)
+	}, 20*time.Second, 20*time.Millisecond)
+	return j
+}
+
+func (e *env) instMod(t *testing.T, inst, id string) dbq.InstanceMod {
+	t.Helper()
+	im, err := e.st.R.GetInstanceMod(context.Background(), dbq.GetInstanceModParams{InstanceID: inst, WorkshopID: id})
+	require.NoError(t, err)
+	return im
+}
+
+func TestAddDownloadsAndPublishes(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "https://steamcommunity.com/sharedfiles/filedetails/?id=1559212036", Type: "mod", RequestedBy: "t"})
+	require.NoError(t, err)
+	assert.Equal(t, "1559212036", res.WorkshopID)
+	assert.Equal(t, "Mod 1559212036", res.Name)
+	assert.Nil(t, res.ActiveVersion)
+	require.NotEmpty(t, res.JobID)
+	im := e.instMod(t, "chernarus_1", "1559212036")
+	assert.EqualValues(t, 1, im.CopyKeys, "mod de cliente copia as chaves por padrao")
+
+	// segunda instancia pede o mesmo mod antes do fim do download: reaproveita o job
+	res2, err := e.m.Add(ctx, mods.AddRequest{Instance: "enoch_1", Ref: "1559212036", Type: "servermod"})
+	require.NoError(t, err)
+	if res2.JobID != "" {
+		assert.Equal(t, res.JobID, res2.JobID)
+	}
+	assert.EqualValues(t, 0, e.instMod(t, "enoch_1", "1559212036").CopyKeys, "servermod nao copia chaves por padrao")
+
+	j := e.waitJob(t, res.JobID)
+	require.Equal(t, jobs.StatusCompleted, j.Status, "%v", j.ErrorMessage)
+	mv, err := e.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: "1559212036", Version: "1731004800"})
+	require.NoError(t, err)
+	assert.Equal(t, depot.VersionDir(e.cfg.DepotDir, "1559212036", "1731004800"), mv.Path)
+	assert.Contains(t, mv.BikeysJson, "k1559212036.bikey")
+	assert.Equal(t, "1731004800", *e.instMod(t, "chernarus_1", "1559212036").ActiveVersion, "primeira versao ativada")
+	assert.Equal(t, "1731004800", *e.instMod(t, "enoch_1", "1559212036").ActiveVersion)
+	mod, _ := e.st.R.GetMod(ctx, "1559212036")
+	assert.EqualValues(t, 1731004800000, mod.RemoteUpdatedAt, "segundos -> ms na borda")
+
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod"})
+	assert.Equal(t, cli.ExitConflict, cli.Code(err), "mod repetido")
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "9123", Type: "mod"})
+	assert.Equal(t, cli.ExitUsage, cli.Code(err), "item inexistente no Workshop")
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1", Type: "plugin"})
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+}
+
+func TestNewVersionPinAndUnpin(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1564026768", Type: "mod"})
+	require.NoError(t, err)
+	e.waitJob(t, res.JobID)
+
+	t.Setenv("ORD_FAKE_WS_TIME", "1732400000") // o autor publicou uma versao nova
+	jid, err := e.m.EnqueueDownload(ctx, "1564026768", "t")
+	require.NoError(t, err)
+	require.Equal(t, jobs.StatusCompleted, e.waitJob(t, jid).Status)
+	vs, err := e.m.Versions(ctx, "1564026768")
+	require.NoError(t, err)
+	require.Len(t, vs, 2)
+	assert.Equal(t, "1731004800", *e.instMod(t, "chernarus_1", "1564026768").ActiveVersion,
+		"a versao ativa so muda no proximo boot, com a instancia parada")
+
+	v, err := e.m.Pin(ctx, "chernarus_1", "1564026768", "")
+	require.NoError(t, err)
+	assert.Equal(t, "1731004800", v)
+	_, err = e.m.Pin(ctx, "chernarus_1", "1564026768", "0000")
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	require.NoError(t, e.m.Unpin(ctx, "chernarus_1", "1564026768"))
+	assert.Nil(t, e.instMod(t, "chernarus_1", "1564026768").PinnedVersion)
+}
+
+func TestReorderTwoPhase(t *testing.T) { // T-14
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	for _, id := range []string{"1", "2", "3"} {
+		_, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: id, Type: "mod"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, e.m.Reorder(ctx, "chernarus_1", "mod", []string{"2", "1", "3"}))
+	got, _ := e.st.R.ModsOfType(ctx, dbq.ModsOfTypeParams{InstanceID: "chernarus_1", ModType: "mod"})
+	assert.Equal(t, []string{"2", "1", "3"}, got)
+
+	assert.Equal(t, cli.ExitUsage, cli.Code(e.m.Reorder(ctx, "chernarus_1", "mod", []string{"1", "2"})))
+	assert.Equal(t, cli.ExitUsage, cli.Code(e.m.Reorder(ctx, "chernarus_1", "mod", []string{"1", "1", "3"})))
+
+	require.NoError(t, e.m.Remove(ctx, "chernarus_1", "1"))
+	assert.Equal(t, cli.ExitUsage, cli.Code(e.m.Remove(ctx, "chernarus_1", "1")))
+}
+
+func TestLocalModImportAndAttach(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+	src := filepath.Join(e.dir, "tweaks")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "addons"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "addons", "t.pbo"), []byte("v1"), 0o640))
+
+	id, v1, err := e.m.ImportLocal(ctx, "server_tweaks", src, "Server Tweaks")
+	require.NoError(t, err)
+	assert.Equal(t, "local_server_tweaks", id)
+	_, again, err := e.m.ImportLocal(ctx, "server_tweaks", src, "")
+	require.NoError(t, err)
+	assert.Equal(t, v1, again, "mesmo conteudo, mesma versao")
+
+	res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: id, Type: "servermod"})
+	require.NoError(t, err)
+	assert.Empty(t, res.JobID, "mod local nao passa pelo SteamCMD")
+	require.NotNil(t, res.ActiveVersion)
+	assert.Equal(t, v1, *res.ActiveVersion)
+
+	require.NoError(t, os.WriteFile(filepath.Join(src, "addons", "t.pbo"), []byte("v2"), 0o640))
+	_, v2, err := e.m.ImportLocal(ctx, "server_tweaks", src, "")
+	require.NoError(t, err)
+	assert.NotEqual(t, v1, v2, "conteudo novo cria outra versao")
+
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "local_nao_existe", Type: "servermod"})
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	_, _, err = e.m.ImportLocal(ctx, "Bad Slug", src, "")
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+}
+
+func TestDownloadNeedsSteamUserAndSession(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+	res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod"})
+	require.NoError(t, err)
+	j := e.waitJob(t, res.JobID)
+	assert.Equal(t, jobs.StatusFailed, j.Status)
+	assert.Contains(t, *j.ErrorMessage, "ORD_STEAM_USER")
+
+	e.cfg.SteamUser = "dono_dayz"
+	t.Setenv("ORD_FAKE_STEAM_SESSION", "none") // sessao expirada: o SteamCMD pede a senha
+	jid, err := e.m.EnqueueDownload(ctx, "1559212036", "t")
+	require.NoError(t, err)
+	j = e.waitJob(t, jid)
+	assert.Equal(t, jobs.StatusFailed, j.Status)
+	assert.Contains(t, *j.ErrorMessage, "auth_required")
+}
+
+func TestAuth(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	r, err := e.m.Auth(ctx, "dono_dayz", "certa", "")
+	require.NoError(t, err)
+	assert.True(t, r.OK)
+
+	t.Setenv("ORD_FAKE_STEAM_MODE", "needguard")
+	r, err = e.m.Auth(ctx, "dono_dayz", "certa", "")
+	require.NoError(t, err)
+	assert.True(t, r.NeedGuard, "pede o codigo do Steam Guard")
+	r, err = e.m.Auth(ctx, "dono_dayz", "certa", "12345")
+	require.NoError(t, err)
+	assert.True(t, r.OK)
+
+	_, err = e.m.Auth(ctx, "dono_dayz", "errada", "")
+	assert.Equal(t, cli.ExitAuth, cli.Code(err))
+}

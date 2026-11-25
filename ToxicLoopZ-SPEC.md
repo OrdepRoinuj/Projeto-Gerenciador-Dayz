@@ -432,6 +432,8 @@ O depósito resolve dois problemas: mods compartilhados entre instâncias rodand
 
 * Uma instância só troca o alvo da junction `@<id>` **com o processo parado**, durante `apply_update`/`start`.
 * `instance_mods.active_version` registra a versão vinculada. `pinned_version`, se definido, impede atualização automática daquele mod naquela instância.
+* **Implementação F1 (até o rollout por janela, §5.2):** o primeiro download de um mod ativa a versão em todas as instâncias que o esperam (`active_version` nulo). Downloads seguintes só publicam a versão; ela entra no **próximo boot** da instância (com `auto_update = 1` e sem pin), quando o supervisor recalcula a versão alvo, recria as junctions e sincroniza as `.bikey`. Mudanças em mods com a instância rodando marcam `config_pending_restart = 1`.
+* Nomes de `.bikey` vêm do conteúdo do mod e são validados (sem separadores nem `..`) antes da cópia para `server/keys/`.
 
 **Coleta de lixo:**
 
@@ -557,7 +559,8 @@ O `serverDZ.cfg` é gerado com `verifySignatures = 2` por padrão.
   * Compara com `appmanifest_<app_id>.acf` de cada instância.
 * **Branches suportados:** `stable` (AppID `223350`) e `experimental` (AppID `1042420`), por instância. Não é possível manter uma instância `stable` em build antigo de forma útil: o cliente do jogo atualiza automaticamente e um servidor desatualizado recusa conexões.
 * **Retentativas do SteamCMD:** falhas transitórias (incluindo `Timeout downloading item`) são repetidas até `ORD_STEAMCMD_RETRIES` vezes com backoff exponencial (30 s, 60 s, 120 s...). Esgotadas -> job `failed` + alerta + exit `7` na CLI.
-* **Autenticação Workshop:** o download de `221100` exige conta Steam proprietária do DayZ. O daemon reutiliza a sessão em cache do SteamCMD. Se o token expirar, o job fica `failed` com `error_message = 'steam_guard_required'` até o operador executar `ord steam auth` (ou o fluxo equivalente no `ord-web` [F2]).
+* **Autenticação Workshop:** o download de `221100` exige conta Steam proprietária do DayZ. O daemon reutiliza a sessão em cache do SteamCMD. Se o token expirar, o job fica `failed` com `error_message = 'steam_guard_required'` (pedido de código) ou `'auth_required'` (sem sessão em cache: o SteamCMD pede a senha) até o operador executar `ord steam auth` (ou o fluxo equivalente no `ord-web` [F2]). Os dois prompts são detectados mesmo sem quebra de linha e o SteamCMD é encerrado na hora, para não travar a fila.
+* `ord steam auth` roda sem retentativas (repetir login pode bloquear a conta) e usa a mesma trava da fila do SteamCMD. A senha só existe em memória e na linha de comando do processo do SteamCMD durante o login; sem terminal, exige `--password-stdin`.
 
 ### 5.2 Política de Rollout
 
@@ -783,7 +786,7 @@ ord backup restore <slug> <backup_id> --yes       # Exige instância parada
 
 # RCon e SteamCMD
 ord rcon send <slug> "<comando>"
-ord steam auth --user <steam_user>                # Login interativo + Steam Guard (senha só em memória)
+ord steam auth --user <steam_user> [--password-stdin]  # Login interativo + Steam Guard (senha só em memória)
 ord steam queue list
 ord steam queue watch <job_id>
 ord steam queue cancel <job_id>                   # Só jobs 'queued'

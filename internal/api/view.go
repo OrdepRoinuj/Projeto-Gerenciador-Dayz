@@ -74,6 +74,8 @@ type Resources struct {
 
 type Mod struct {
 	WorkshopID    string  `json:"workshop_id"`
+	Name          string  `json:"name"`
+	Source        string  `json:"source"`
 	Type          string  `json:"type"`
 	LoadOrder     int64   `json:"load_order"`
 	Enabled       bool    `json:"enabled"`
@@ -81,6 +83,26 @@ type Mod struct {
 	AutoUpdate    bool    `json:"auto_update"`
 	ActiveVersion *string `json:"active_version"`
 	PinnedVersion *string `json:"pinned_version"`
+	LatestVersion *string `json:"latest_version"`
+	SyncStatus    string  `json:"sync_status"`
+}
+
+// syncStatus deriva o estado do mod (spec §8.2). Nesta fase a nova versao entra no proximo start.
+func syncStatus(source, remote string, active, pinned, latest *string) string {
+	switch {
+	case source == "local":
+		return "local_managed"
+	case remote == "removed" || remote == "private":
+		return "remote_removed"
+	case pinned != nil:
+		return "pinned"
+	case latest == nil:
+		return "downloading"
+	case active == nil || *active != *latest:
+		return "update_pending"
+	default:
+		return "up_to_date"
+	}
 }
 
 // LinkChange e o resultado de um relink.
@@ -122,7 +144,7 @@ func branchOf(appID int64) string {
 	return "stable"
 }
 
-func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.InstanceMod) Instance {
+func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.ListInstanceModsRow) Instance {
 	var failure json.RawMessage = []byte("null")
 	if i.LastBootFailureJson != nil {
 		failure = json.RawMessage(*i.LastBootFailureJson)
@@ -156,8 +178,14 @@ func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.InstanceM
 	}
 	out.Paths.Storage = filepath.Join("server", "mpmissions", i.MissionFolder, "storage_"+itoa(storageID))
 	for _, m := range mods {
-		out.Mods = append(out.Mods, Mod{WorkshopID: m.WorkshopID, Type: m.ModType, LoadOrder: m.LoadOrder, Enabled: b2(m.Enabled),
-			CopyKeys: b2(m.CopyKeys), AutoUpdate: b2(m.AutoUpdate), ActiveVersion: m.ActiveVersion, PinnedVersion: m.PinnedVersion})
+		mv := Mod{WorkshopID: m.WorkshopID, Name: m.Name, Source: m.Source, Type: m.ModType, LoadOrder: m.LoadOrder, Enabled: b2(m.Enabled),
+			CopyKeys: b2(m.CopyKeys), AutoUpdate: b2(m.AutoUpdate), ActiveVersion: m.ActiveVersion, PinnedVersion: m.PinnedVersion}
+		if m.LatestVersion != "" {
+			lv := m.LatestVersion
+			mv.LatestVersion = &lv
+		}
+		mv.SyncStatus = syncStatus(m.Source, m.RemoteStatus, m.ActiveVersion, m.PinnedVersion, mv.LatestVersion)
+		out.Mods = append(out.Mods, mv)
 	}
 	return out
 }

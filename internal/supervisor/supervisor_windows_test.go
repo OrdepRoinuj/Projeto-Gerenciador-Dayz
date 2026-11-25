@@ -21,6 +21,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
@@ -392,4 +393,68 @@ func TestHostShutdownKeepsDesiredStateAndRestartsOnBoot(t *testing.T) {
 	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
 	e.waitStatus(supervisor.StatusRunning, 30*time.Second)
 	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+// publishMod cria uma versao no deposito com uma .bikey e registra mods/mod_versions.
+func (e *env) publishMod(id, version, keyName, keyContent string) {
+	e.t.Helper()
+	ctx := context.Background()
+	src := filepath.Join(e.t.TempDir(), id+"-"+version)
+	require.NoError(e.t, os.MkdirAll(filepath.Join(src, "keys"), 0o750))
+	require.NoError(e.t, os.MkdirAll(filepath.Join(src, "addons"), 0o750))
+	require.NoError(e.t, os.WriteFile(filepath.Join(src, "keys", keyName), []byte(keyContent), 0o640))
+	require.NoError(e.t, os.WriteFile(filepath.Join(src, "addons", "x.pbo"), []byte(version), 0o640))
+	pub, err := depot.Publish(e.cfg.DepotDir, id, version, src)
+	require.NoError(e.t, err)
+	keysJSON, _ := json.Marshal(pub.BiKeys)
+	_, _ = e.st.Write.Exec(`INSERT OR IGNORE INTO mods (workshop_id, name, source) VALUES (?, ?, 'steam')`, id, "mod "+id)
+	require.NoError(e.t, e.st.W.InsertModVersion(ctx, dbq.InsertModVersionParams{WorkshopID: id, Version: version, Path: pub.Path,
+		SizeBytes: pub.SizeBytes, ContentHash: pub.ContentHash, BikeysJson: string(keysJSON), InstalledAt: time.Now().UnixNano()}))
+}
+
+func (e *env) attachMod(id string, order int, active string) {
+	e.t.Helper()
+	_, err := e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES (?, ?, 'mod', ?, 1, ?)`,
+		e.id, id, order, active)
+	require.NoError(e.t, err)
+}
+
+func TestBootAdvancesModVersionAndSyncsKeys(t *testing.T) {
+	e := newEnv(t, "normal", func(c *config.Config) { c.DepotDir = filepath.Join(t.TempDir(), "depot") })
+	e.publishMod("111", "1700000000", "k111.bikey", "chave v1")
+	e.publishMod("111", "1700000100", "k111.bikey", "chave v2") // versao nova baixada
+	e.attachMod("111", 1, "1700000000")
+
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	i := e.inst()
+	var active string
+	require.NoError(t, e.st.Read.QueryRow(`SELECT active_version FROM instance_mods WHERE instance_id=? AND workshop_id='111'`, e.id).Scan(&active))
+	assert.Equal(t, "1700000100", active, "auto_update: o boot usa a versao mais recente")
+	target, err := depot.ReadJunction(filepath.Join(i.RootPath, "server", "@111"))
+	require.NoError(t, err)
+	assert.Equal(t, depot.VersionDir(e.cfg.DepotDir, "111", "1700000100"), target)
+	key, err := os.ReadFile(filepath.Join(i.RootPath, "server", "keys", "k111.bikey"))
+	require.NoError(t, err)
+	assert.Equal(t, "chave v2", string(key))
+	assert.EqualValues(t, 0, i.ConfigPendingRestart)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestBiKeyConflictAbortsBoot(t *testing.T) { // T-7
+	e := newEnv(t, "normal", func(c *config.Config) { c.DepotDir = filepath.Join(t.TempDir(), "depot") })
+	e.publishMod("201", "1", "mesma.bikey", "A")
+	e.publishMod("202", "1", "mesma.bikey", "B")
+	e.attachMod("201", 1, "1")
+	e.attachMod("202", 2, "1")
+
+	err := e.sup.Start(ctxT(t, 30*time.Second), e.id)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	require.NotNil(t, i.LastBootFailureJson)
+	assert.Contains(t, *i.LastBootFailureJson, bootdiag.BiKeyConflict)
+	assert.Contains(t, *i.LastBootFailureJson, "mod 201")
+	assert.Contains(t, *i.LastBootFailureJson, "mod 202")
+	assert.Nil(t, i.Pid, "o processo nem foi lancado")
 }

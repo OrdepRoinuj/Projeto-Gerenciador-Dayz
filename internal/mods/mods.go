@@ -1,0 +1,411 @@
+// Package mods gerencia os mods das instancias: adicao, ordem, pin, mods locais, download pelo
+// SteamCMD e publicacao no deposito (spec §4.3, §4.5, §5.1).
+package mods
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
+)
+
+// LocalPrefix identifica mods locais (mods.workshop_id = 'local_<slug>').
+const LocalPrefix = "local_"
+
+var localSlugRe = regexp.MustCompile(`^[a-z0-9_]{2,40}$`)
+
+// Manager reune as operacoes de mods.
+type Manager struct {
+	Cfg      *config.Config
+	Store    *store.Store
+	Queue    *jobs.Queue
+	Runner   *steamcmd.Runner
+	Workshop *workshop.Client
+	Log      *slog.Logger
+	Now      func() time.Time
+}
+
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) log() *slog.Logger {
+	if m.Log == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return m.Log.With("component", "mods")
+}
+
+func usage(format string, a ...any) error { return cli.Codef(cli.ExitUsage, format, a...) }
+
+func checkType(t string) error {
+	if t != "mod" && t != "servermod" {
+		return usage("--type precisa ser mod ou servermod")
+	}
+	return nil
+}
+
+// AddRequest adiciona um mod do Workshop (ID ou link) ou um mod local ja importado ("local_<slug>").
+type AddRequest struct {
+	Instance    string `json:"-"`
+	Ref         string `json:"ref"`
+	Type        string `json:"type"`
+	Order       int    `json:"order,omitempty"` // 0 = no fim
+	Keys        *bool  `json:"keys,omitempty"`  // nil = padrao (mod: sim, servermod: nao)
+	RequestedBy string `json:"-"`
+}
+
+// AddResult descreve o mod adicionado.
+type AddResult struct {
+	WorkshopID    string  `json:"workshop_id"`
+	Name          string  `json:"name"`
+	ActiveVersion *string `json:"active_version"`
+	JobID         string  `json:"job_id,omitempty"` // download enfileirado, se ainda nao havia versao
+}
+
+type downloadPayload struct {
+	WorkshopID string `json:"workshop_id"`
+}
+
+// Add vincula o mod a instancia. Para mods Steam consulta a Web API (nome, existencia) e,
+// sem versao baixada, enfileira download_mod. A troca vale no proximo boot (spec §4.3).
+func (m *Manager) Add(ctx context.Context, req AddRequest) (AddResult, error) {
+	if err := checkType(req.Type); err != nil {
+		return AddResult{}, err
+	}
+	if _, err := m.Store.R.GetInstance(ctx, req.Instance); err != nil {
+		return AddResult{}, usage("instancia %s nao existe", req.Instance)
+	}
+	var id, name string
+	if strings.HasPrefix(req.Ref, LocalPrefix) {
+		mod, err := m.Store.R.GetMod(ctx, req.Ref)
+		if err != nil {
+			return AddResult{}, cli.Codef(cli.ExitPrecondition, "mod local %s nao foi importado (ord mod import-local)", req.Ref)
+		}
+		id, name = mod.WorkshopID, mod.Name
+	} else {
+		wid, err := workshop.ParseID(req.Ref)
+		if err != nil {
+			return AddResult{}, usage("%v", err)
+		}
+		items, err := m.Workshop.Details(ctx, []string{wid})
+		if err != nil {
+			return AddResult{}, cli.WithCode(cli.ExitSteamCMD, err)
+		}
+		it, ok := items[wid]
+		if !ok || it.RemoteStatus() != "ok" {
+			return AddResult{}, usage("item %s do Workshop indisponivel (%s)", wid, it.RemoteStatus())
+		}
+		if it.AppID != 0 && it.AppID != workshop.AppDayZ {
+			return AddResult{}, usage("item %s nao e do DayZ (app %d)", wid, it.AppID)
+		}
+		now := m.now().UnixMilli()
+		if err := m.Store.W.UpsertSteamMod(ctx, dbq.UpsertSteamModParams{WorkshopID: wid, Name: it.Title,
+			RemoteUpdatedAt: it.TimeUpdated * 1000, RemoteStatus: "ok", LastCheckedAt: &now}); err != nil {
+			return AddResult{}, err
+		}
+		id, name = wid, it.Title
+	}
+
+	copyKeys := int64(0)
+	if req.Type == "mod" {
+		copyKeys = 1
+	}
+	if req.Keys != nil {
+		copyKeys = 0
+		if *req.Keys {
+			copyKeys = 1
+		}
+	}
+	var active *string
+	if v, err := m.Store.R.LatestReadyVersion(ctx, id); err == nil {
+		active = &v
+	}
+	err := m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		order := int64(req.Order)
+		if order <= 0 {
+			n, err := q.NextLoadOrder(ctx, dbq.NextLoadOrderParams{InstanceID: req.Instance, ModType: req.Type})
+			if err != nil {
+				return err
+			}
+			order = n
+		}
+		err := q.InsertInstanceMod(ctx, dbq.InsertInstanceModParams{InstanceID: req.Instance, WorkshopID: id, ModType: req.Type,
+			LoadOrder: order, CopyKeys: copyKeys, ActiveVersion: active})
+		if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+			if strings.Contains(err.Error(), "load_order") {
+				return cli.Codef(cli.ExitConflict, "ja existe um %s na posicao %d; use ord mod reorder", req.Type, order)
+			}
+			return cli.Codef(cli.ExitConflict, "o mod %s ja esta na instancia %s", id, req.Instance)
+		}
+		if err != nil {
+			return err
+		}
+		return q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: req.Instance})
+	})
+	if err != nil {
+		return AddResult{}, err
+	}
+	res := AddResult{WorkshopID: id, Name: name, ActiveVersion: active}
+	if active == nil && !strings.HasPrefix(id, LocalPrefix) {
+		jobID, err := m.EnqueueDownload(ctx, id, req.RequestedBy)
+		if err != nil {
+			return res, err
+		}
+		res.JobID = jobID
+	}
+	return res, nil
+}
+
+// EnqueueDownload enfileira download_mod, reaproveitando um download ja pendente do mesmo item.
+func (m *Manager) EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error) {
+	payload, _ := json.Marshal(downloadPayload{WorkshopID: workshopID})
+	if id, err := m.Store.R.PendingModDownload(ctx, string(payload)); err == nil {
+		return id, nil
+	}
+	return m.Queue.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: downloadPayload{WorkshopID: workshopID}, RequestedBy: requestedBy})
+}
+
+// Remove desvincula o mod. As versoes ficam no deposito ate o GC.
+func (m *Manager) Remove(ctx context.Context, instance, workshopID string) error {
+	return m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		n, err := q.DeleteInstanceMod(ctx, dbq.DeleteInstanceModParams{InstanceID: instance, WorkshopID: workshopID})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return usage("o mod %s nao esta na instancia %s", workshopID, instance)
+		}
+		return q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: instance})
+	})
+}
+
+// Reorder define a ordem completa de um tipo. Em duas fases, porque o SQLite verifica UNIQUE linha
+// a linha e nao tem constraints adiaveis (spec §4.5, T-14).
+func (m *Manager) Reorder(ctx context.Context, instance, modType string, ids []string) error {
+	if err := checkType(modType); err != nil {
+		return err
+	}
+	return m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		cur, err := q.ModsOfType(ctx, dbq.ModsOfTypeParams{InstanceID: instance, ModType: modType})
+		if err != nil {
+			return err
+		}
+		if len(cur) != len(ids) {
+			return usage("--ids precisa listar todos os %d mods do tipo %s (recebidos %d)", len(cur), modType, len(ids))
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if seen[id] {
+				return usage("mod %s repetido em --ids", id)
+			}
+			seen[id] = true
+		}
+		for _, c := range cur {
+			if !seen[c] {
+				return usage("--ids nao inclui o mod %s", c)
+			}
+		}
+		if err := q.NegateLoadOrders(ctx, dbq.NegateLoadOrdersParams{InstanceID: instance, ModType: modType}); err != nil {
+			return err
+		}
+		for i, id := range ids {
+			if _, err := q.SetLoadOrder(ctx, dbq.SetLoadOrderParams{LoadOrder: int64(i + 1), InstanceID: instance, WorkshopID: id, ModType: modType}); err != nil {
+				return err
+			}
+		}
+		return q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: instance})
+	})
+}
+
+// Pin fixa uma versao (vazia = a ativa). Pin impede a atualizacao automatica daquele mod.
+func (m *Manager) Pin(ctx context.Context, instance, workshopID, version string) (string, error) {
+	im, err := m.Store.R.GetInstanceMod(ctx, dbq.GetInstanceModParams{InstanceID: instance, WorkshopID: workshopID})
+	if err != nil {
+		return "", usage("o mod %s nao esta na instancia %s", workshopID, instance)
+	}
+	if version == "" {
+		if im.ActiveVersion == nil {
+			return "", cli.Codef(cli.ExitPrecondition, "o mod %s ainda nao tem versao ativa", workshopID)
+		}
+		version = *im.ActiveVersion
+	}
+	if _, err := m.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: workshopID, Version: version}); err != nil {
+		return "", cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", version, workshopID)
+	}
+	if _, err := m.Store.W.SetPinnedVersion(ctx, dbq.SetPinnedVersionParams{PinnedVersion: &version, InstanceID: instance, WorkshopID: workshopID}); err != nil {
+		return "", err
+	}
+	_ = m.Store.W.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: instance})
+	return version, nil
+}
+
+// Unpin libera o mod para a atualizacao automatica.
+func (m *Manager) Unpin(ctx context.Context, instance, workshopID string) error {
+	n, err := m.Store.W.SetPinnedVersion(ctx, dbq.SetPinnedVersionParams{PinnedVersion: nil, InstanceID: instance, WorkshopID: workshopID})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return usage("o mod %s nao esta na instancia %s", workshopID, instance)
+	}
+	return nil
+}
+
+// Versions lista as versoes publicadas de um mod.
+func (m *Manager) Versions(ctx context.Context, workshopID string) ([]dbq.ModVersion, error) {
+	return m.Store.R.ListModVersions(ctx, workshopID)
+}
+
+// ImportLocal copia uma pasta para o deposito como local_<slug>/sha256-<hash> (spec §4.3).
+// Reimportar com conteudo novo cria outra versao; a origem nunca e vinculada a uma instancia.
+func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (string, string, error) {
+	if !localSlugRe.MatchString(slug) {
+		return "", "", usage("slug local %q invalido (use ^[a-z0-9_]{2,40}$)", slug)
+	}
+	if !filepath.IsAbs(path) {
+		return "", "", usage("--path precisa ser absoluto")
+	}
+	if st, err := os.Stat(path); err != nil || !st.IsDir() {
+		return "", "", usage("pasta %s nao existe", path)
+	}
+	id := LocalPrefix + slug
+	version, err := depot.LocalVersion(path)
+	if err != nil {
+		return "", "", err
+	}
+	pub, err := depot.Publish(m.Cfg.DepotDir, id, version, path)
+	if err != nil {
+		return "", "", err
+	}
+	if name == "" {
+		name = slug
+	}
+	if err := m.Store.W.UpsertLocalMod(ctx, dbq.UpsertLocalModParams{WorkshopID: id, Name: name, LocalSourcePath: &path}); err != nil {
+		return "", "", err
+	}
+	if err := m.recordVersion(ctx, id, version, pub); err != nil {
+		return "", "", err
+	}
+	return id, version, nil
+}
+
+func (m *Manager) recordVersion(ctx context.Context, id, version string, pub depot.Published) error {
+	keys, _ := json.Marshal(pub.BiKeys)
+	return m.Store.W.InsertModVersion(ctx, dbq.InsertModVersionParams{WorkshopID: id, Version: version, Path: pub.Path,
+		SizeBytes: pub.SizeBytes, ContentHash: pub.ContentHash, BikeysJson: string(keys), InstalledAt: m.now().UnixMilli()})
+}
+
+// ErrNoSteamUser indica que ORD_STEAM_USER nao foi configurado.
+var ErrNoSteamUser = errors.New("ORD_STEAM_USER nao configurado: defina a conta Steam dona do DayZ e rode 'ord steam auth'")
+
+// Download e o handler de download_mod: SteamCMD no cache, versao lida do .acf, copia para o deposito.
+func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int)) error {
+	var pl downloadPayload
+	if err := json.Unmarshal([]byte(job.PayloadJson), &pl); err != nil || pl.WorkshopID == "" {
+		return fmt.Errorf("payload de download invalido: %s", job.PayloadJson)
+	}
+	if m.Cfg.SteamUser == "" {
+		return ErrNoSteamUser
+	}
+	cache := filepath.Join(m.Cfg.DepotDir, "cache")
+	if err := os.MkdirAll(cache, 0o750); err != nil {
+		return err
+	}
+	_, err := m.Runner.Run(ctx, steamcmd.WorkshopDownloadArgs(cache, m.Cfg.SteamUser, pl.WorkshopID), func(l steamcmd.Line) {
+		if l.Progress >= 0 {
+			progress(int(l.Progress * 0.9))
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	// §4.3 passo 2: a versao e o timeupdated GRAVADO pelo SteamCMD, nao o da Web API.
+	acf := filepath.Join(cache, "steamapps", "workshop", "appworkshop_221100.acf")
+	f, err := os.Open(acf)
+	if err != nil {
+		return fmt.Errorf("download de %s concluido, mas %s nao existe: %w", pl.WorkshopID, acf, err)
+	}
+	items, err := steamcmd.ParseAppWorkshop(f)
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+	it, ok := items[pl.WorkshopID]
+	if !ok || it.TimeUpdated == "" {
+		return fmt.Errorf("o .acf nao registra o item %s", pl.WorkshopID)
+	}
+	ts, err := strconv.ParseInt(it.TimeUpdated, 10, 64)
+	if err != nil {
+		return fmt.Errorf("timeupdated invalido no .acf: %q", it.TimeUpdated)
+	}
+
+	src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
+	pub, err := depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, it.TimeUpdated, src)
+	if err != nil {
+		return err
+	}
+	if err := m.recordVersion(ctx, pl.WorkshopID, it.TimeUpdated, pub); err != nil {
+		return err
+	}
+	if err := m.Store.W.BumpRemoteUpdated(ctx, dbq.BumpRemoteUpdatedParams{NewUpdatedAt: ts * 1000, WorkshopID: pl.WorkshopID}); err != nil {
+		return err
+	}
+	if err := m.Store.W.ActivateFirstVersion(ctx, dbq.ActivateFirstVersionParams{ActiveVersion: &it.TimeUpdated, WorkshopID: pl.WorkshopID}); err != nil {
+		return err
+	}
+	m.log().Info("versao publicada no deposito", "workshop_id", pl.WorkshopID, "version", it.TimeUpdated,
+		"existed", pub.Existed, "bikeys", len(pub.BiKeys))
+	progress(100)
+	return nil
+}
+
+// AuthResult e o resultado de um login interativo.
+type AuthResult struct {
+	OK        bool `json:"ok"`
+	NeedGuard bool `json:"need_guard"`
+}
+
+// Auth faz login no SteamCMD para gravar a sessao em cache. A senha e o codigo nao sao guardados.
+func (m *Manager) Auth(ctx context.Context, user, password, guardCode string) (AuthResult, error) {
+	if user == "" || password == "" {
+		return AuthResult{}, usage("usuario e senha sao obrigatorios")
+	}
+	// Sem retentativas: repetir login pode bloquear a conta. Usa a mesma trava da fila do SteamCMD.
+	_, err := m.Runner.RunOnce(ctx, steamcmd.LoginArgs(user, password, guardCode), nil)
+	var se *steamcmd.Error
+	switch {
+	case err == nil:
+		return AuthResult{OK: true}, nil
+	case errors.As(err, &se) && se.Code == steamcmd.FailSteamGuard:
+		return AuthResult{NeedGuard: true}, nil
+	case errors.As(err, &se) && (se.Code == steamcmd.FailLogin || se.Code == steamcmd.FailAuthRequired):
+		return AuthResult{}, cli.Codef(cli.ExitAuth, "login Steam recusado (%s)", se.Code)
+	default:
+		return AuthResult{}, cli.WithCode(cli.ExitSteamCMD, err)
+	}
+}
+
+// IsNotFound ajuda a API a distinguir "nao encontrado".
+func IsNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }

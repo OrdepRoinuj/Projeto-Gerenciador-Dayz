@@ -173,7 +173,7 @@ func (q *Queries) InsertInstance(ctx context.Context, arg InsertInstanceParams) 
 }
 
 const listEnabledMods = `-- name: ListEnabledMods :many
-SELECT workshop_id, mod_type, active_version FROM instance_mods
+SELECT workshop_id, mod_type, active_version, copy_keys, auto_update, pinned_version FROM instance_mods
 WHERE instance_id = ? AND enabled = 1
 ORDER BY mod_type, load_order
 `
@@ -182,6 +182,9 @@ type ListEnabledModsRow struct {
 	WorkshopID    string
 	ModType       string
 	ActiveVersion *string
+	CopyKeys      int64
+	AutoUpdate    int64
+	PinnedVersion *string
 }
 
 func (q *Queries) ListEnabledMods(ctx context.Context, instanceID string) ([]ListEnabledModsRow, error) {
@@ -193,7 +196,14 @@ func (q *Queries) ListEnabledMods(ctx context.Context, instanceID string) ([]Lis
 	items := []ListEnabledModsRow{}
 	for rows.Next() {
 		var i ListEnabledModsRow
-		if err := rows.Scan(&i.WorkshopID, &i.ModType, &i.ActiveVersion); err != nil {
+		if err := rows.Scan(
+			&i.WorkshopID,
+			&i.ModType,
+			&i.ActiveVersion,
+			&i.CopyKeys,
+			&i.AutoUpdate,
+			&i.PinnedVersion,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -208,21 +218,39 @@ func (q *Queries) ListEnabledMods(ctx context.Context, instanceID string) ([]Lis
 }
 
 const listInstanceMods = `-- name: ListInstanceMods :many
-SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
-FROM instance_mods WHERE instance_id = ? ORDER BY mod_type, load_order
+SELECT im.workshop_id, im.mod_type, im.load_order, im.enabled, im.copy_keys, im.auto_update, im.active_version, im.pinned_version,
+       m.name, m.source, m.remote_status,
+       CAST(COALESCE((SELECT mv.version FROM mod_versions mv WHERE mv.workshop_id = im.workshop_id AND mv.status = 'ready'
+        ORDER BY mv.installed_at DESC, mv.version DESC LIMIT 1), '') AS TEXT) AS latest_version
+FROM instance_mods im JOIN mods m ON m.workshop_id = im.workshop_id
+WHERE im.instance_id = ? ORDER BY im.mod_type, im.load_order
 `
 
-func (q *Queries) ListInstanceMods(ctx context.Context, instanceID string) ([]InstanceMod, error) {
+type ListInstanceModsRow struct {
+	WorkshopID    string
+	ModType       string
+	LoadOrder     int64
+	Enabled       int64
+	CopyKeys      int64
+	AutoUpdate    int64
+	ActiveVersion *string
+	PinnedVersion *string
+	Name          string
+	Source        string
+	RemoteStatus  string
+	LatestVersion string
+}
+
+func (q *Queries) ListInstanceMods(ctx context.Context, instanceID string) ([]ListInstanceModsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listInstanceMods, instanceID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []InstanceMod{}
+	items := []ListInstanceModsRow{}
 	for rows.Next() {
-		var i InstanceMod
+		var i ListInstanceModsRow
 		if err := rows.Scan(
-			&i.InstanceID,
 			&i.WorkshopID,
 			&i.ModType,
 			&i.LoadOrder,
@@ -231,6 +259,10 @@ func (q *Queries) ListInstanceMods(ctx context.Context, instanceID string) ([]In
 			&i.AutoUpdate,
 			&i.ActiveVersion,
 			&i.PinnedVersion,
+			&i.Name,
+			&i.Source,
+			&i.RemoteStatus,
+			&i.LatestVersion,
 		); err != nil {
 			return nil, err
 		}

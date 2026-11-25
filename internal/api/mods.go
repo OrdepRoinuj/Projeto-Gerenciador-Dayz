@@ -1,0 +1,218 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+)
+
+// ModControl e o que a API usa do gerenciador de mods.
+type ModControl interface {
+	Add(ctx context.Context, req mods.AddRequest) (mods.AddResult, error)
+	Remove(ctx context.Context, instance, workshopID string) error
+	Reorder(ctx context.Context, instance, modType string, ids []string) error
+	Pin(ctx context.Context, instance, workshopID, version string) (string, error)
+	Unpin(ctx context.Context, instance, workshopID string) error
+	Versions(ctx context.Context, workshopID string) ([]dbq.ModVersion, error)
+	ImportLocal(ctx context.Context, slug, path, name string) (string, string, error)
+	Auth(ctx context.Context, user, password, guardCode string) (mods.AuthResult, error)
+}
+
+// ModVersion e uma versao publicada no deposito.
+type ModVersion struct {
+	WorkshopID  string        `json:"workshop_id"`
+	Version     string        `json:"version"`
+	Path        string        `json:"path"`
+	SizeBytes   int64         `json:"size_bytes"`
+	ContentHash string        `json:"content_hash"`
+	BiKeys      []depot.BiKey `json:"bikeys"`
+	Status      string        `json:"status"`
+	InstalledAt int64         `json:"installed_at"`
+}
+
+// ReorderRequest e o corpo de POST /v1/instances/{id}/mods/reorder.
+type ReorderRequest struct {
+	Type string   `json:"type"`
+	IDs  []string `json:"ids"`
+}
+
+// PinRequest e o corpo de POST .../pin.
+type PinRequest struct {
+	Version string `json:"version,omitempty"`
+}
+
+// LocalImport e o corpo de POST /v1/mods/local.
+type LocalImport struct {
+	Slug string `json:"slug"`
+	Path string `json:"path"`
+	Name string `json:"name,omitempty"`
+}
+
+// LocalImported e a resposta do import.
+type LocalImported struct {
+	WorkshopID string `json:"workshop_id"`
+	Version    string `json:"version"`
+}
+
+// SteamAuth e o corpo de POST /v1/steam/auth. A senha e o codigo so existem em memoria.
+type SteamAuth struct {
+	User      string `json:"user"`
+	Password  string `json:"password"`
+	GuardCode string `json:"guard_code,omitempty"`
+}
+
+func (s *Server) routesMods(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/instances/{id}/mods", s.addMod)
+	mux.HandleFunc("DELETE /v1/instances/{id}/mods/{mod}", s.removeMod)
+	mux.HandleFunc("POST /v1/instances/{id}/mods/reorder", s.reorderMods)
+	mux.HandleFunc("POST /v1/instances/{id}/mods/{mod}/pin", s.pinMod)
+	mux.HandleFunc("DELETE /v1/instances/{id}/mods/{mod}/pin", s.unpinMod)
+	mux.HandleFunc("GET /v1/mods/{mod}/versions", s.modVersions)
+	mux.HandleFunc("POST /v1/mods/local", s.importLocal)
+	mux.HandleFunc("POST /v1/steam/auth", s.steamAuth)
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(v); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return false
+	}
+	return true
+}
+
+func (s *Server) modsOrErr(w http.ResponseWriter) bool {
+	if s.Mods == nil {
+		writeErr(w, cli.Codef(cli.ExitError, "gerenciamento de mods indisponivel"))
+		return false
+	}
+	return true
+}
+
+func (s *Server) addMod(w http.ResponseWriter, r *http.Request) {
+	var req mods.AddRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	req.Instance, req.RequestedBy = r.PathValue("id"), actorOf(r)
+	res, err := s.Mods.Add(s.opCtx(), req)
+	s.record(r, req.Instance, "mod.add", err, map[string]any{"ref": req.Ref, "type": req.Type})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	status := http.StatusOK
+	if res.JobID != "" {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) removeMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	id, mod := r.PathValue("id"), r.PathValue("mod")
+	err := s.Mods.Remove(s.opCtx(), id, mod)
+	s.record(r, id, "mod.remove", err, map[string]any{"workshop_id": mod})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) reorderMods(w http.ResponseWriter, r *http.Request) {
+	var req ReorderRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	err := s.Mods.Reorder(s.opCtx(), id, req.Type, req.IDs)
+	s.record(r, id, "mod.reorder", err, map[string]any{"type": req.Type, "ids": req.IDs})
+	s.respondInstance(w, r, id, err)
+}
+
+func (s *Server) pinMod(w http.ResponseWriter, r *http.Request) {
+	var req PinRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	id, mod := r.PathValue("id"), r.PathValue("mod")
+	v, err := s.Mods.Pin(s.opCtx(), id, mod, req.Version)
+	s.record(r, id, "mod.pin", err, map[string]any{"workshop_id": mod, "version": v})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, PinRequest{Version: v})
+}
+
+func (s *Server) unpinMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	id, mod := r.PathValue("id"), r.PathValue("mod")
+	err := s.Mods.Unpin(s.opCtx(), id, mod)
+	s.record(r, id, "mod.unpin", err, map[string]any{"workshop_id": mod})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) modVersions(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	vs, err := s.Mods.Versions(r.Context(), r.PathValue("mod"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]ModVersion, 0, len(vs))
+	for _, v := range vs {
+		var keys []depot.BiKey
+		_ = json.Unmarshal([]byte(v.BikeysJson), &keys)
+		if keys == nil {
+			keys = []depot.BiKey{}
+		}
+		out = append(out, ModVersion{WorkshopID: v.WorkshopID, Version: v.Version, Path: v.Path, SizeBytes: v.SizeBytes,
+			ContentHash: v.ContentHash, BiKeys: keys, Status: v.Status, InstalledAt: v.InstalledAt})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) importLocal(w http.ResponseWriter, r *http.Request) {
+	var req LocalImport
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	id, v, err := s.Mods.ImportLocal(s.opCtx(), req.Slug, req.Path, req.Name)
+	s.record(r, "", "mod.import_local", err, map[string]any{"slug": req.Slug, "path": req.Path, "version": v})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, LocalImported{WorkshopID: id, Version: v})
+}
+
+func (s *Server) steamAuth(w http.ResponseWriter, r *http.Request) {
+	var req SteamAuth
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	res, err := s.Mods.Auth(s.opCtx(), req.User, req.Password, req.GuardCode)
+	// spec §3.6: a auditoria registra so o usuario.
+	s.record(r, "", "steam.auth", err, map[string]any{"user": req.User})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

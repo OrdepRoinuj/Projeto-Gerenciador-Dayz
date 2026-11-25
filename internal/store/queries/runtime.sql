@@ -8,7 +8,7 @@ INSERT INTO instance_server_cfg (instance_id, hostname, password_enc, admin_pass
 VALUES (?, ?, ?, ?, ?, ?);
 
 -- name: ListEnabledMods :many
-SELECT workshop_id, mod_type, active_version FROM instance_mods
+SELECT workshop_id, mod_type, active_version, copy_keys, auto_update, pinned_version FROM instance_mods
 WHERE instance_id = ? AND enabled = 1
 ORDER BY mod_type, load_order;
 
@@ -24,8 +24,12 @@ UPDATE jobs SET status = 'failed', error_message = 'daemon_restart', finished_at
 WHERE status = 'running';
 
 -- name: ListInstanceMods :many
-SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
-FROM instance_mods WHERE instance_id = ? ORDER BY mod_type, load_order;
+SELECT im.workshop_id, im.mod_type, im.load_order, im.enabled, im.copy_keys, im.auto_update, im.active_version, im.pinned_version,
+       m.name, m.source, m.remote_status,
+       CAST(COALESCE((SELECT mv.version FROM mod_versions mv WHERE mv.workshop_id = im.workshop_id AND mv.status = 'ready'
+        ORDER BY mv.installed_at DESC, mv.version DESC LIMIT 1), '') AS TEXT) AS latest_version
+FROM instance_mods im JOIN mods m ON m.workshop_id = im.workshop_id
+WHERE im.instance_id = ? ORDER BY im.mod_type, im.load_order;
 
 -- name: InsertInstance :exec
 INSERT INTO instances (id, name, status, desired_state, server_app_id, root_path, mission_template, mission_folder,

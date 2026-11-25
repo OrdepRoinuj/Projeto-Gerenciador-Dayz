@@ -149,7 +149,7 @@ func steamCmd(g *globals) *cobra.Command {
 		},
 	}
 	queue.AddCommand(list, watch, cancel)
-	steam.AddCommand(queue)
+	steam.AddCommand(queue, steamAuthCmd(g))
 	return steam
 }
 
