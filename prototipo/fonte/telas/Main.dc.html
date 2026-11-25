@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ToxicLoopZ — Instâncias</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;background:#0B0707}
+a{color:#FF6B6E}a:hover{color:#FF9A9C}
+</style>
+</helmet>
+<div style="position: relative; min-height: 1240px; background: radial-gradient(1200px 520px at 78% -10%, rgba(158,27,31,0.28), rgba(11,7,7,0) 70%), #0B0707; color: #F2E9E6; font-family: Inter, system-ui, sans-serif; display: flex; flex-wrap: wrap; box-sizing: border-box">
+
+  <!-- SIDEBAR -->
+  <aside style="position: relative; z-index: 30; flex: 1 1 272px; max-width: 100%; box-sizing: border-box; padding: 28px 20px; border-right: 1px solid #2E1818; background: rgba(20,13,13,0.85); display: flex; flex-direction: column; gap: 28px">
+    <div style="display: flex; align-items: center; gap: 12px">
+      <svg width="52" height="52" viewBox="0 0 64 64" role="img" aria-label="Emblema ToxicLoopZ: ouroboros com símbolo de risco biológico">
+        <circle cx="32" cy="32" r="27" fill="none" stroke="{{accent}}" stroke-width="5" stroke-dasharray="150 20" transform="rotate(-70 32 32)"></circle>
+        <path d="M50 12 l7 -2 -3 7 z" fill="{{accent}}"></path>
+        <circle cx="32" cy="24" r="7" fill="none" stroke="#F2E9E6" stroke-width="2.5"></circle>
+        <circle cx="25" cy="36" r="7" fill="none" stroke="#F2E9E6" stroke-width="2.5"></circle>
+        <circle cx="39" cy="36" r="7" fill="none" stroke="#F2E9E6" stroke-width="2.5"></circle>
+        <circle cx="32" cy="32" r="3.5" fill="{{accent}}"></circle>
+      </svg>
+      <div style="display: flex; flex-direction: column; gap: 2px">
+        <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 21px; letter-spacing: 0.04em">TOXICLOOP<span style="color: {{accent}}">Z</span></span>
+        <span style="font-size: 11px; font-weight: 600; letter-spacing: 0.18em; color: #C9AFAA">DIE · DIVISÃO ADM</span>
+      </div>
+    </div>
+
+    <button type="button" aria-expanded="{{menuExpanded}}" aria-controls="menu-areas" onClick="{{toggleMenu}}" style="display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 0 14px; box-sizing: border-box; border-radius: 10px; border: 1px solid rgba(229,56,59,0.5); background: #1A1010; color: #F2E9E6; cursor: pointer; text-align: left">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
+      <span style="display: flex; flex-direction: column; gap: 2px; flex: 1">
+        <span style="font-size: 10px; font-weight: 600; letter-spacing: 0.16em; color: #C9AFAA">ÁREA</span>
+        <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 13px; letter-spacing: 0.04em">INFRA &amp; OPERAÇÕES</span>
+      </span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#C9AFAA" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+    </button>
+
+    <nav aria-label="Navegação principal" style="display: flex; flex-direction: column; gap: 4px">
+      <a href="#" aria-current="page" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; background: rgba(229,56,59,0.14); color: #FFFFFF; text-decoration: none; font-weight: 600; font-size: 14px; box-shadow: inset 0 0 0 1px rgba(229,56,59,0.45)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect></svg>
+        Visão geral
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="13" width="18" height="7" rx="1.5"></rect><path d="M7 7.5h.01M7 16.5h.01"></path></svg>
+        Instâncias
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8"></path></svg>
+        Mods e Depósito
+        <span style="margin-left: auto; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #3A1F1F; color: #F2A93B">1</span>
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 21h16"></path></svg>
+        Fila SteamCMD
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 7h18v4H3zM5 11v9h14v-9M10 15h4"></path></svg>
+        Backups e Wipes
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 17l6-5-6-5M12 19h8"></path></svg>
+        RCon e Jogadores
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"></path></svg>
+        Auditoria
+      </a>
+      <a href="#" style="display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 8px; color: #D9C6C2; text-decoration: none; font-size: 14px">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"></path><circle cx="15" cy="6" r="2"></circle><circle cx="9" cy="12" r="2"></circle><circle cx="17" cy="18" r="2"></circle></svg>
+        Configurações
+      </a>
+    </nav>
+
+    <div style="margin-top: auto; padding: 14px; border-radius: 10px; border: 1px solid #2E1818; background: #120B0B; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #C9AFAA">
+      <div style="display: flex; align-items: center; gap: 8px; color: #F2E9E6; font-weight: 600">
+        <span style="width: 8px; height: 8px; border-radius: 50%; background: #5BD68C; box-shadow: 0 0 8px #5BD68C"></span>
+        ordd online
+      </div>
+      <span style="font-family: 'JetBrains Mono', monospace">v0.1.0 · pipe local</span>
+      <span style="font-family: 'JetBrains Mono', monospace">[HOST]</span>
+    </div>
+  </aside>
+
+  <!-- CONTEÚDO -->
+  <main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 36px 48px; display: flex; flex-direction: column; gap: 28px">
+
+    <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px">
+      <div style="display: flex; flex-direction: column; gap: 4px; margin-right: auto">
+        <h1 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 34px; letter-spacing: 0.02em">VISÃO GERAL</h1>
+        <p style="margin: 0; font-size: 14px; color: #C9AFAA">3 servidores DayZ gerenciados neste host</p>
+      </div>
+      <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; border-radius: 8px; border: 1px solid #3A1F1F; background: #140D0D; width: 260px; box-sizing: border-box; color: #C9AFAA">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M16.5 16.5L21 21"></path></svg>
+        <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Buscar instância</span>
+        <input type="search" placeholder="Buscar instância, mod, porta…" style="flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: #F2E9E6; font: inherit; font-size: 14px">
+      </label>
+      <button type="button" style="display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 20px; border: 0; border-radius: 8px; background: {{accent}}; color: #FFFFFF; font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 15px; letter-spacing: 0.06em; cursor: pointer; box-shadow: 0 0 24px rgba(229,56,59,0.35)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+        NOVA INSTÂNCIA
+      </button>
+    </header>
+
+    <!-- KPIs -->
+    <section aria-label="Resumo" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px">
+      <div style="padding: 20px; border-radius: 12px; border: 1px solid #2E1818; background: #140D0D; display: flex; flex-direction: column; gap: 8px">
+        <span style="font-size: 12px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">INSTÂNCIAS ATIVAS</span>
+        <span style="font-family: 'Chakra Petch', sans-serif; font-size: 36px; font-weight: 700">2<span style="font-size: 20px; color: #C9AFAA"> / 3</span></span>
+        <span style="font-size: 13px; color: #FF8A8C">1 em crash loop</span>
+      </div>
+      <div style="padding: 20px; border-radius: 12px; border: 1px solid #2E1818; background: #140D0D; display: flex; flex-direction: column; gap: 8px">
+        <span style="font-size: 12px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">JOGADORES ONLINE</span>
+        <span style="font-family: 'Chakra Petch', sans-serif; font-size: 36px; font-weight: 700">47<span style="font-size: 20px; color: #C9AFAA"> / 110</span></span>
+        <span style="font-size: 13px; color: #C9AFAA">via A2S, atualizado há 12 s</span>
+      </div>
+      <div style="padding: 20px; border-radius: 12px; border: 1px solid #2E1818; background: #140D0D; display: flex; flex-direction: column; gap: 8px">
+        <span style="font-size: 12px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">FILA STEAMCMD</span>
+        <span style="font-family: 'Chakra Petch', sans-serif; font-size: 36px; font-weight: 700">1<span style="font-size: 20px; color: #C9AFAA"> em execução</span></span>
+        <span style="font-size: 13px; color: #F2A93B">1 aguardando</span>
+      </div>
+      <div style="padding: 20px; border-radius: 12px; border: 1px solid rgba(229,56,59,0.45); background: #170D0D; display: flex; align-items: center; gap: 16px">
+        <svg width="72" height="72" viewBox="0 0 72 72" role="img" aria-label="Ciclo até o próximo restart: 80% concluído">
+          <circle cx="36" cy="36" r="30" fill="none" stroke="#3A1F1F" stroke-width="7"></circle>
+          <circle cx="36" cy="36" r="30" fill="none" stroke="{{accent}}" stroke-width="7" stroke-linecap="round" stroke-dasharray="151 189" transform="rotate(-90 36 36)"></circle>
+          <path d="M36 2 l6 4 -6 4 z" fill="{{accent}}"></path>
+        </svg>
+        <div style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 12px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">PRÓXIMO RESTART</span>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 26px; font-weight: 500">01:12:40</span>
+          <span style="font-size: 13px; color: #C9AFAA">DIE Deer Isle #1</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- CARDS DE INSTÂNCIA -->
+    <section aria-label="Lista de instâncias" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 20px">
+      <sc-for list="{{instances}}" as="it" hint-placeholder-count="3">
+        <article style="border-radius: 14px; border: 1px solid {{it.border}}; background: #140D0D; display: flex; flex-direction: column; overflow: hidden">
+          <div style="padding: 20px 20px 16px; display: flex; align-items: flex-start; gap: 12px; border-bottom: 1px solid #2E1818">
+            <div style="display: flex; flex-direction: column; gap: 4px; margin-right: auto; min-width: 0">
+              <h2 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-size: 20px; font-weight: 700">{{it.name}}</h2>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C9AFAA">{{it.slug}} · {{it.map}}</span>
+            </div>
+            <span style="display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.1em; white-space: nowrap; color: {{it.statusColor}}; background: {{it.statusBg}}">
+              <span style="width: 7px; height: 7px; border-radius: 50%; background: {{it.statusColor}}"></span>
+              {{it.statusLabel}}
+            </span>
+          </div>
+
+          <sc-if value="{{it.ok}}" hint-placeholder-val="{{ true }}">
+            <div style="padding: 18px 20px; display: flex; flex-direction: column; gap: 16px">
+              <div style="display: flex; flex-direction: column; gap: 8px">
+                <div style="display: flex; justify-content: space-between; font-size: 13px">
+                  <span style="color: #C9AFAA">Jogadores</span>
+                  <span style="font-weight: 600">{{it.players}}</span>
+                </div>
+                <div style="height: 8px; border-radius: 4px; background: #2A1717; overflow: hidden">
+                  <div style="height: 100%; width: {{it.playersPct}}; border-radius: 4px; background: {{accent}}; box-shadow: 0 0 12px rgba(229,56,59,0.6)"></div>
+                </div>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; font-size: 13px">
+                <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #C9AFAA; font-size: 12px">CPU</span><span style="font-weight: 600">{{it.cpu}}</span></div>
+                <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #C9AFAA; font-size: 12px">RAM</span><span style="font-weight: 600">{{it.ram}}</span></div>
+                <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #C9AFAA; font-size: 12px">Uptime</span><span style="font-weight: 600">{{it.uptime}}</span></div>
+                <div style="display: flex; flex-direction: column; gap: 2px"><span style="color: #C9AFAA; font-size: 12px">Próximo restart</span><span style="font-weight: 600">{{it.restart}}</span></div>
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px">
+                <span style="padding: 4px 8px; border-radius: 6px; background: #1E1212; border: 1px solid #2E1818">game {{it.game}}</span>
+                <span style="padding: 4px 8px; border-radius: 6px; background: #1E1212; border: 1px solid #2E1818">query {{it.query}}</span>
+                <span style="padding: 4px 8px; border-radius: 6px; background: #1E1212; border: 1px solid #2E1818">rcon {{it.rcon}} · local</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; font-size: 13px">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#C9AFAA" stroke-width="2" aria-hidden="true"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8"></path></svg>
+                <span>{{it.mods}} mods</span>
+                <span style="color: {{it.modsColor}}">· {{it.modsNote}}</span>
+              </div>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{it.crash}}" hint-placeholder-val="{{ false }}">
+            <div style="padding: 18px 20px; display: flex; flex-direction: column; gap: 14px">
+              <div style="padding: 14px; border-radius: 10px; background: rgba(229,56,59,0.10); border: 1px solid rgba(229,56,59,0.4); display: flex; flex-direction: column; gap: 6px">
+                <span style="font-weight: 600; font-size: 14px; color: #FF8A8C">Auto-restart pausado</span>
+                <span style="font-size: 13px; color: #E6D3CF">3 boots consecutivos falharam.</span>
+                <code style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #F2E9E6; white-space: pre-wrap">Missing addon 'ServerTweaks_Scripts'</code>
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px">
+                <span style="padding: 4px 8px; border-radius: 6px; background: #1E1212; border: 1px solid #2E1818">game {{it.game}}</span>
+                <span style="padding: 4px 8px; border-radius: 6px; background: #1E1212; border: 1px solid #2E1818">query {{it.query}}</span>
+                <span style="padding: 4px 8px; border-radius: 6px; background: #1E1212; border: 1px solid #2E1818">branch experimental</span>
+              </div>
+            </div>
+          </sc-if>
+
+          <div style="margin-top: auto; padding: 14px 20px; border-top: 1px solid #2E1818; display: flex; flex-wrap: wrap; gap: 8px">
+            <a href="Instancia.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; border-radius: 8px; background: #2A1416; color: #FFFFFF; text-decoration: none; font-size: 14px; font-weight: 600; box-shadow: inset 0 0 0 1px rgba(229,56,59,0.5)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 17l6-5-6-5M12 19h8"></path></svg>
+              {{it.primaryLabel}}
+            </a>
+            <button type="button" aria-label="Reiniciar instância" style="display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 8px; border: 1px solid #3A1F1F; background: transparent; color: #E6D3CF; cursor: pointer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5"></path></svg>
+            </button>
+            <button type="button" aria-label="Parar instância" style="display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 8px; border: 1px solid #3A1F1F; background: transparent; color: #E6D3CF; cursor: pointer">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1"></rect></svg>
+            </button>
+          </div>
+        </article>
+      </sc-for>
+    </section>
+
+    <!-- FILA + EVENTOS -->
+    <section style="display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 20px">
+      <div style="border-radius: 14px; border: 1px solid #2E1818; background: #140D0D; padding: 20px; display: flex; flex-direction: column; gap: 16px">
+        <h2 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-size: 18px; font-weight: 700; letter-spacing: 0.04em">FILA STEAMCMD</h2>
+        <div style="padding: 14px; border-radius: 10px; background: #1A1010; border: 1px solid #3A1F1F; display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; align-items: center; gap: 10px; font-size: 14px">
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; padding: 2px 8px; border-radius: 6px; background: rgba(229,56,59,0.15); color: #FF8A8C">download_mod</span>
+            <span style="font-weight: 600">Community-Online-Tools</span>
+            <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 13px">62%</span>
+          </div>
+          <div style="height: 6px; border-radius: 3px; background: #2A1717; overflow: hidden">
+            <div style="height: 100%; width: 62%; background: {{accent}}"></div>
+          </div>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C9AFAA">1564026768 → depot/cache · 184 MB de 297 MB</span>
+        </div>
+        <div style="padding: 14px; border-radius: 10px; border: 1px dashed #3A1F1F; display: flex; align-items: center; gap: 10px; font-size: 14px">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; padding: 2px 8px; border-radius: 6px; background: rgba(242,169,59,0.14); color: #F2A93B">update_server</span>
+          <span>AppID 223350 · stable</span>
+          <span style="margin-left: auto; font-size: 13px; color: #C9AFAA">na fila</span>
+        </div>
+      </div>
+
+      <div style="border-radius: 14px; border: 1px solid #2E1818; background: #140D0D; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+        <h2 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-size: 18px; font-weight: 700; letter-spacing: 0.04em">EVENTOS RECENTES</h2>
+        <ul style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 12px; font-size: 13px">
+          <sc-for list="{{events}}" as="ev" hint-placeholder-count="5">
+            <li style="display: flex; gap: 12px; align-items: baseline">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C9AFAA; flex: 0 0 auto">{{ev.time}}</span>
+              <span style="width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: {{ev.color}}; transform: translateY(-1px)"></span>
+              <span style="color: #F2E9E6">{{ev.text}}</span>
+            </li>
+          </sc-for>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- MENU HAMBÚRGUER ABERTO -->
+  <sc-if value="{{menuOpen}}" hint-placeholder-val="{{ false }}">
+    <div style="position: absolute; inset: 0">
+      <button type="button" aria-label="Fechar menu" onClick="{{closeMenu}}" style="position: absolute; inset: 0; z-index: 20; border: 0; background: rgba(5,2,2,0.72); cursor: pointer"></button>
+      <div id="menu-areas" role="dialog" aria-label="Menu de áreas" style="position: absolute; top: 372px; left: 20px; z-index: 40; width: 720px; max-width: calc(100% - 40px); box-sizing: border-box; background: #120B0B; border: 1px solid rgba(229,56,59,0.55); border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,0.7); padding: 20px 24px 24px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; align-items: center; gap: 12px">
+          <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 18px; letter-spacing: 0.1em; margin-right: auto">MENU</span>
+          <button type="button" aria-label="Fechar menu" onClick="{{closeMenu}}" style="width: 44px; height: 44px; border-radius: 8px; border: 1px solid #3A1F1F; background: transparent; color: #E6D3CF; cursor: pointer; display: inline-flex; align-items: center; justify-content: center">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+          </button>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px">
+        <section aria-label="Infra e Operações" style="display: flex; flex-direction: column; gap: 6px">
+          <div style="display: flex; align-items: center; gap: 10px; padding: 0 6px 6px">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="13" width="18" height="7" rx="1.5"></rect><path d="M7 7.5h.01M7 16.5h.01"></path></svg>
+            <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 15px; letter-spacing: 0.08em">INFRA &amp; OPERAÇÕES</span>
+            <span style="margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 0.12em; padding: 3px 8px; border-radius: 999px; background: rgba(229,56,59,0.16); color: #FF8A8C">ATUAL</span>
+          </div>
+          <sc-for list="{{opsLinks}}" as="l" hint-placeholder-count="8">
+            <a href="{{l.href}}" style="display: flex; align-items: center; min-height: 40px; padding: 0 14px; border-radius: 8px; text-decoration: none; font-size: 14px; color: {{l.color}}; background: {{l.bg}}; font-weight: {{l.weight}}">{{l.label}}</a>
+          </sc-for>
+        </section>
+
+        <section aria-label="Editor de Conteúdo" style="display: flex; flex-direction: column; gap: 6px; padding-left: 24px; border-left: 1px solid #2E1818">
+          <div style="display: flex; align-items: center; gap: 10px; padding: 0 6px 6px">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="2" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16v4zM13.5 6.5l4 4"></path></svg>
+            <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 15px; letter-spacing: 0.08em">EDITOR DE CONTEÚDO</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; margin: 0 6px 6px; padding: 8px 12px; border-radius: 8px; border: 1px solid #3A1F1F; font-size: 13px">
+            <span style="color: #C9AFAA">Instância</span>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; margin-left: auto">inst_deerisle_prod</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#C9AFAA" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+          </div>
+          <sc-for list="{{contentLinks}}" as="l" hint-placeholder-count="11">
+            <a href="{{l.href}}" style="display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 14px; border-radius: 8px; text-decoration: none; font-size: 14px; color: #D9C6C2">
+              {{l.label}}
+              <sc-if value="{{l.badge}}" hint-placeholder-val="{{ false }}">
+                <span style="margin-left: auto; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #3A1F1F; color: #F2A93B">{{l.badge}}</span>
+              </sc-if>
+            </a>
+          </sc-for>
+        </section>
+        </div>
+      </div>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#E5383B","options":["#E5383B","#C1121F","#FF4D4D","#9E1B1F"]},"menuOpen":{"editor":"boolean","default":false},"$preview":{"width":1440,"height":1240}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const ok = { statusLabel: 'RODANDO', statusColor: '#6EE7A0', statusBg: 'rgba(91,214,140,0.12)', border: '#2E1818', ok: true, crash: false, primaryLabel: 'Console' };
+    const crash = { statusLabel: 'CRASH LOOP', statusColor: '#FF8A8C', statusBg: 'rgba(229,56,59,0.16)', border: 'rgba(229,56,59,0.55)', ok: false, crash: true, primaryLabel: 'Ver logs' };
+    const open = this.state.open ?? (this.props.menuOpen ?? false);
+    const cur = { color: '#FFFFFF', bg: 'rgba(229,56,59,0.14)', weight: 600 };
+    const off = { color: '#D9C6C2', bg: 'transparent', weight: 400 };
+    return {
+      accent: this.props.accent ?? '#E5383B',
+      menuOpen: open,
+      menuExpanded: open ? 'true' : 'false',
+      toggleMenu: () => this.setState({ open: !open }),
+      closeMenu: () => this.setState({ open: false }),
+      opsLinks: [
+        { ...cur, label: 'Visão geral', href: '#' },
+        { ...off, label: 'Instâncias', href: '#' },
+        { ...off, label: 'Mods e Depósito', href: '#' },
+        { ...off, label: 'Fila SteamCMD', href: '#' },
+        { ...off, label: 'Backups e Wipes', href: '#' },
+        { ...off, label: 'RCon e Jogadores', href: 'Instancia.dc.html' },
+        { ...off, label: 'Auditoria', href: '#' },
+        { ...off, label: 'Configurações', href: '#' }
+      ],
+      contentLinks: [
+        { label: 'Loot (types.xml)', href: 'Conteudo.dc.html', badge: '' },
+        { label: 'Eventos', href: '#', badge: '' },
+        { label: 'Anexos e cargas', href: '#', badge: '' },
+        { label: 'Presets', href: '#', badge: '' },
+        { label: 'Globais', href: '#', badge: '' },
+        { label: 'Gameplay', href: '#', badge: '' },
+        { label: 'Loadout de spawn', href: '#', badge: '' },
+        { label: 'Clima', href: '#', badge: '' },
+        { label: 'Spawns no mapa', href: '#', badge: '' },
+        { label: 'Validador', href: '#', badge: '2' },
+        { label: 'Rascunho e publicação', href: '#', badge: '3' }
+      ],
+      instances: [
+        { ...ok, name: 'DIE Deer Isle #1', slug: 'inst_deerisle_prod', map: 'Deer Isle', players: '38 / 60', playersPct: '63%', cpu: '46% · 4 núcleos', ram: '9,8 GB', uptime: '4h 47m', restart: 'em 1h 12m', game: 2302, query: 27016, rcon: 2310, mods: 22, modsNote: '1 atualização pendente', modsColor: '#F2A93B' },
+        { ...ok, name: 'DIE Chernarus Hardcore', slug: 'inst_chernarus_prod', map: 'Chernarus', players: '9 / 40', playersPct: '23%', cpu: '22% · 4 núcleos', ram: '6,1 GB', uptime: '2h 03m', restart: 'em 3h 57m', game: 2402, query: 27026, rcon: 2410, mods: 14, modsNote: 'tudo em dia', modsColor: '#6EE7A0' },
+        { ...crash, name: 'DIE Staging', slug: 'inst_staging_exp', map: 'Deer Isle', game: 2502, query: 27036, rcon: 2510 }
+      ],
+      events: [
+        { time: '04:21', color: '#E5383B', text: 'inst_staging_exp entrou em crash loop (3/3)' },
+        { time: '04:18', color: '#F2A93B', text: 'Nova versão de Community-Online-Tools detectada; rollout até 04:48' },
+        { time: '04:02', color: '#C9AFAA', text: 'RCon: “Reinício em 10 minutos” enviado para inst_deerisle_prod' },
+        { time: '03:30', color: '#6EE7A0', text: 'Backup pre_update de inst_chernarus_prod concluído (412 MB)' },
+        { time: '03:29', color: '#C9AFAA', text: 'Admin reiniciou inst_chernarus_prod (motivo: manutenção)' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

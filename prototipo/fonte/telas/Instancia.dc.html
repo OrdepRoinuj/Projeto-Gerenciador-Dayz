@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ToxicLoopZ — Instância DIE Deer Isle #1</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;background:#0B0707}
+a{color:#FF6B6E}a:hover{color:#FF9A9C}
+</style>
+</helmet>
+<div style="min-height: 1240px; background: radial-gradient(1100px 480px at 20% -12%, rgba(158,27,31,0.26), rgba(11,7,7,0) 70%), #0B0707; color: #F2E9E6; font-family: Inter, system-ui, sans-serif; box-sizing: border-box; padding: 24px 36px 48px; display: flex; flex-direction: column; gap: 24px">
+
+  <!-- BARRA SUPERIOR -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px">
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 10px; min-height: 44px; text-decoration: none; color: #F2E9E6">
+      <svg width="36" height="36" viewBox="0 0 64 64" aria-hidden="true">
+        <circle cx="32" cy="32" r="27" fill="none" stroke="{{accent}}" stroke-width="5" stroke-dasharray="150 20" transform="rotate(-70 32 32)"></circle>
+        <path d="M50 12 l7 -2 -3 7 z" fill="{{accent}}"></path>
+        <circle cx="32" cy="24" r="7" fill="none" stroke="#F2E9E6" stroke-width="2.5"></circle>
+        <circle cx="25" cy="36" r="7" fill="none" stroke="#F2E9E6" stroke-width="2.5"></circle>
+        <circle cx="39" cy="36" r="7" fill="none" stroke="#F2E9E6" stroke-width="2.5"></circle>
+        <circle cx="32" cy="32" r="3.5" fill="{{accent}}"></circle>
+      </svg>
+      <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 17px; letter-spacing: 0.04em">TOXICLOOP<span style="color: {{accent}}">Z</span></span>
+    </a>
+    <nav aria-label="Trilha" style="font-size: 14px; color: #C9AFAA; display: flex; gap: 8px; align-items: center">
+      <a href="Main.dc.html" style="color: #C9AFAA; text-decoration: none">Instâncias</a>
+      <span aria-hidden="true">/</span>
+      <span style="color: #F2E9E6">inst_deerisle_prod</span>
+    </nav>
+  </header>
+
+  <!-- CABEÇALHO DA INSTÂNCIA -->
+  <section style="display: flex; flex-wrap: wrap; align-items: center; gap: 20px; padding: 22px 24px; border-radius: 14px; border: 1px solid #2E1818; background: #140D0D">
+    <div style="display: flex; flex-direction: column; gap: 6px; margin-right: auto">
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+        <h1 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-size: 30px; font-weight: 700">DIE Deer Isle #1</h1>
+        <span style="display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: #6EE7A0; background: rgba(91,214,140,0.12)">
+          <span style="width: 7px; height: 7px; border-radius: 50%; background: #6EE7A0"></span>RODANDO
+        </span>
+      </div>
+      <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #C9AFAA">PID 14820 · build 16492811 · ord.deerisle · game 2302 · query 27016 · rcon 127.0.0.1:2310</span>
+    </div>
+    <div style="display: flex; flex-wrap: wrap; gap: 10px">
+      <button type="button" style="min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid #3A1F1F; background: transparent; color: #E6D3CF; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer">#lock</button>
+      <button type="button" style="min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid #3A1F1F; background: transparent; color: #E6D3CF; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer">Backup agora</button>
+      <button type="button" style="min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid rgba(229,56,59,0.6); background: transparent; color: #FF8A8C; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer">Parar</button>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border: 0; border-radius: 8px; background: {{accent}}; color: #FFFFFF; font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 15px; letter-spacing: 0.05em; cursor: pointer; box-shadow: 0 0 22px rgba(229,56,59,0.35)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5"></path></svg>
+        REINICIAR COM AVISO
+      </button>
+    </div>
+  </section>
+
+  <!-- ABAS -->
+  <nav aria-label="Seções da instância" style="display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid #2E1818">
+    <a href="#" aria-current="page" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; color: #FFFFFF; text-decoration: none; font-weight: 600; font-size: 14px; border-bottom: 2px solid {{accent}}">Console</a>
+    <a href="#" style="display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; color: #D9C6C2; text-decoration: none; font-size: 14px">Mods <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #3A1F1F; color: #F2A93B">1</span></a>
+    <a href="#" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; color: #D9C6C2; text-decoration: none; font-size: 14px">Jogadores</a>
+    <a href="#" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; color: #D9C6C2; text-decoration: none; font-size: 14px">serverDZ.cfg</a>
+    <a href="#" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; color: #D9C6C2; text-decoration: none; font-size: 14px">Backups</a>
+    <a href="#" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; color: #D9C6C2; text-decoration: none; font-size: 14px">Automação</a>
+  </nav>
+
+  <div style="display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start">
+
+    <!-- CONSOLE -->
+    <section aria-label="Console" style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+        <span style="font-size: 13px; color: #C9AFAA; margin-right: 4px">Fonte:</span>
+        <button type="button" aria-pressed="true" style="min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(229,56,59,0.6); background: rgba(229,56,59,0.14); color: #FFFFFF; font-family: 'JetBrains Mono', monospace; font-size: 12px; cursor: pointer">.RPT</button>
+        <button type="button" aria-pressed="true" style="min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(229,56,59,0.6); background: rgba(229,56,59,0.14); color: #FFFFFF; font-family: 'JetBrains Mono', monospace; font-size: 12px; cursor: pointer">script</button>
+        <button type="button" aria-pressed="false" style="min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid #3A1F1F; background: transparent; color: #D9C6C2; font-family: 'JetBrains Mono', monospace; font-size: 12px; cursor: pointer">crash</button>
+        <button type="button" aria-pressed="false" style="min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid #3A1F1F; background: transparent; color: #D9C6C2; font-family: 'JetBrains Mono', monospace; font-size: 12px; cursor: pointer">.ADM</button>
+        <button type="button" aria-pressed="true" style="min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(229,56,59,0.6); background: rgba(229,56,59,0.14); color: #FFFFFF; font-family: 'JetBrains Mono', monospace; font-size: 12px; cursor: pointer">rcon</button>
+        <span style="margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: #C9AFAA">
+          <span style="width: 8px; height: 8px; border-radius: 50%; background: {{accent}}; box-shadow: 0 0 8px {{accent}}"></span>
+          Seguindo ao vivo
+        </span>
+      </div>
+
+      <div role="log" aria-label="Saída do servidor" style="height: 560px; overflow: auto; box-sizing: border-box; padding: 16px 18px; border-radius: 12px; border: 1px solid #2E1818; background: #080505; font-family: 'JetBrains Mono', monospace; font-size: 13px; line-height: 1.75; display: flex; flex-direction: column">
+        <sc-for list="{{lines}}" as="ln" hint-placeholder-count="14">
+          <div style="display: flex; gap: 14px; white-space: pre-wrap">
+            <span style="color: #8F7773; flex: 0 0 auto">{{ln.t}}</span>
+            <span style="flex: 0 0 64px; font-weight: 500; color: {{ln.color}}">{{ln.lvl}}</span>
+            <span style="color: #E6D3CF; min-width: 0">{{ln.msg}}</span>
+          </div>
+        </sc-for>
+      </div>
+
+      <form style="display: flex; gap: 10px; align-items: stretch">
+        <label style="flex: 1; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 14px; border-radius: 10px; border: 1px solid #3A1F1F; background: #140D0D">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: {{accent}}; font-weight: 500">RCon&gt;</span>
+          <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Comando RCon</span>
+          <input type="text" placeholder="say -1 Bem-vindos ao DIE" style="flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: #F2E9E6; font-family: 'JetBrains Mono', monospace; font-size: 13px">
+        </label>
+        <button type="button" style="min-height: 48px; padding: 0 22px; border: 0; border-radius: 10px; background: #2A1416; color: #FFFFFF; font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 14px; letter-spacing: 0.06em; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(229,56,59,0.6)">ENVIAR</button>
+      </form>
+      <p style="margin: 0; font-size: 12px; color: #C9AFAA">Todo comando RCon é registrado na auditoria com seu usuário e IP.</p>
+    </section>
+
+    <!-- COLUNA DIREITA -->
+    <aside style="flex: 1 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 20px">
+
+      <section aria-label="Ciclo de restart" style="padding: 22px; border-radius: 14px; border: 1px solid rgba(229,56,59,0.45); background: #170D0D; display: flex; flex-direction: column; align-items: center; gap: 18px">
+        <h2 style="margin: 0; align-self: flex-start; font-family: 'Chakra Petch', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: 0.06em">O LOOP</h2>
+        <div style="position: relative; width: 200px; height: 200px">
+          <svg width="200" height="200" viewBox="0 0 200 200" role="img" aria-label="Faltam 1 hora e 12 minutos para o restart programado">
+            <circle cx="100" cy="100" r="84" fill="none" stroke="#2E1818" stroke-width="12"></circle>
+            <circle cx="100" cy="100" r="84" fill="none" stroke="{{accent}}" stroke-width="12" stroke-linecap="round" stroke-dasharray="422 528" transform="rotate(-90 100 100)"></circle>
+            <path d="M100 6 l12 10 -12 10 z" fill="{{accent}}"></path>
+          </svg>
+          <div style="position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px">
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 30px; font-weight: 500">01:12:40</span>
+            <span style="font-size: 12px; letter-spacing: 0.12em; color: #C9AFAA">ATÉ O RESTART</span>
+          </div>
+        </div>
+        <ol style="margin: 0; padding: 0; list-style: none; width: 100%; display: flex; flex-direction: column; gap: 10px; font-size: 13px">
+          <sc-for list="{{steps}}" as="st" hint-placeholder-count="6">
+            <li style="display: flex; gap: 12px; align-items: center">
+              <span style="flex: 0 0 64px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C9AFAA">{{st.at}}</span>
+              <span style="width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; border: 2px solid {{accent}}"></span>
+              <span>{{st.text}}</span>
+            </li>
+          </sc-for>
+        </ol>
+      </section>
+
+      <section aria-label="Jogadores conectados" style="padding: 20px; border-radius: 14px; border: 1px solid #2E1818; background: #140D0D; display: flex; flex-direction: column; gap: 12px">
+        <div style="display: flex; align-items: baseline; gap: 8px">
+          <h2 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: 0.06em">JOGADORES</h2>
+          <span style="margin-left: auto; font-size: 13px; color: #C9AFAA">38 / 60</span>
+        </div>
+        <ul style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column">
+          <sc-for list="{{players}}" as="p" hint-placeholder-count="5">
+            <li style="display: flex; align-items: center; gap: 12px; min-height: 44px; border-bottom: 1px solid #241414; font-size: 14px">
+              <span style="font-weight: 600">{{p.name}}</span>
+              <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C9AFAA">{{p.ping}} ms · {{p.time}}</span>
+              <button type="button" aria-label="Ações para o jogador" style="width: 36px; height: 36px; border-radius: 8px; border: 1px solid #3A1F1F; background: transparent; color: #D9C6C2; cursor: pointer">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>
+              </button>
+            </li>
+          </sc-for>
+        </ul>
+        <a href="#" style="font-size: 13px; text-decoration: none">Ver todos os 38 jogadores</a>
+      </section>
+    </aside>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#E5383B","options":["#E5383B","#C1121F","#FF4D4D","#9E1B1F"]},"$preview":{"width":1440,"height":1240}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const info = '#C9AFAA', warn = '#F2A93B', ok = '#6EE7A0', acc = this.props.accent ?? '#E5383B';
+    return {
+      accent: acc,
+      lines: [
+        { t: '04:24:58', lvl: 'BE', color: info, msg: 'RCon admin #0 (127.0.0.1:53122) logged in' },
+        { t: '04:25:02', lvl: 'INFO', color: info, msg: 'Player "Kodiak" (id=7656…4821) is connected' },
+        { t: '04:25:04', lvl: 'SCRIPT', color: '#E6D3CF', msg: '[CF] RPC handler registered: COT_Permissions' },
+        { t: '04:25:31', lvl: 'WARN', color: warn, msg: "types.xml: 'Mag_FAL_20Rnd' sem lifetime, usando padrão" },
+        { t: '04:25:47', lvl: 'INFO', color: info, msg: 'Player "Raven" (id=7656…1190) is connected' },
+        { t: '04:26:02', lvl: 'RCON', color: acc, msg: 'say -1 "Reinício em 10 minutos" (por ToxicLoopZ)' },
+        { t: '04:26:40', lvl: 'INFO', color: info, msg: 'Player "Mira" disconnected; character saved' },
+        { t: '04:27:05', lvl: 'A2S', color: ok, msg: '38/60 jogadores · fila 0 · deerisle' },
+        { t: '04:27:12', lvl: 'SCRIPT', color: '#E6D3CF', msg: '[Expansion] Market: 1.204 itens carregados' },
+        { t: '04:27:30', lvl: 'WARN', color: warn, msg: 'Server FPS caiu para 31 por 4 s' },
+        { t: '04:28:01', lvl: 'INFO', color: info, msg: 'Player "Bastion" (id=7656…3307) is connected' },
+        { t: '04:28:15', lvl: 'RCON', color: acc, msg: 'players → 38 jogadores listados' },
+        { t: '04:28:44', lvl: 'INFO', color: info, msg: 'Persistence: autosave concluído em 1,8 s' },
+        { t: '04:29:03', lvl: 'A2S', color: ok, msg: '38/60 jogadores · fila 0 · deerisle' }
+      ],
+      steps: [
+        { at: '−10 min', text: 'Aviso global (say -1)' },
+        { at: '−5 min', text: 'Aviso global' },
+        { at: '−1 min', text: '#lock: bloqueia novas entradas' },
+        { at: '00:00', text: '#shutdown e espera até 90 s' },
+        { at: '+', text: 'Backup pre_update e mods novos' },
+        { at: '+', text: 'Boot e health check (A2S + RCon)' }
+      ],
+      players: [
+        { name: 'Kodiak', ping: 42, time: '1h 22m' },
+        { name: 'Raven', ping: 58, time: '58m' },
+        { name: 'Bastion', ping: 37, time: '12m' },
+        { name: 'Nyx', ping: 91, time: '2h 04m' },
+        { name: 'Hollow', ping: 64, time: '33m' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

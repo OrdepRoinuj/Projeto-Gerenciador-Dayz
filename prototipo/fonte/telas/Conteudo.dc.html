@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ToxicLoopZ — Editor de Conteúdo: Loot</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;background:#0B0707}
+a{color:#FF6B6E}a:hover{color:#FF9A9C}
+</style>
+</helmet>
+<div style="position: relative; min-height: 1240px; background: radial-gradient(1200px 520px at 78% -10%, rgba(158,27,31,0.28), rgba(11,7,7,0) 70%), #0B0707; color: #F2E9E6; font-family: Inter, system-ui, sans-serif; display: flex; flex-wrap: wrap; box-sizing: border-box">
+
+  <!-- SIDEBAR -->
+  <aside style="position: relative; z-index: 30; flex: 1 1 272px; max-width: 100%; box-sizing: border-box; padding: 28px 20px; border-right: 1px solid #2E1818; background: rgba(20,13,13,0.85); display: flex; flex-direction: column; gap: 22px">
+    <div style="display: flex; align-items: center; gap: 12px">
+      <svg width="52" height="52" viewBox="0 0 64 64" role="img" aria-label="Emblema ToxicLoopZ">
+        <circle cx="32" cy="32" r="27" fill="none" stroke="{{accent}}" stroke-width="5" stroke-dasharray="150 20" transform="rotate(-70 32 32)"></circle>
+        <circle cx="32" cy="32" r="3.5" fill="{{accent}}"></circle>
+      </svg>
+      <div style="display: flex; flex-direction: column; gap: 2px">
+        <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 21px; letter-spacing: 0.04em">TOXICLOOP<span style="color: {{accent}}">Z</span></span>
+        <span style="font-size: 11px; font-weight: 600; letter-spacing: 0.18em; color: #C9AFAA">DIE · DIVISÃO ADM</span>
+      </div>
+    </div>
+
+    <a href="Main.dc.html" aria-label="Abrir menu de áreas" style="display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 0 14px; box-sizing: border-box; border-radius: 10px; border: 1px solid rgba(229,56,59,0.5); background: #1A1010; color: #F2E9E6; text-decoration: none">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
+      <span style="display: flex; flex-direction: column; gap: 2px; flex: 1">
+        <span style="font-size: 10px; font-weight: 600; letter-spacing: 0.16em; color: #C9AFAA">ÁREA</span>
+        <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 12px; letter-spacing: 0.02em; white-space: nowrap">EDITOR DE CONTEÚDO</span>
+      </span>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#C9AFAA" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+    </a>
+
+    <label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.1em; color: #C9AFAA">
+      INSTÂNCIA
+      <select style="min-height: 44px; padding: 0 12px; border-radius: 8px; border: 1px solid #3A1F1F; background: #140D0D; color: #F2E9E6; font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0">
+        <option>inst_deerisle_prod</option>
+        <option>inst_chernarus_prod</option>
+        <option>inst_staging_exp</option>
+      </select>
+    </label>
+
+    <nav aria-label="Telas do Editor de Conteúdo" style="display: flex; flex-direction: column; gap: 2px">
+      <sc-for list="{{nav}}" as="n" hint-placeholder-count="11">
+        <a href="#" style="display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 8px; text-decoration: none; font-size: 14px; color: {{n.color}}; background: {{n.bg}}; font-weight: {{n.weight}}; box-shadow: {{n.ring}}">
+          {{n.label}}
+          <sc-if value="{{n.badge}}" hint-placeholder-val="{{ false }}">
+            <span style="margin-left: auto; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #3A1F1F; color: #F2A93B">{{n.badge}}</span>
+          </sc-if>
+        </a>
+      </sc-for>
+    </nav>
+
+    <div style="margin-top: auto; padding: 14px; border-radius: 10px; border: 1px solid #2E1818; background: #120B0B; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #C9AFAA">
+      <div style="display: flex; align-items: center; gap: 8px; color: #F2E9E6; font-weight: 600">
+        <span style="width: 8px; height: 8px; border-radius: 50%; background: #5BD68C; box-shadow: 0 0 8px #5BD68C"></span>
+        ordd online
+      </div>
+      <span style="font-family: 'JetBrains Mono', monospace">v0.3.0 · F3</span>
+    </div>
+  </aside>
+
+  <!-- CONTEÚDO -->
+  <main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 36px 48px; display: flex; flex-direction: column; gap: 22px">
+
+    <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px">
+      <div style="display: flex; flex-direction: column; gap: 4px; margin-right: auto">
+        <span style="font-size: 12px; font-weight: 600; letter-spacing: 0.14em; color: #C9AFAA">EDITOR DE CONTEÚDO · inst_deerisle_prod · ord.deerisle</span>
+        <h1 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 34px; letter-spacing: 0.02em">LOOT <span style="font-family: 'JetBrains Mono', monospace; font-size: 18px; font-weight: 500; color: #C9AFAA">types.xml + 3 arquivos registrados</span></h1>
+      </div>
+      <a href="#" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid #3A1F1F; color: #E6D3CF; text-decoration: none; font-size: 14px; font-weight: 600">Importar tipos de um mod</a>
+    </header>
+
+    <!-- RASCUNHO -->
+    <section aria-label="Rascunho" style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 16px 20px; border-radius: 12px; border: 1px solid rgba(242,169,59,0.45); background: rgba(242,169,59,0.07)">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F2A93B" stroke-width="2" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16v4zM13.5 6.5l4 4"></path></svg>
+      <div style="display: flex; flex-direction: column; gap: 3px; margin-right: auto">
+        <span style="font-weight: 600; font-size: 15px">Rascunho com 3 alterações não publicadas</span>
+        <span style="font-size: 13px; color: #E6D3CF">Validador: <span style="color: #6EE7A0; font-weight: 600">0 erros</span> · <span style="color: #F2A93B; font-weight: 600">2 avisos</span> · instância rodando: a publicação vale no próximo boot</span>
+      </div>
+      <a href="#" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid #3A1F1F; color: #E6D3CF; text-decoration: none; font-size: 14px; font-weight: 600">Ver diff</a>
+      <button type="button" style="min-height: 44px; padding: 0 16px; border-radius: 8px; border: 1px solid rgba(229,56,59,0.6); background: transparent; color: #FFFFFF; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer">Publicar no próximo boot</button>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border: 0; border-radius: 8px; background: {{accent}}; color: #FFFFFF; font-family: 'Chakra Petch', sans-serif; font-weight: 700; font-size: 14px; letter-spacing: 0.05em; cursor: pointer; box-shadow: 0 0 22px rgba(229,56,59,0.35)">PUBLICAR E REINICIAR COM AVISO</button>
+    </section>
+
+    <!-- FILTROS -->
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px">
+      <label style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; border-radius: 8px; border: 1px solid #3A1F1F; background: #140D0D; width: 280px; box-sizing: border-box; color: #C9AFAA">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M16.5 16.5L21 21"></path></svg>
+        <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Buscar classe</span>
+        <input type="search" placeholder="Buscar classe, uso, tag…" style="flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: #F2E9E6; font: inherit; font-size: 14px">
+      </label>
+      <sc-for list="{{chips}}" as="c" hint-placeholder-count="7">
+        <button type="button" aria-pressed="{{c.pressed}}" style="min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid {{c.border}}; background: {{c.bg}}; color: {{c.color}}; font: inherit; font-size: 13px; cursor: pointer">{{c.label}}</button>
+      </sc-for>
+      <span style="margin-left: auto; font-size: 13px; color: #C9AFAA">2.184 tipos · 3 alterados</span>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start">
+
+      <!-- TABELA -->
+      <div style="flex: 999 1 620px; min-width: 0; border-radius: 12px; border: 1px solid #2E1818; background: #140D0D; overflow-x: auto">
+        <table style="width: 100%; border-collapse: collapse; font-size: 13px; min-width: 720px">
+          <thead>
+            <tr style="text-align: left; color: #C9AFAA; font-size: 11px; letter-spacing: 0.1em">
+              <th scope="col" style="padding: 14px 16px; font-weight: 600; border-bottom: 1px solid #2E1818">CLASSE</th>
+              <th scope="col" style="padding: 14px 8px; font-weight: 600; border-bottom: 1px solid #2E1818">ORIGEM</th>
+              <th scope="col" style="padding: 14px 8px; font-weight: 600; border-bottom: 1px solid #2E1818">CATEGORIA</th>
+              <th scope="col" style="padding: 14px 8px; font-weight: 600; border-bottom: 1px solid #2E1818; text-align: right">NOMINAL</th>
+              <th scope="col" style="padding: 14px 8px; font-weight: 600; border-bottom: 1px solid #2E1818; text-align: right">MIN</th>
+              <th scope="col" style="padding: 14px 8px; font-weight: 600; border-bottom: 1px solid #2E1818; text-align: right">LIFETIME</th>
+              <th scope="col" style="padding: 14px 16px 14px 8px; font-weight: 600; border-bottom: 1px solid #2E1818">USOS · TIER</th>
+            </tr>
+          </thead>
+          <tbody>
+            <sc-for list="{{rows}}" as="r" hint-placeholder-count="10">
+              <tr style="background: {{r.bg}}; box-shadow: {{r.ring}}">
+                <td style="padding: 12px 16px; border-bottom: 1px solid #241414; font-family: 'JetBrains Mono', monospace; font-size: 13px; white-space: nowrap">
+                  <span style="display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: {{r.dot}}"></span>{{r.cls}}
+                </td>
+                <td style="padding: 12px 8px; border-bottom: 1px solid #241414; color: {{r.originColor}}; font-size: 12px; white-space: nowrap">{{r.origin}}</td>
+                <td style="padding: 12px 8px; border-bottom: 1px solid #241414; color: #E6D3CF">{{r.cat}}</td>
+                <td style="padding: 12px 8px; border-bottom: 1px solid #241414; text-align: right; font-family: 'JetBrains Mono', monospace; color: {{r.nomColor}}; font-weight: {{r.nomWeight}}">{{r.nom}}</td>
+                <td style="padding: 12px 8px; border-bottom: 1px solid #241414; text-align: right; font-family: 'JetBrains Mono', monospace; color: {{r.minColor}}; font-weight: {{r.minWeight}}">{{r.min}}</td>
+                <td style="padding: 12px 8px; border-bottom: 1px solid #241414; text-align: right; font-family: 'JetBrains Mono', monospace; color: #E6D3CF">{{r.life}}</td>
+                <td style="padding: 12px 16px 12px 8px; border-bottom: 1px solid #241414; color: #C9AFAA; white-space: nowrap">{{r.usage}}</td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- DETALHE DO ITEM -->
+      <aside aria-label="Item selecionado" style="flex: 1 1 320px; min-width: 0; border-radius: 12px; border: 1px solid rgba(229,56,59,0.45); background: #170D0D; padding: 20px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; flex-direction: column; gap: 4px">
+          <span style="font-size: 11px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">ITEM SELECIONADO</span>
+          <h2 style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 22px; font-weight: 500">AKM</h2>
+          <span style="font-size: 12px; color: #C9AFAA">db/types.xml · linha 1.284 · vanilla</span>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+          <sc-for list="{{fields}}" as="f" hint-placeholder-count="8">
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #C9AFAA">
+              {{f.label}}
+              <input type="text" value="{{f.value}}" style="min-height: 40px; padding: 0 10px; border-radius: 8px; border: 1px solid {{f.border}}; background: #0F0909; color: #F2E9E6; font-family: 'JetBrains Mono', monospace; font-size: 13px">
+            </label>
+          </sc-for>
+        </div>
+        <div style="font-size: 12px; color: #F2A93B">nominal alterado de 4 para 6 (no rascunho)</div>
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <span style="font-size: 11px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">FLAGS</span>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px">
+            <label style="display: inline-flex; align-items: center; gap: 6px"><input type="checkbox" checked="checked"> count_in_cargo</label>
+            <label style="display: inline-flex; align-items: center; gap: 6px"><input type="checkbox" checked="checked"> count_in_hoarder</label>
+            <label style="display: inline-flex; align-items: center; gap: 6px"><input type="checkbox" checked="checked"> count_in_map</label>
+            <label style="display: inline-flex; align-items: center; gap: 6px"><input type="checkbox" checked="checked"> count_in_player</label>
+            <label style="display: inline-flex; align-items: center; gap: 6px"><input type="checkbox"> crafted</label>
+            <label style="display: inline-flex; align-items: center; gap: 6px"><input type="checkbox"> deloot</label>
+          </div>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <span style="font-size: 11px; font-weight: 600; letter-spacing: 0.12em; color: #C9AFAA">USOS E TIERS</span>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px">
+            <span style="padding: 4px 10px; border-radius: 999px; background: #241414; border: 1px solid #3A1F1F; font-size: 12px">Military</span>
+            <span style="padding: 4px 10px; border-radius: 999px; background: #241414; border: 1px solid #3A1F1F; font-size: 12px">Tier3</span>
+            <span style="padding: 4px 10px; border-radius: 999px; background: #241414; border: 1px solid #3A1F1F; font-size: 12px">Tier4</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- VALIDADOR -->
+    <section aria-label="Avisos do validador" style="border-radius: 12px; border: 1px solid #2E1818; background: #140D0D; padding: 18px 20px; display: flex; flex-direction: column; gap: 10px">
+      <h2 style="margin: 0; font-family: 'Chakra Petch', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: 0.06em">VALIDADOR · 2 AVISOS</h2>
+      <sc-for list="{{warnings}}" as="w" hint-placeholder-count="2">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13px">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 2px 8px; border-radius: 6px; background: rgba(242,169,59,0.14); color: #F2A93B">AVISO</span>
+          <span style="color: #E6D3CF">{{w.text}}</span>
+          <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #C9AFAA">{{w.where}}</span>
+        </div>
+      </sc-for>
+    </section>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#E5383B","options":["#E5383B","#C1121F","#FF4D4D","#9E1B1F"]},"$preview":{"width":1440,"height":1240}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const acc = this.props.accent ?? '#E5383B';
+    const navItem = (label, badge, current) => current
+      ? { label, badge, color: '#FFFFFF', bg: 'rgba(229,56,59,0.14)', weight: 600, ring: 'inset 0 0 0 1px rgba(229,56,59,0.45)' }
+      : { label, badge, color: '#D9C6C2', bg: 'transparent', weight: 400, ring: 'none' };
+    const chip = (label, on) => on
+      ? { label, pressed: 'true', border: 'rgba(229,56,59,0.6)', bg: 'rgba(229,56,59,0.14)', color: '#FFFFFF' }
+      : { label, pressed: 'false', border: '#3A1F1F', bg: 'transparent', color: '#D9C6C2' };
+    const plain = { bg: 'transparent', ring: 'none', dot: 'transparent', originColor: '#C9AFAA', nomColor: '#E6D3CF', nomWeight: 400, minColor: '#E6D3CF', minWeight: 400 };
+    const row = (cls, origin, cat, nom, min, life, usage, extra) => ({ ...plain, cls, origin, cat, nom, min, life, usage, ...(extra || {}) });
+    const changed = { dot: '#F2A93B' };
+    const mod = { originColor: '#9DB4FF' };
+    const hot = { color: '#F2A93B', weight: 600 };
+    return {
+      accent: acc,
+      nav: [
+        navItem('Loot (types.xml)', '3', true), navItem('Eventos', '', false), navItem('Anexos e cargas', '', false),
+        navItem('Presets', '', false), navItem('Globais', '', false), navItem('Gameplay', '', false),
+        navItem('Loadout de spawn', '', false), navItem('Clima', '', false), navItem('Spawns no mapa', '', false),
+        navItem('Validador', '2', false), navItem('Rascunho e publicação', '3', false)
+      ],
+      chips: [chip('Todas', false), chip('Armas', true), chip('Roupas', false), chip('Comida', false), chip('Ferramentas', false), chip('Só alterados', false), chip('Origem: mods', false)],
+      rows: [
+        row('AKM', 'vanilla', 'weapons', '6', '2', '28800', 'Military · T3 T4', { ...changed, bg: 'rgba(229,56,59,0.10)', ring: 'inset 0 0 0 1px rgba(229,56,59,0.55)', nomColor: hot.color, nomWeight: hot.weight }),
+        row('M4A1', 'vanilla', 'weapons', '3', '1', '28800', 'Military · T4'),
+        row('Mosin9130', 'vanilla', 'weapons', '20', '12', '28800', 'Hunting, Village · T1 T2'),
+        row('SVD', 'vanilla', 'weapons', '2', '1', '28800', 'Military · T4'),
+        row('Mag_AKM_30Rnd', 'vanilla', 'weapons', '18', '10', '14400', 'Military, Police · T3 T4'),
+        row('Expansion_M16', '@DayZ-Expansion-Weapons', 'weapons', '3', '1', '28800', 'Military · T4', { ...changed, ...mod, minColor: hot.color, minWeight: hot.weight }),
+        row('Expansion_Kar98', '@DayZ-Expansion-Weapons', 'weapons', '6', '3', '28800', 'Hunting · T2 T3', { ...mod }),
+        row('Ruger1022', 'vanilla', 'weapons', '14', '8', '28800', 'Hunting, Village · T1', { ...changed, nomColor: hot.color, nomWeight: hot.weight }),
+        row('CZ527', 'vanilla', 'weapons', '8', '4', '28800', 'Hunting · T2 T3'),
+        row('FAL', 'vanilla', 'weapons', '2', '1', '28800', 'Military · T4')
+      ],
+      fields: [
+        { label: 'nominal', value: '6', border: 'rgba(242,169,59,0.7)' },
+        { label: 'min', value: '2', border: '#3A1F1F' },
+        { label: 'lifetime (s)', value: '28800', border: '#3A1F1F' },
+        { label: 'restock (s)', value: '0', border: '#3A1F1F' },
+        { label: 'quantmin', value: '-1', border: '#3A1F1F' },
+        { label: 'quantmax', value: '-1', border: '#3A1F1F' },
+        { label: 'cost', value: '100', border: '#3A1F1F' },
+        { label: 'categoria', value: 'weapons', border: '#3A1F1F' }
+      ],
+      warnings: [
+        { text: 'Classe Mag_STANAG_60Rnd usada em cfgspawnabletypes.xml não existe em nenhum arquivo de tipos', where: 'cfgspawnabletypes.xml:412' },
+        { text: 'Evento StaticHeliCrash não tem pontos em cfgeventspawns.xml', where: 'db/events.xml:88' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

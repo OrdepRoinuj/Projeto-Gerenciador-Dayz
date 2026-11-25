@@ -1,0 +1,17 @@
+{
+  "v": 3,
+  "createdOnFiles": { "v": 1, "at": "2026-11-25T04:30:00Z" },
+  "title": "ToxicLoopZ — Protótipo do Painel",
+  "launch": { "view": "canvas" },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": { "x": 0, "y": 0, "w": 1440, "h": 1240, "title": "Infra & Operações — Visão geral (tela inicial)", "expand": "fill", "is_interactive": true },
+    "Instancia.dc.html": { "x": 1520, "y": 0, "w": 1440, "h": 1240, "title": "Infra & Operações — Instância: console e RCon", "expand": "fill", "is_interactive": true },
+    "Conteudo.dc.html": { "x": 3040, "y": 0, "w": 1440, "h": 1240, "title": "Editor de Conteúdo — Loot (types.xml)", "expand": "fill", "is_interactive": true }
+  },
+  "order": ["Main.dc.html", "Instancia.dc.html", "Conteudo.dc.html"],
+  "notes": {
+    "titulo": { "x": 0, "y": -300, "text": "ToxicLoopZ · Infra & Operações e Editor de Conteúdo", "kind": "title1", "maxW": 4480 }
+  },
+  "designSystems": []
+}
