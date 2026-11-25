@@ -20,6 +20,7 @@ type Provisioning interface {
 // JobControl cancela jobs da fila.
 type JobControl interface {
 	Cancel(ctx context.Context, id string) error
+	Track(ctx context.Context, jobType, instanceID, requestedBy string, payload any, fn func(ctx context.Context) error) error
 }
 
 // Job e a representacao de um job da fila.

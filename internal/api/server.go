@@ -27,6 +27,7 @@ type Lifecycle interface {
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string, opt supervisor.StopOptions) error
 	Relink(ctx context.Context, id string) ([]depot.Change, error)
+	Restart(ctx context.Context, id string, opt supervisor.RestartOptions) error
 }
 
 // Server atende a API local.
@@ -55,6 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/instances/{id}", s.getInstance)
 	mux.HandleFunc("POST /v1/instances/{id}/start", s.start)
 	mux.HandleFunc("POST /v1/instances/{id}/stop", s.stop)
+	mux.HandleFunc("POST /v1/instances/{id}/restart", s.restart)
 	mux.HandleFunc("POST /v1/instances/{id}/relink", s.relink)
 	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
 	s.routesJobs(mux)
@@ -182,7 +184,7 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err := s.Sup.Stop(s.opCtx(), id, supervisor.StopOptions{Force: req.Force})
+	err := s.Sup.Stop(s.opCtx(), id, supervisor.StopOptions{Force: req.Force, WarnMins: req.WarnMins, Reason: req.Reason})
 	action := "instance.stop"
 	if req.Force {
 		action = "instance.force_kill"
@@ -252,4 +254,33 @@ func writeErr(w http.ResponseWriter, err error) {
 		status = http.StatusGatewayTimeout
 	}
 	writeJSON(w, status, Error{Message: err.Error(), ExitCode: code})
+}
+
+func (s *Server) restart(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req RestartRequest
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	var warn []int
+	if req.WarnMins != nil {
+		warn = *req.WarnMins
+	} else if inst, err := s.Store.R.GetInstance(r.Context(), id); err == nil {
+		_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
+	}
+	reason := req.Reason
+	if reason == "" {
+		reason = "manutencao"
+	}
+	run := func(ctx context.Context) error {
+		return s.Sup.Restart(ctx, id, supervisor.RestartOptions{WarnMins: warn, Reason: reason})
+	}
+	var err error
+	if s.Jobs != nil {
+		err = s.Jobs.Track(s.opCtx(), "restart", id, actorOf(r), map[string]any{"reason": reason, "warn_mins": warn}, run)
+	} else {
+		err = run(s.opCtx())
+	}
+	s.record(r, id, "instance.restart", err, map[string]any{"reason": reason})
+	s.respondInstance(w, r, id, err)
 }

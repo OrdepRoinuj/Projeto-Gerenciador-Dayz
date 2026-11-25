@@ -114,7 +114,15 @@ type LinkChange struct {
 
 // StopRequest e o corpo de POST /v1/instances/{id}/stop.
 type StopRequest struct {
-	Force bool `json:"force"`
+	Force    bool   `json:"force"`
+	WarnMins []int  `json:"warn_mins,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// RestartRequest e o corpo de POST /v1/instances/{id}/restart. Sem warn_mins usa os da instancia.
+type RestartRequest struct {
+	Reason   string `json:"reason,omitempty"`
+	WarnMins *[]int `json:"warn_mins,omitempty"`
 }
 
 // Health e a resposta de GET /v1/health.

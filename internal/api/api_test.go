@@ -54,6 +54,8 @@ func (f *fakeSup) Stop(_ context.Context, _ string, opt supervisor.StopOptions) 
 	return f.stopErr
 }
 
+func (f *fakeSup) Restart(context.Context, string, supervisor.RestartOptions) error { return nil }
+
 func (f *fakeSup) Relink(context.Context, string) ([]depot.Change, error) {
 	return []depot.Change{{Link: `C:\x\server\@1`, Action: "created", Target: `C:\depot\mods\1\10`}}, nil
 }

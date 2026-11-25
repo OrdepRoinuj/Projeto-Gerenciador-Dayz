@@ -146,6 +146,7 @@ func Main() {
 		exit(1, false)
 	}
 	srv.Handler = func(cmd string) string {
+		logf("RCON> %s", cmd)
 		switch cmd {
 		case "#shutdown":
 			select {

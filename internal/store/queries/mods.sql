@@ -82,3 +82,29 @@ WHERE id = ? AND status NOT IN ('stopped', 'crashed', 'crash_loop');
 
 -- name: ClearConfigPending :exec
 UPDATE instances SET config_pending_restart = 0 WHERE id = ?;
+
+-- name: ListLinkedSteamMods :many
+SELECT DISTINCT m.workshop_id FROM mods m JOIN instance_mods im ON im.workshop_id = m.workshop_id
+WHERE m.source = 'steam' ORDER BY m.workshop_id;
+
+-- name: UpdateRemoteState :exec
+UPDATE mods SET remote_updated_at = MAX(remote_updated_at, CAST(sqlc.arg(updated_ms) AS INTEGER)),
+                remote_status = sqlc.arg(status), last_checked_at = sqlc.arg(checked_at)
+WHERE workshop_id = sqlc.arg(workshop_id);
+
+-- name: ListServerApps :many
+SELECT DISTINCT server_app_id FROM instances ORDER BY server_app_id;
+
+-- name: ListAllModVersions :many
+SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at, m.name, m.source
+FROM mod_versions mv JOIN mods m ON m.workshop_id = mv.workshop_id
+ORDER BY mv.workshop_id, mv.installed_at DESC, mv.version DESC;
+
+-- name: ListModReferences :many
+SELECT instance_id, workshop_id, active_version, pinned_version FROM instance_mods;
+
+-- name: MarkVersionGCPending :exec
+UPDATE mod_versions SET status = 'gc_pending' WHERE workshop_id = ? AND version = ?;
+
+-- name: DeleteModVersion :exec
+DELETE FROM mod_versions WHERE workshop_id = ? AND version = ?;

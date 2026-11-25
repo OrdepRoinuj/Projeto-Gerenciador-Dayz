@@ -1,0 +1,84 @@
+package doctor_test
+
+import (
+	"context"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/doctor"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+)
+
+func find(fs []doctor.Finding, check string) (doctor.Finding, bool) {
+	for _, f := range fs {
+		if f.Check == check {
+			return f, true
+		}
+	}
+	return doctor.Finding{}, false
+}
+
+func TestDoctor(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	key, _ := secrets.GenerateKey()
+	cfg := &config.Config{DataDir: dir, DepotDir: filepath.Join(dir, "depot"), SteamCMDPath: filepath.Join(dir, "nao", "steamcmd.exe"),
+		MasterKey: hex.EncodeToString(key), Env: "development"}
+
+	fs := doctor.Run(ctx, cfg, st, doctor.Options{})
+	f, _ := find(fs, "migrations")
+	assert.Equal(t, doctor.Error, f.Level, "banco sem migracao")
+	require.True(t, doctor.HasErrors(fs))
+
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	// instancia parada com mod cuja junction nao existe, messages.xml com shutdown e outro gerenciador
+	root := filepath.Join(dir, "instances", "i1")
+	server := filepath.Join(root, "server")
+	require.NoError(t, os.MkdirAll(filepath.Join(server, "battleye"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(server, "DayZServer_x64.exe"), []byte("x"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(server, "battleye", "BEServer_x64.dll"), []byte("x"), 0o640))
+	msgDir := filepath.Join(server, "mpmissions", "ord.chernarusplus", "db")
+	require.NoError(t, os.MkdirAll(msgDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(msgDir, "messages.xml"), []byte("<messages><message><deadline>240</deadline><shutdown>1</shutdown></message></messages>"), 0o640))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".dayz-manager"), 0o750))
+	require.NoError(t, os.MkdirAll(depot.VersionDir(cfg.DepotDir, "111", "1"), 0o750))
+	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{ID: "i1", Name: "i1", RootPath: root,
+		MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus", PortSlot: 0, GamePort: 32302,
+		QueryPort: 32316, RconPort: 32310, RconPasswordEnc: "x", CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
+	_, _ = st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('111','CF','steam')`)
+	_, _ = st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('111','1',?,1,'h',1)`, depot.VersionDir(cfg.DepotDir, "111", "1"))
+	_, _ = st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('i1','111','mod',1,1,'1')`)
+
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{})
+	for check, level := range map[string]string{"master_key": doctor.OK, "audit_chain": doctor.OK, "steamcmd": doctor.Warn,
+		"junctions": doctor.Error, "other_manager": doctor.Warn, "messages_xml": doctor.Warn} {
+		f, ok := find(fs, check)
+		require.True(t, ok, check)
+		assert.Equal(t, level, f.Level, "%s: %s", check, f.Message)
+	}
+
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{Fix: true})
+	f, _ = find(fs, "junctions")
+	assert.Equal(t, doctor.Fixed, f.Level)
+	got, err := depot.ReadJunction(filepath.Join(server, "@111"))
+	require.NoError(t, err)
+	assert.Equal(t, depot.VersionDir(cfg.DepotDir, "111", "1"), got)
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{})
+	f, _ = find(fs, "junctions")
+	assert.Equal(t, doctor.OK, f.Level)
+}

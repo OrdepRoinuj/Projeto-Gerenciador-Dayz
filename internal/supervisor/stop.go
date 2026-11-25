@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
@@ -19,11 +20,14 @@ type StopOptions struct {
 	// Force encerra a forca quando o RCon esta indisponivel. A CLI exige confirmacao e audita
 	// instance.force_kill (spec §5.6).
 	Force bool
+	// WarnMins sao os avisos progressivos em minutos antes do #shutdown (ex.: [10, 5, 1]); spec §5.3.
+	WarnMins []int
+	// Reason aparece nos avisos e nos logs.
+	Reason string
 }
 
-// Stop faz a parada graciosa: #lock, #shutdown e espera ate ORD_SHUTDOWN_TIMEOUT_SEC.
+// Stop faz a parada graciosa: avisos (say -1), #lock, #shutdown e espera ate ORD_SHUTDOWN_TIMEOUT_SEC.
 // Sem RCon e sem Force, recusa (exit 9) e deixa a instancia rodando.
-// Os avisos progressivos (say -1 com warn_mins) entram junto com os comandos da CLI.
 func (s *Supervisor) Stop(ctx context.Context, id string, opt StopOptions) error {
 	unlock := s.lock(id)
 	defer unlock()
@@ -31,58 +35,179 @@ func (s *Supervisor) Stop(ctx context.Context, id string, opt StopOptions) error
 	if err != nil {
 		return err
 	}
+	return s.stopLocked(ctx, &inst, opt, StatusStopped)
+}
+
+// RestartOptions controla um restart.
+type RestartOptions struct {
+	WarnMins []int
+	Reason   string
+	// BeforeStart roda com a instancia parada, antes do boot (ex.: app_update do servidor no apply_update).
+	BeforeStart func(ctx context.Context) error
+}
+
+// Restart para graciosamente (com avisos), roda BeforeStart e sobe de novo. Uma instancia parada
+// apenas sobe. Toda a sequencia segura a trava da instancia (spec §3.3).
+func (s *Supervisor) Restart(ctx context.Context, id string, opt RestartOptions) error {
+	unlock := s.lock(id)
+	defer unlock()
+	inst, err := s.load(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch inst.Status {
+	case StatusRunning, StatusFrozen:
+		s.log.Info("restart", "instance", id, "reason", opt.Reason, "warn_mins", opt.WarnMins)
+		if err := s.stopLocked(ctx, &inst, StopOptions{WarnMins: opt.WarnMins, Reason: opt.Reason}, StatusRunning); err != nil {
+			return err
+		}
+	case StatusStopped, StatusCrashed, StatusCrashLoop:
+	default:
+		return conflict("instancia %s em %s; restart indisponivel agora", id, inst.Status)
+	}
+	if opt.BeforeStart != nil {
+		if err := opt.BeforeStart(ctx); err != nil {
+			return err
+		}
+	}
+	inst, err = s.load(ctx, id)
+	if err != nil {
+		return err
+	}
+	if inst.Status == StatusCrashLoop {
+		inst.CrashCount, inst.RestartPaused = 0, 0
+	}
+	inst.DesiredState = StatusRunning
+	return s.boot(ctx, &inst)
+}
+
+// stopLocked e a parada comum a Stop e Restart. desired e o desired_state final.
+func (s *Supervisor) stopLocked(ctx context.Context, inst *dbq.Instance, opt StopOptions, desired string) error {
+	id := inst.ID
 	switch inst.Status {
 	case StatusStopped, StatusCrashed, StatusCrashLoop:
-		if inst.DesiredState != StatusStopped {
-			inst.DesiredState = StatusStopped
-			s.saveBG(&inst)
+		if inst.DesiredState != desired {
+			inst.DesiredState = desired
+			s.saveBG(inst)
 		}
 		return nil
 	}
 
-	w := s.currentWatcher(id)
-	if w != nil {
-		w.stopping.Store(true)
-	}
-	ident, ok := identityOf(inst)
+	ident, ok := identityOf(*inst)
 	p, err := proc.Open(ident)
+	w := s.currentWatcher(id)
 	if !ok || errors.Is(err, proc.ErrNotRunning) || errors.Is(err, proc.ErrMismatch) {
-		s.markStopped(&inst, w)
+		if w != nil {
+			w.stopping.Store(true)
+		}
+		s.markStopped(inst, w)
+		inst.DesiredState = desired
+		s.saveBG(inst)
 		return nil
 	}
 	if err != nil {
-		if w != nil {
-			w.stopping.Store(false)
-		}
 		return fmt.Errorf("supervisor: reabrindo processo de %s: %w", id, err)
 	}
 	defer p.Close()
 
-	prevStatus, prevDesired := inst.Status, inst.DesiredState
-	inst.Status, inst.DesiredState = StatusStopping, StatusStopped
-	if err := s.save(ctx, &inst); err != nil {
-		return err
-	}
-
-	client, err := s.dialRCon(ctx, inst)
+	client, err := s.dialRCon(ctx, *inst)
 	if err != nil {
-		if opt.Force || prevStatus == StatusFrozen {
+		if opt.Force || inst.Status == StatusFrozen {
 			s.log.Warn("ALERTA instance.force_kill: RCon indisponivel, encerrando a forca", "alert", "force_kill", "instance", id, "err", err)
+			if w != nil {
+				w.stopping.Store(true)
+			}
 			s.killAndWait(p)
-			s.markStopped(&inst, w)
+			s.markStopped(inst, w)
+			inst.DesiredState = desired
+			s.saveBG(inst)
 			return nil
-		}
-		inst.Status, inst.DesiredState = prevStatus, prevDesired
-		s.saveBG(&inst)
-		if w != nil {
-			w.stopping.Store(false)
 		}
 		return cli.WithCode(cli.ExitPrecondition,
 			fmt.Errorf("RCon de %s indisponivel para parada graciosa (%w); a instancia continua rodando; use --force para encerrar a forca", id, err))
 	}
 	defer func() { _ = client.Close() }()
 
-	return s.shutdownAndWait(ctx, &inst, w, p, client)
+	// Avisos com a instancia ainda em running: os jogadores continuam no servidor (spec §5.3).
+	if err := s.warn(ctx, *inst, client, opt.WarnMins, opt.Reason); err != nil {
+		return err
+	}
+
+	if w != nil {
+		w.stopping.Store(true)
+	}
+	inst.Status, inst.DesiredState = StatusStopping, desired
+	if err := s.save(ctx, inst); err != nil {
+		return err
+	}
+	err = s.shutdownAndWait(ctx, inst, w, p, client)
+	if inst.DesiredState != desired {
+		inst.DesiredState = desired
+		s.saveBG(inst)
+	}
+	return err
+}
+
+// warn envia "say -1" em cada minuto de mins (ordem decrescente) e #lock aos 60 s (spec §5.3).
+// A unidade e Options.WarnUnit (1 min; menor nos testes).
+func (s *Supervisor) warn(ctx context.Context, inst dbq.Instance, client *rcon.Client, mins []int, reason string) error {
+	if len(mins) == 0 {
+		return nil
+	}
+	ms := slices.Clone(mins)
+	slices.Sort(ms)
+	slices.Reverse(ms)
+	unit := s.opt.WarnUnit
+	start := s.opt.Now()
+	end := start.Add(time.Duration(ms[0]) * unit)
+	locked := false
+	sleepUntil := func(t time.Time) error {
+		d := t.Sub(s.opt.Now())
+		if d <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	msg := func(m int) string {
+		txt := fmt.Sprintf("O servidor sera reiniciado em %d minuto(s).", m)
+		if m == 1 {
+			txt = "O servidor sera reiniciado em 1 minuto. Va para um lugar seguro."
+		}
+		if reason != "" {
+			txt += " Motivo: " + reason
+		}
+		return "say -1 " + txt
+	}
+	for _, m := range ms {
+		if m <= 0 {
+			continue
+		}
+		if err := sleepUntil(end.Add(-time.Duration(m) * unit)); err != nil {
+			return err
+		}
+		if _, err := client.Command(ctx, msg(m)); err != nil {
+			s.log.Warn("aviso RCon sem resposta", "instance", inst.ID, "err", err)
+		}
+		if m == 1 && !locked {
+			if _, err := client.Command(ctx, "#lock"); err == nil {
+				locked = true
+			}
+		}
+	}
+	if !locked {
+		if err := sleepUntil(end.Add(-unit)); err != nil {
+			return err
+		}
+		_, _ = client.Command(ctx, "#lock")
+	}
+	return sleepUntil(end)
 }
 
 // shutdownAndWait envia #lock e #shutdown e espera o processo sair; esgotado o prazo, mata

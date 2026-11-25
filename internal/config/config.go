@@ -73,6 +73,11 @@ type Config struct {
 	SteamCMDRetries int    // retentativas para falhas transitorias (spec §5.1)
 	SteamUser       string // conta Steam dona do DayZ, para o Workshop (a senha nunca e guardada)
 
+	ModCheckInterval     time.Duration // checagem em lote da Steam Web API (spec §5.1)
+	ServerCheckInterval  time.Duration // checagem do buildid do servidor
+	ClientUpdateMaxDelay time.Duration // atraso maximo de rollout de mods de cliente e do servidor (spec §5.2)
+	DepotKeepVersions    int           // versoes recentes mantidas por mod mesmo sem uso (GC)
+
 	MasterKeyFile string
 	MasterKey     string // hex; so aceito com Env=development
 
@@ -129,6 +134,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("liveness_failures", 4)
 	v.SetDefault("crash_loop_max", 3)
 	v.SetDefault("steamcmd_retries", 3)
+	v.SetDefault("mod_check_interval", "15m")
+	v.SetDefault("server_check_interval", "30m")
+	v.SetDefault("client_update_max_delay", "30m")
+	v.SetDefault("depot_keep_versions", 2)
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "json")
 }
@@ -140,6 +149,7 @@ var knownKeys = []string{
 	"master_key_file", "master_key",
 	"shutdown_timeout_sec", "rpt_inspect_sec", "ready_timeout_sec", "liveness_interval_sec", "liveness_failures", "crash_loop_max",
 	"log_level", "log_format", "steamcmd_retries", "steam_user",
+	"mod_check_interval", "server_check_interval", "client_update_max_delay", "depot_keep_versions",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -205,18 +215,22 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 			BaseQuery: v.GetInt("port_base_query"), StrideQuery: v.GetInt("port_stride_query"),
 			RConOffset: v.GetInt("port_rcon_offset"), MaxSlots: v.GetInt("port_max_slots"),
 		},
-		MasterKeyFile:    v.GetString("master_key_file"),
-		MasterKey:        v.GetString("master_key"),
-		ShutdownTimeout:  time.Duration(v.GetInt("shutdown_timeout_sec")) * time.Second,
-		RPTInspect:       time.Duration(v.GetInt("rpt_inspect_sec")) * time.Second,
-		ReadyTimeout:     time.Duration(v.GetInt("ready_timeout_sec")) * time.Second,
-		LivenessInterval: time.Duration(v.GetInt("liveness_interval_sec")) * time.Second,
-		LivenessFailures: v.GetInt("liveness_failures"),
-		CrashLoopMax:     v.GetInt("crash_loop_max"),
-		SteamCMDRetries:  v.GetInt("steamcmd_retries"),
-		SteamUser:        v.GetString("steam_user"),
-		LogLevel:         strings.ToLower(v.GetString("log_level")),
-		LogFormat:        strings.ToLower(v.GetString("log_format")),
+		MasterKeyFile:        v.GetString("master_key_file"),
+		MasterKey:            v.GetString("master_key"),
+		ShutdownTimeout:      time.Duration(v.GetInt("shutdown_timeout_sec")) * time.Second,
+		RPTInspect:           time.Duration(v.GetInt("rpt_inspect_sec")) * time.Second,
+		ReadyTimeout:         time.Duration(v.GetInt("ready_timeout_sec")) * time.Second,
+		LivenessInterval:     time.Duration(v.GetInt("liveness_interval_sec")) * time.Second,
+		LivenessFailures:     v.GetInt("liveness_failures"),
+		CrashLoopMax:         v.GetInt("crash_loop_max"),
+		SteamCMDRetries:      v.GetInt("steamcmd_retries"),
+		SteamUser:            v.GetString("steam_user"),
+		ModCheckInterval:     v.GetDuration("mod_check_interval"),
+		ServerCheckInterval:  v.GetDuration("server_check_interval"),
+		ClientUpdateMaxDelay: v.GetDuration("client_update_max_delay"),
+		DepotKeepVersions:    v.GetInt("depot_keep_versions"),
+		LogLevel:             strings.ToLower(v.GetString("log_level")),
+		LogFormat:            strings.ToLower(v.GetString("log_format")),
 	}
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -275,6 +289,12 @@ func (c *Config) Validate() error {
 	}
 	if c.RPTInspect < 0 || c.LivenessInterval < 5*time.Second {
 		bad("ORD_RPT_INSPECT_SEC/ORD_LIVENESS_INTERVAL_SEC fora da faixa")
+	}
+	if c.ModCheckInterval < time.Minute || c.ServerCheckInterval < time.Minute {
+		bad("ORD_MOD_CHECK_INTERVAL e ORD_SERVER_CHECK_INTERVAL precisam ser >= 1m")
+	}
+	if c.ClientUpdateMaxDelay < 0 || c.DepotKeepVersions < 1 {
+		bad("ORD_CLIENT_UPDATE_MAX_DELAY >= 0 e ORD_DEPOT_KEEP_VERSIONS >= 1")
 	}
 	if c.SteamCMDRetries < 0 || c.SteamCMDRetries > 10 {
 		bad("ORD_STEAMCMD_RETRIES %d fora de 0..10", c.SteamCMDRetries)

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -457,4 +458,57 @@ func TestBiKeyConflictAbortsBoot(t *testing.T) { // T-7
 	assert.Contains(t, *i.LastBootFailureJson, "mod 201")
 	assert.Contains(t, *i.LastBootFailureJson, "mod 202")
 	assert.Nil(t, i.Pid, "o processo nem foi lancado")
+}
+
+func rptText(t *testing.T, root string) string {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(root, "profiles", "*.RPT"))
+	var all strings.Builder
+	for _, f := range files {
+		b, _ := os.ReadFile(f)
+		all.Write(b)
+	}
+	return all.String()
+}
+
+func TestRestartWithWarnings(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	e.sup = supervisor.New(supervisor.Options{Config: e.cfg, Store: e.st, Box: e.box, RestartBackoff: 200 * time.Millisecond,
+		StableAfter: time.Hour, WarnUnit: 300 * time.Millisecond})
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	first, _ := e.identity()
+
+	var hookRan bool
+	require.NoError(t, e.sup.Restart(ctxT(t, 60*time.Second), e.id, supervisor.RestartOptions{
+		WarnMins: []int{1, 2}, Reason: "teste",
+		BeforeStart: func(context.Context) error {
+			hookRan = true
+			assert.Equal(t, supervisor.StatusStopped, e.inst().Status, "o hook roda com a instancia parada")
+			return nil
+		},
+	}))
+	assert.True(t, hookRan)
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusRunning, i.Status)
+	assert.Equal(t, supervisor.StatusRunning, i.DesiredState)
+	second, _ := e.identity()
+	assert.NotEqual(t, first.PID, second.PID)
+
+	rpt := rptText(t, i.RootPath)
+	i2 := strings.Index(rpt, "RCON> say -1 O servidor sera reiniciado em 2 minuto(s). Motivo: teste")
+	i1 := strings.Index(rpt, "RCON> say -1 O servidor sera reiniciado em 1 minuto.")
+	il := strings.Index(rpt, "RCON> #lock")
+	is := strings.Index(rpt, "RCON> #shutdown")
+	require.True(t, i2 >= 0 && i1 > i2 && il > i1 && is > il, "ordem: aviso 2, aviso 1, #lock, #shutdown\n%s", rpt)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestStopWithWarnMins(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	e.sup = supervisor.New(supervisor.Options{Config: e.cfg, Store: e.st, Box: e.box, StableAfter: time.Hour, WarnUnit: 200 * time.Millisecond})
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	start := time.Now()
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{WarnMins: []int{2}}))
+	assert.GreaterOrEqual(t, time.Since(start), 400*time.Millisecond, "esperou os avisos")
+	assert.Contains(t, rptText(t, e.inst().RootPath), "RCON> say -1 O servidor sera reiniciado em 2 minuto(s).")
 }

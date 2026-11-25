@@ -225,3 +225,34 @@ func ptr[T any](v T) *T { return &v }
 func Terminal(status string) bool {
 	return status == StatusCompleted || status == StatusFailed || status == StatusCancelled
 }
+
+// QueueInstance e a fila das operacoes de ciclo de vida (restart, apply_update...). Elas rodam
+// direto no chamador, serializadas pela trava da instancia no supervisor; o registro em jobs serve
+// para historico e para a reconciliacao marcar como daemon_restart o que ficou pela metade.
+const QueueInstance = "instance"
+
+// Track registra fn como um job da fila de instancia (running -> completed/failed).
+func (q *Queue) Track(ctx context.Context, jobType, instanceID, requestedBy string, payload any, fn func(ctx context.Context) error) error {
+	b, _ := json.Marshal(payload)
+	if payload == nil {
+		b = []byte("{}")
+	}
+	id := NewID()
+	if _, err := q.st.W.InsertJob(ctx, dbq.InsertJobParams{ID: id, Queue: QueueInstance, InstanceID: &instanceID, JobType: jobType,
+		PayloadJson: string(b), RequestedBy: requestedBy, CreatedAt: q.now().UnixMilli()}); err != nil {
+		return fmt.Errorf("jobs: registrando %s: %w", jobType, err)
+	}
+	_, _ = q.st.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(q.now().UnixMilli()), ID: id})
+	runErr := fn(ctx)
+	status, msg := StatusCompleted, (*string)(nil)
+	if runErr != nil {
+		status = StatusFailed
+		m := runErr.Error()
+		msg = &m
+	}
+	if ctx.Err() != nil && runErr != nil {
+		return runErr // daemon parando: a reconciliacao marca daemon_restart
+	}
+	_ = q.st.W.FinishJob(context.WithoutCancel(ctx), dbq.FinishJobParams{Status: status, ErrorMessage: msg, FinishedAt: ptr(q.now().UnixMilli()), ID: id})
+	return runErr
+}

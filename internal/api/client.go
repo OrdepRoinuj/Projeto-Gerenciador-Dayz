@@ -224,3 +224,36 @@ func (c *Client) SteamAuth(ctx context.Context, req SteamAuth) (AuthResult, erro
 	var out AuthResult
 	return out, c.do(ctx, http.MethodPost, "/v1/steam/auth", req, &out)
 }
+
+// StopWith para com avisos e/ou forca.
+func (c *Client) StopWith(ctx context.Context, id string, req StopRequest) (Instance, error) {
+	var out Instance
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", req, &out)
+}
+
+func (c *Client) Restart(ctx context.Context, id string, req RestartRequest) (Instance, error) {
+	var out Instance
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/restart", req, &out)
+}
+
+// DepotVersion espelha mods.VersionInfo.
+type DepotVersion struct {
+	WorkshopID string   `json:"workshop_id"`
+	Name       string   `json:"name"`
+	Source     string   `json:"source"`
+	Version    string   `json:"version"`
+	Path       string   `json:"path"`
+	SizeBytes  int64    `json:"size_bytes"`
+	UsedBy     []string `json:"used_by"`
+	Collect    bool     `json:"collect"`
+}
+
+func (c *Client) DepotStatus(ctx context.Context) ([]DepotVersion, error) {
+	var out []DepotVersion
+	return out, c.do(ctx, http.MethodGet, "/v1/depot", nil, &out)
+}
+
+func (c *Client) DepotGC(ctx context.Context, dryRun bool) ([]DepotVersion, error) {
+	var out []DepotVersion
+	return out, c.do(ctx, http.MethodPost, "/v1/depot/gc", GCRequest{DryRun: dryRun}, &out)
+}

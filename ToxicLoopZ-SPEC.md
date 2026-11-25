@@ -574,6 +574,14 @@ Para cada instância afetada por uma nova versão de mod ou build, o momento de 
 
 Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automático.
 
+Implementação F1 (`internal/updates`):
+
+* O planejador roda a cada 30 s, só para instâncias `running`. A pendência é "mod com versão `ready` mais nova que a ativa (com `auto_update` e sem pin)" ou "`buildid` público diferente do instalado com `auto_update_server = 1`".
+* O momento é calculado a partir de quando a pendência foi notada. Sem `restart_cron`, `scheduled` aplica em `ORD_CLIENT_UPDATE_MAX_DELAY` também para `servermod`. Esse marco fica em memória: se o daemon reiniciar, o prazo recomeça.
+* Aplicar é um restart com os avisos de `shutdown_warn_mins_json` (§5.3). O `app_update` do servidor roda no meio, com a instância parada, como job urgente. As versões novas de mods entram no boot (§4.3). O restart e o `apply_update` ficam registrados em `jobs` na fila `instance`.
+* O `restart_cron` dispara o restart agendado. Com `restart_when_empty = 1`, ele é adiado enquanto o A2S mostrar jogadores, conferindo a cada rodada, até `restart_max_defer_min`. Rollouts de mods de cliente e do servidor nunca são adiados.
+* O GC do depósito roda a cada 24 h com o daemon no ar.
+
 ### 5.3 Pipeline de Aplicação Segura (`apply_update`)
 
 1. **Pré-condições:** todas as versões de mods necessárias já baixadas e publicadas (`mod_versions.status = 'ready'`). O servidor continua online durante os downloads de mods. Updates do **servidor** não têm pré-download na F1: o delta é aplicado diretamente em `server/` no passo 6, com a instância parada (downtime curto, proporcional ao tamanho do patch).
@@ -728,7 +736,7 @@ ordd run                              # Daemon em primeiro plano (usado pelo SCM
 ordd service install                  # Registra o serviço (conta virtual, PRESHUTDOWN) e cria regras de firewall
 ordd service uninstall
 ordd service status
-ordd doctor [--fix]                   # Permissões, SteamCMD, portas (incl. portas reais por PID), WAL, disco, junctions, cadeia de auditoria, messages.xml
+ordd doctor [--fix]                   # Chave mestra, migrações, cadeia de auditoria, SteamCMD, disco, e por instância: binários, BattlEye, junctions (--fix recria em instâncias paradas), portas, outro gerenciador, messages.xml, readiness > 70%, config pendente, crash_loop. Exit 1 se houver erro
 ordd migrate up
 ordd secrets init                     # Gera a chave mestra (DPAPI / arquivo)
 ordd secrets rotate-master-key        # Recifra todas as colunas *_enc (MFA em remoto)

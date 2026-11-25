@@ -52,6 +52,7 @@ type Options struct {
 
 	RestartBackoff time.Duration // espera antes de um reinicio automatico; padrao 5 s
 	StableAfter    time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
+	WarnUnit       time.Duration // unidade dos avisos de restart; padrao 1 min (testes usam menos)
 	Now            func() time.Time
 }
 
@@ -84,6 +85,9 @@ func New(o Options) *Supervisor {
 	}
 	if o.StableAfter <= 0 {
 		o.StableAfter = 10 * time.Minute
+	}
+	if o.WarnUnit <= 0 {
+		o.WarnUnit = time.Minute
 	}
 	if o.Now == nil {
 		o.Now = time.Now

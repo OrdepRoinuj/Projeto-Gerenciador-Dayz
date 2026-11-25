@@ -63,6 +63,20 @@ func (q *Queries) DeleteInstanceMod(ctx context.Context, arg DeleteInstanceModPa
 	return result.RowsAffected()
 }
 
+const deleteModVersion = `-- name: DeleteModVersion :exec
+DELETE FROM mod_versions WHERE workshop_id = ? AND version = ?
+`
+
+type DeleteModVersionParams struct {
+	WorkshopID string
+	Version    string
+}
+
+func (q *Queries) DeleteModVersion(ctx context.Context, arg DeleteModVersionParams) error {
+	_, err := q.db.ExecContext(ctx, deleteModVersion, arg.WorkshopID, arg.Version)
+	return err
+}
+
 const getInstanceMod = `-- name: GetInstanceMod :one
 SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
 FROM instance_mods WHERE instance_id = ? AND workshop_id = ?
@@ -205,6 +219,122 @@ func (q *Queries) LatestReadyVersion(ctx context.Context, workshopID string) (st
 	return version, err
 }
 
+const listAllModVersions = `-- name: ListAllModVersions :many
+SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at, m.name, m.source
+FROM mod_versions mv JOIN mods m ON m.workshop_id = mv.workshop_id
+ORDER BY mv.workshop_id, mv.installed_at DESC, mv.version DESC
+`
+
+type ListAllModVersionsRow struct {
+	WorkshopID  string
+	Version     string
+	Path        string
+	SizeBytes   int64
+	Status      string
+	InstalledAt int64
+	Name        string
+	Source      string
+}
+
+func (q *Queries) ListAllModVersions(ctx context.Context) ([]ListAllModVersionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAllModVersions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAllModVersionsRow{}
+	for rows.Next() {
+		var i ListAllModVersionsRow
+		if err := rows.Scan(
+			&i.WorkshopID,
+			&i.Version,
+			&i.Path,
+			&i.SizeBytes,
+			&i.Status,
+			&i.InstalledAt,
+			&i.Name,
+			&i.Source,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLinkedSteamMods = `-- name: ListLinkedSteamMods :many
+SELECT DISTINCT m.workshop_id FROM mods m JOIN instance_mods im ON im.workshop_id = m.workshop_id
+WHERE m.source = 'steam' ORDER BY m.workshop_id
+`
+
+func (q *Queries) ListLinkedSteamMods(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listLinkedSteamMods)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var workshop_id string
+		if err := rows.Scan(&workshop_id); err != nil {
+			return nil, err
+		}
+		items = append(items, workshop_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listModReferences = `-- name: ListModReferences :many
+SELECT instance_id, workshop_id, active_version, pinned_version FROM instance_mods
+`
+
+type ListModReferencesRow struct {
+	InstanceID    string
+	WorkshopID    string
+	ActiveVersion *string
+	PinnedVersion *string
+}
+
+func (q *Queries) ListModReferences(ctx context.Context) ([]ListModReferencesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listModReferences)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListModReferencesRow{}
+	for rows.Next() {
+		var i ListModReferencesRow
+		if err := rows.Scan(
+			&i.InstanceID,
+			&i.WorkshopID,
+			&i.ActiveVersion,
+			&i.PinnedVersion,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listModVersions = `-- name: ListModVersions :many
 SELECT workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at
 FROM mod_versions WHERE workshop_id = ? ORDER BY installed_at DESC, version DESC
@@ -242,6 +372,33 @@ func (q *Queries) ListModVersions(ctx context.Context, workshopID string) ([]Mod
 	return items, nil
 }
 
+const listServerApps = `-- name: ListServerApps :many
+SELECT DISTINCT server_app_id FROM instances ORDER BY server_app_id
+`
+
+func (q *Queries) ListServerApps(ctx context.Context) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, listServerApps)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var server_app_id int64
+		if err := rows.Scan(&server_app_id); err != nil {
+			return nil, err
+		}
+		items = append(items, server_app_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markConfigPending = `-- name: MarkConfigPending :exec
 UPDATE instances SET config_pending_restart = 1, updated_at = ?
 WHERE id = ? AND status NOT IN ('stopped', 'crashed', 'crash_loop')
@@ -254,6 +411,20 @@ type MarkConfigPendingParams struct {
 
 func (q *Queries) MarkConfigPending(ctx context.Context, arg MarkConfigPendingParams) error {
 	_, err := q.db.ExecContext(ctx, markConfigPending, arg.UpdatedAt, arg.ID)
+	return err
+}
+
+const markVersionGCPending = `-- name: MarkVersionGCPending :exec
+UPDATE mod_versions SET status = 'gc_pending' WHERE workshop_id = ? AND version = ?
+`
+
+type MarkVersionGCPendingParams struct {
+	WorkshopID string
+	Version    string
+}
+
+func (q *Queries) MarkVersionGCPending(ctx context.Context, arg MarkVersionGCPendingParams) error {
+	_, err := q.db.ExecContext(ctx, markVersionGCPending, arg.WorkshopID, arg.Version)
 	return err
 }
 
@@ -388,6 +559,29 @@ func (q *Queries) SetPinnedVersion(ctx context.Context, arg SetPinnedVersionPara
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const updateRemoteState = `-- name: UpdateRemoteState :exec
+UPDATE mods SET remote_updated_at = MAX(remote_updated_at, CAST(?1 AS INTEGER)),
+                remote_status = ?2, last_checked_at = ?3
+WHERE workshop_id = ?4
+`
+
+type UpdateRemoteStateParams struct {
+	UpdatedMs  int64
+	Status     string
+	CheckedAt  *int64
+	WorkshopID string
+}
+
+func (q *Queries) UpdateRemoteState(ctx context.Context, arg UpdateRemoteStateParams) error {
+	_, err := q.db.ExecContext(ctx, updateRemoteState,
+		arg.UpdatedMs,
+		arg.Status,
+		arg.CheckedAt,
+		arg.WorkshopID,
+	)
+	return err
 }
 
 const upsertLocalMod = `-- name: UpsertLocalMod :exec

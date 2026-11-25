@@ -240,3 +240,34 @@ func TestSteamAuthWithGuard(t *testing.T) {
 	require.NotEmpty(t, rows)
 	assert.Equal(t, `{"user":"dono_dayz"}`, rows[0].MetadataJson)
 }
+
+func TestDepotAndRestartFlags(t *testing.T) {
+	h := newHarness(t)
+	_, errOut, code := h.ord(t, "", "instance", "create", "dep_1", "--name", "D", "--map", "chernarusplus", "--wait")
+	require.Zero(t, code, errOut)
+	out, errOut, code := h.ord(t, "", "mod", "add", "dep_1", "1559212036", "--type", "mod")
+	require.Zero(t, code, errOut)
+	var added api.AddedMod
+	require.NoError(t, json.Unmarshal([]byte(out), &added))
+	_, _, code = h.ord(t, "", "steam", "queue", "watch", added.JobID)
+	require.Zero(t, code)
+
+	out, _, code = h.ord(t, "", "depot", "status")
+	require.Zero(t, code)
+	var vs []api.DepotVersion
+	require.NoError(t, json.Unmarshal([]byte(out), &vs))
+	require.Len(t, vs, 1)
+	assert.Equal(t, []string{"dep_1"}, vs[0].UsedBy)
+
+	_, _, code = h.ord(t, "", "depot", "gc")
+	assert.Equal(t, cli.ExitUsage, code, "gc sem --yes nem --dry-run")
+	out, _, code = h.ord(t, "", "depot", "gc", "--dry-run")
+	require.Zero(t, code)
+	require.NoError(t, json.Unmarshal([]byte(out), &vs))
+	assert.Empty(t, vs, "versao em uso nao e coletada")
+
+	_, _, code = h.ord(t, "", "instance", "restart", "dep_1", "--warn-mins", "dez")
+	assert.Equal(t, cli.ExitUsage, code)
+	_, _, code = h.ord(t, "", "instance", "stop", "dep_1", "--warn-mins", "5,-1")
+	assert.Equal(t, cli.ExitUsage, code)
+}

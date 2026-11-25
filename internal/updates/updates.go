@@ -1,0 +1,443 @@
+// Package updates detecta atualizacoes (mods e servidor), decide quando aplica-las conforme o
+// update_mode de cada instancia e executa os restarts agendados (spec §5.1, §5.2, §5.3, §5.5.2).
+package updates
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/robfig/cron/v3"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/a2s"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
+)
+
+// Restarter e o que o servico usa do supervisor.
+type Restarter interface {
+	Restart(ctx context.Context, id string, opt supervisor.RestartOptions) error
+}
+
+// Downloader enfileira download_mod (mods.Manager).
+type Downloader interface {
+	EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error)
+}
+
+// Deployer reexecuta o app_update de uma instancia parada (provision.Provisioner).
+type Deployer interface {
+	Redeploy(ctx context.Context, id, requestedBy string) (string, error)
+}
+
+// Service roda o ciclo de atualizacao.
+type Service struct {
+	Cfg      *config.Config
+	Store    *store.Store
+	Sup      Restarter
+	Mods     Downloader
+	Prov     Deployer
+	Queue    *jobs.Queue
+	Runner   *steamcmd.Runner
+	Workshop *workshop.Client
+	Log      *slog.Logger
+	Now      func() time.Time
+	// Players devolve quantos jogadores estao online (padrao: A2S). Substituivel nos testes.
+	Players func(ctx context.Context, inst dbq.Instance) (int, error)
+	// TickEvery e o intervalo do planejador (padrao 30 s).
+	TickEvery time.Duration
+
+	mu          sync.Mutex
+	builds      map[int64]string     // app id -> buildid mais recente (public)
+	firstSeen   map[string]time.Time // instancia -> quando a atualizacao pendente foi notada
+	nextRestart map[string]time.Time // instancia -> proxima janela do restart_cron
+	deferSince  map[string]time.Time // restart_when_empty: desde quando o restart agendado espera
+	busy        map[string]bool
+	wg          sync.WaitGroup
+}
+
+func (s *Service) init() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.builds == nil {
+		s.builds, s.firstSeen, s.nextRestart = map[int64]string{}, map[string]time.Time{}, map[string]time.Time{}
+		s.deferSince, s.busy = map[string]time.Time{}, map[string]bool{}
+	}
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Service) log() *slog.Logger {
+	if s.Log == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return s.Log.With("component", "updates")
+}
+
+// Run executa checagens e o planejador ate ctx acabar.
+func (s *Service) Run(ctx context.Context) {
+	s.init()
+	every := s.TickEvery
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	modT := time.NewTimer(time.Minute) // primeira checagem logo depois do boot do daemon
+	defer modT.Stop()
+	srvT := time.NewTimer(2 * time.Minute)
+	defer srvT.Stop()
+	defer s.wg.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.Tick(ctx)
+		case <-modT.C:
+			if err := s.CheckMods(ctx); err != nil && ctx.Err() == nil {
+				s.log().Warn("checagem de mods falhou", "err", err)
+			}
+			modT.Reset(s.Cfg.ModCheckInterval)
+		case <-srvT.C:
+			if err := s.CheckServer(ctx); err != nil && ctx.Err() == nil {
+				s.log().Warn("checagem do servidor falhou", "err", err)
+			}
+			srvT.Reset(s.Cfg.ServerCheckInterval)
+		}
+	}
+}
+
+// Wait espera as aplicacoes em andamento (testes).
+func (s *Service) Wait() { s.wg.Wait() }
+
+// CheckMods consulta a Web API em lote e enfileira download das versoes novas (spec §5.1).
+func (s *Service) CheckMods(ctx context.Context) error {
+	ids, err := s.Store.R.ListLinkedSteamMods(ctx)
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	for start := 0; start < len(ids); start += 100 {
+		batch := ids[start:min(start+100, len(ids))]
+		items, err := s.Workshop.Details(ctx, batch)
+		if err != nil {
+			return err
+		}
+		now := s.now().UnixMilli()
+		for _, id := range batch {
+			it, ok := items[id]
+			status := "error"
+			if ok {
+				status = it.RemoteStatus()
+			}
+			if err := s.Store.W.UpdateRemoteState(ctx, dbq.UpdateRemoteStateParams{UpdatedMs: it.TimeUpdated * 1000,
+				Status: status, CheckedAt: &now, WorkshopID: id}); err != nil {
+				return err
+			}
+			if status != "ok" {
+				s.log().Warn("ALERTA mod_remote_"+status+": a versao local continua utilizavel", "alert", "mod_remote_"+status, "workshop_id", id)
+				continue
+			}
+			latest, err := s.Store.R.LatestReadyVersion(ctx, id)
+			cur, _ := strconv.ParseInt(latest, 10, 64)
+			if err == nil && it.TimeUpdated <= cur {
+				continue
+			}
+			jid, err := s.Mods.EnqueueDownload(ctx, id, "system")
+			if err != nil {
+				return err
+			}
+			s.log().Info("versao nova no Workshop; download enfileirado", "workshop_id", id, "time_updated", it.TimeUpdated, "job", jid)
+		}
+	}
+	return nil
+}
+
+// CheckServer le o buildid publico de cada AppID em uso (spec §5.1: +app_info_update 1 obrigatorio).
+func (s *Service) CheckServer(ctx context.Context) error {
+	s.init()
+	apps, err := s.Store.R.ListServerApps(ctx)
+	if err != nil {
+		return err
+	}
+	for _, app := range apps {
+		id := strconv.FormatInt(app, 10)
+		res, err := s.Runner.Run(ctx, steamcmd.AppInfoArgs(id), nil)
+		if err != nil {
+			return err
+		}
+		b, err := steamcmd.BuildIDFromAppInfo(res.Output, id, "public")
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.builds[app] = b
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// SetBuild registra um buildid conhecido (testes e checagens externas).
+func (s *Service) SetBuild(appID int64, build string) {
+	s.init()
+	s.mu.Lock()
+	s.builds[appID] = build
+	s.mu.Unlock()
+}
+
+// Pending descreve o que uma instancia tem para aplicar.
+type Pending struct {
+	Mods       []string // mods com versao nova pronta (auto_update, sem pin)
+	ClientMods bool     // algum deles e mod de cliente (os jogadores ja tem a versao nova)
+	Server     bool     // build novo do servidor com auto_update_server
+}
+
+// Any informa se ha algo pendente.
+func (p Pending) Any() bool { return len(p.Mods) > 0 || p.Server }
+
+// PendingFor calcula as atualizacoes pendentes de uma instancia.
+func (s *Service) PendingFor(ctx context.Context, inst dbq.Instance) (Pending, error) {
+	s.init()
+	var p Pending
+	mods, err := s.Store.R.ListEnabledMods(ctx, inst.ID)
+	if err != nil {
+		return p, err
+	}
+	for _, m := range mods {
+		if m.AutoUpdate != 1 || m.PinnedVersion != nil {
+			continue
+		}
+		latest, err := s.Store.R.LatestReadyVersion(ctx, m.WorkshopID)
+		if err != nil || (m.ActiveVersion != nil && *m.ActiveVersion == latest) {
+			continue
+		}
+		p.Mods = append(p.Mods, m.WorkshopID)
+		if m.ModType == "mod" {
+			p.ClientMods = true
+		}
+	}
+	s.mu.Lock()
+	b := s.builds[inst.ServerAppID]
+	s.mu.Unlock()
+	if inst.AutoUpdateServer == 1 && b != "" && inst.ServerBuildID != nil && *inst.ServerBuildID != b {
+		p.Server = true
+	}
+	return p, nil
+}
+
+// Due decide quando aplicar (spec §5.2). ok=false: nao aplicar automaticamente (manual).
+//   - immediate: agora;
+//   - scheduled: na proxima janela do restart_cron; mods de cliente e o servidor no maximo
+//     maxDelay depois de notados, o que vier primeiro (os jogadores ja tem a versao nova);
+//     sem restart_cron, aplica em maxDelay.
+func Due(mode, restartCron string, p Pending, firstSeen time.Time, maxDelay time.Duration) (time.Time, bool) {
+	if !p.Any() {
+		return time.Time{}, false
+	}
+	switch mode {
+	case "immediate":
+		return firstSeen, true
+	case "manual":
+		return time.Time{}, false
+	}
+	deadline := firstSeen.Add(maxDelay)
+	sched, err := cron.ParseStandard(restartCron)
+	if restartCron == "" || err != nil {
+		return deadline, true
+	}
+	window := sched.Next(firstSeen)
+	if (p.ClientMods || p.Server) && deadline.Before(window) {
+		return deadline, true
+	}
+	return window, true
+}
+
+// Tick e uma rodada do planejador: rollouts devidos e restarts agendados.
+func (s *Service) Tick(ctx context.Context) {
+	s.init()
+	insts, err := s.Store.R.ListInstancesByStatus(ctx, supervisor.StatusRunning)
+	if err != nil {
+		s.log().Error("listando instancias", "err", err)
+		return
+	}
+	now := s.now()
+	for _, inst := range insts {
+		s.mu.Lock()
+		busy := s.busy[inst.ID]
+		s.mu.Unlock()
+		if busy {
+			continue
+		}
+		p, err := s.PendingFor(ctx, inst)
+		if err != nil {
+			s.log().Error("calculando pendencias", "instance", inst.ID, "err", err)
+			continue
+		}
+		cronExpr := ""
+		if inst.RestartCron != nil {
+			cronExpr = *inst.RestartCron
+		}
+		s.mu.Lock()
+		if !p.Any() {
+			delete(s.firstSeen, inst.ID)
+		} else if _, ok := s.firstSeen[inst.ID]; !ok {
+			s.firstSeen[inst.ID] = now
+		}
+		first := s.firstSeen[inst.ID]
+		next, hasNext := s.nextRestart[inst.ID]
+		s.mu.Unlock()
+
+		if due, ok := Due(inst.UpdateMode, cronExpr, p, first, s.Cfg.ClientUpdateMaxDelay); ok && !now.Before(due) {
+			// Rollouts de mod de cliente e servidor nunca sao adiados por jogadores (spec §5.5.2).
+			s.apply(ctx, inst, p, "update")
+			continue
+		}
+
+		// Restart agendado (restart_cron), com adiamento opcional enquanto houver jogadores.
+		sched, err := cron.ParseStandard(cronExpr)
+		if cronExpr == "" || err != nil {
+			continue
+		}
+		if !hasNext {
+			s.mu.Lock()
+			s.nextRestart[inst.ID] = sched.Next(now)
+			s.mu.Unlock()
+			continue
+		}
+		if now.Before(next) {
+			continue
+		}
+		if inst.RestartWhenEmpty == 1 && s.shouldDefer(ctx, inst, now) {
+			continue
+		}
+		s.mu.Lock()
+		s.nextRestart[inst.ID] = sched.Next(now)
+		delete(s.deferSince, inst.ID)
+		s.mu.Unlock()
+		s.apply(ctx, inst, p, "scheduled")
+	}
+}
+
+// shouldDefer aplica restart_when_empty: adia enquanto houver jogadores, ate restart_max_defer_min.
+func (s *Service) shouldDefer(ctx context.Context, inst dbq.Instance, now time.Time) bool {
+	players, err := s.players(ctx, inst)
+	if err != nil || players == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	since, ok := s.deferSince[inst.ID]
+	if !ok {
+		s.deferSince[inst.ID] = now
+		since = now
+	}
+	limit := time.Duration(inst.RestartMaxDeferMin) * time.Minute
+	if now.Sub(since) >= limit {
+		s.log().Info("limite de adiamento esgotado; restart com jogadores online", "instance", inst.ID, "players", players)
+		return false
+	}
+	s.log().Info("restart agendado adiado: ha jogadores online", "instance", inst.ID, "players", players)
+	return true
+}
+
+func (s *Service) players(ctx context.Context, inst dbq.Instance) (int, error) {
+	if s.Players != nil {
+		return s.Players(ctx, inst)
+	}
+	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	info, err := a2s.Info(qctx, fmt.Sprintf("127.0.0.1:%d", inst.QueryPort))
+	if err != nil {
+		return 0, err
+	}
+	return info.Players, nil
+}
+
+// apply roda o restart (com avisos) em segundo plano; o servidor e atualizado com a instancia parada.
+func (s *Service) apply(ctx context.Context, inst dbq.Instance, p Pending, reason string) {
+	s.mu.Lock()
+	if s.busy[inst.ID] {
+		s.mu.Unlock()
+		return
+	}
+	s.busy[inst.ID] = true
+	s.mu.Unlock()
+
+	var warn []int
+	_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
+	jobType, msg := "restart", "reinicio agendado"
+	if p.Any() {
+		jobType, msg = "apply_update", "atualizacao"
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.busy, inst.ID)
+			delete(s.firstSeen, inst.ID)
+			s.mu.Unlock()
+		}()
+		s.log().Info("aplicando", "instance", inst.ID, "reason", reason, "mods", p.Mods, "server", p.Server)
+		run := func(ctx context.Context) error {
+			return s.Sup.Restart(ctx, inst.ID, supervisor.RestartOptions{WarnMins: warn, Reason: msg,
+				BeforeStart: func(ctx context.Context) error {
+					if !p.Server {
+						return nil
+					}
+					return s.updateServer(ctx, inst.ID)
+				}})
+		}
+		var err error
+		if s.Queue != nil {
+			err = s.Queue.Track(ctx, jobType, inst.ID, "system", map[string]any{"reason": reason, "mods": p.Mods, "server": p.Server}, run)
+		} else {
+			err = run(ctx)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.log().Error("ALERTA "+jobType+"_failed", "alert", jobType+"_failed", "instance", inst.ID, "err", err)
+		}
+	}()
+}
+
+// updateServer enfileira o app_update urgente e espera o resultado (spec §5.3 passo 6).
+func (s *Service) updateServer(ctx context.Context, id string) error {
+	jid, err := s.Prov.Redeploy(ctx, id, "system")
+	if err != nil {
+		return err
+	}
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		j, err := s.Store.R.GetJob(ctx, jid)
+		if err == nil && jobs.Terminal(j.Status) {
+			if j.Status != jobs.StatusCompleted {
+				msg := "falhou"
+				if j.ErrorMessage != nil {
+					msg = *j.ErrorMessage
+				}
+				return errors.New("update do servidor " + msg)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}

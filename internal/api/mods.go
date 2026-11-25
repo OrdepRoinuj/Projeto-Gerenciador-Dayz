@@ -21,6 +21,8 @@ type ModControl interface {
 	Versions(ctx context.Context, workshopID string) ([]dbq.ModVersion, error)
 	ImportLocal(ctx context.Context, slug, path, name string) (string, string, error)
 	Auth(ctx context.Context, user, password, guardCode string) (mods.AuthResult, error)
+	DepotStatus(ctx context.Context) ([]mods.VersionInfo, error)
+	GC(ctx context.Context, dryRun bool) ([]mods.VersionInfo, error)
 }
 
 // ModVersion e uma versao publicada no deposito.
@@ -75,6 +77,8 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/mods/{mod}/versions", s.modVersions)
 	mux.HandleFunc("POST /v1/mods/local", s.importLocal)
 	mux.HandleFunc("POST /v1/steam/auth", s.steamAuth)
+	mux.HandleFunc("GET /v1/depot", s.depotStatus)
+	mux.HandleFunc("POST /v1/depot/gc", s.depotGC)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -215,4 +219,37 @@ func (s *Server) steamAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// GCRequest e o corpo de POST /v1/depot/gc.
+type GCRequest struct {
+	DryRun bool `json:"dry_run"`
+}
+
+func (s *Server) depotStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	st, err := s.Mods.DepotStatus(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) depotGC(w http.ResponseWriter, r *http.Request) {
+	var req GCRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	removed, err := s.Mods.GC(s.opCtx(), req.DryRun)
+	if !req.DryRun {
+		s.record(r, "", "depot.gc", err, map[string]any{"removed": len(removed)})
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, removed)
 }

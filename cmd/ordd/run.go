@@ -25,6 +25,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/updates"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
 )
 
@@ -37,6 +38,7 @@ type daemon struct {
 	q    *jobs.Queue
 	prov *provision.Provisioner
 	mods *mods.Manager
+	upd  *updates.Service
 	pipe string
 }
 
@@ -120,7 +122,8 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	q.Register("deploy", prov.Deploy)
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
-	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, pipe: pipe}, closeLog, nil
+	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
+	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, pipe: pipe}, closeLog, nil
 }
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
@@ -136,6 +139,28 @@ func (d *daemon) body(ctx context.Context) error {
 	qdone := make(chan struct{})
 	go func() { d.q.Run(qctx); close(qdone) }()
 	defer func() { stopQueue(); <-qdone }()
+
+	// Ciclo de atualizacao (checagens, rollout por janela, restart_cron) e GC diario do deposito.
+	uctx, stopUpd := context.WithCancel(ctx)
+	udone := make(chan struct{})
+	go func() { d.upd.Run(uctx); close(udone) }()
+	defer func() { stopUpd(); <-udone }()
+	go func() {
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-uctx.Done():
+				return
+			case <-t.C:
+				if removed, err := d.mods.GC(uctx, false); err != nil {
+					d.log.Warn("GC do deposito falhou", "err", err)
+				} else if len(removed) > 0 {
+					d.log.Info("GC do deposito", "removidas", len(removed))
+				}
+			}
+		}
+	}()
 
 	ln, err := api.Listen(d.pipe)
 	if err != nil {

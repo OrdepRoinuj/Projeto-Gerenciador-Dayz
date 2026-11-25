@@ -84,8 +84,8 @@ func New(version string, stdio IO) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return cli.WithCode(cli.ExitUsage, err) })
 
 	inst := &cobra.Command{Use: "instance", Short: "Ciclo de vida de instancias"}
-	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g))
-	root.AddCommand(inst, steamCmd(g), modCmd(g))
+	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g), restartCmd(g))
+	root.AddCommand(inst, steamCmd(g), modCmd(g), depotCmd(g))
 	return root
 }
 
@@ -230,6 +230,7 @@ func startCmd(g *globals) *cobra.Command {
 
 func stopCmd(g *globals) *cobra.Command {
 	var force, yes bool
+	var warn string
 	c := &cobra.Command{
 		Use:   "stop <slug>",
 		Short: "Para a instancia com #lock e #shutdown",
@@ -251,7 +252,15 @@ func stopCmd(g *globals) *cobra.Command {
 				return err
 			}
 			g.info("parando %s (#lock, #shutdown)...", slug)
-			i, err := cl.Stop(cmd.Context(), slug, force)
+			req := api.StopRequest{Force: force}
+			if warn != "" {
+				mins, err := parseMins(warn)
+				if err != nil {
+					return err
+				}
+				req.WarnMins = mins
+			}
+			i, err := cl.StopWith(cmd.Context(), slug, req)
 			if err != nil {
 				return err
 			}
@@ -261,6 +270,7 @@ func stopCmd(g *globals) *cobra.Command {
 	}
 	c.Flags().BoolVar(&force, "force", false, "encerra a forca se o RCon estiver indisponivel (auditado)")
 	c.Flags().BoolVar(&yes, "yes", false, "confirma operacoes destrutivas sem perguntar")
+	c.Flags().StringVar(&warn, "warn-mins", "", "avisos em minutos antes do #shutdown, ex.: 10,5,1")
 	return c
 }
 
