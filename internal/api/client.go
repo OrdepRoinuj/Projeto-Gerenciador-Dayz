@@ -1,0 +1,129 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/user"
+	"strings"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+)
+
+// Client fala com o daemon pelo pipe local.
+type Client struct {
+	hc    *http.Client
+	actor string
+}
+
+// NewClient cria um cliente. apiURL vazio usa o pipe padrao; "pipe:<nome>" escolhe outro pipe.
+// URLs https:// sao do acesso remoto da F2.
+func NewClient(apiURL string) (*Client, error) {
+	name := DefaultPipe
+	switch {
+	case apiURL == "":
+	case strings.HasPrefix(apiURL, "pipe:"):
+		name = strings.TrimPrefix(apiURL, "pipe:")
+	case strings.HasPrefix(apiURL, "https://"), strings.HasPrefix(apiURL, "http://"):
+		return nil, cli.Codef(cli.ExitUsage, "acesso remoto (%s) entra na F2; use o pipe local", apiURL)
+	default:
+		return nil, cli.Codef(cli.ExitUsage, "--api-url invalido: %s", apiURL)
+	}
+	actor := "desconhecido"
+	if u, err := user.Current(); err == nil {
+		actor = u.Username
+	}
+	return &Client{
+		actor: actor,
+		hc: &http.Client{Transport: &http.Transport{
+			DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return dialPipe(ctx, name) },
+			DisableKeepAlives: true,
+		}},
+	}, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://ordd"+path, rd)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(ActorHeader, c.actor)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return cli.WithCode(cli.ExitDaemonUnreachable, fmt.Errorf("ordd inacessivel (o daemon esta rodando?): %w", err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return cli.WithCode(cli.ExitDaemonUnreachable, err)
+	}
+	if resp.StatusCode >= 300 {
+		var e Error
+		if json.Unmarshal(data, &e) == nil && e.Message != "" {
+			if e.ExitCode == 0 {
+				e.ExitCode = cli.ExitError
+			}
+			return cli.Codef(e.ExitCode, "%s", e.Message)
+		}
+		return cli.Codef(cli.ExitError, "ordd respondeu %s", resp.Status)
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("resposta invalida do ordd: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) Health(ctx context.Context) (Health, error) {
+	var h Health
+	return h, c.do(ctx, http.MethodGet, "/v1/health", nil, &h)
+}
+
+func (c *Client) ListInstances(ctx context.Context) ([]Instance, error) {
+	var out []Instance
+	return out, c.do(ctx, http.MethodGet, "/v1/instances", nil, &out)
+}
+
+func (c *Client) GetInstance(ctx context.Context, id string) (Instance, error) {
+	var out Instance
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id, nil, &out)
+}
+
+func (c *Client) Start(ctx context.Context, id string) (Instance, error) {
+	var out Instance
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/start", nil, &out)
+}
+
+func (c *Client) Stop(ctx context.Context, id string, force bool) (Instance, error) {
+	var out Instance
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", StopRequest{Force: force}, &out)
+}
+
+func (c *Client) Relink(ctx context.Context, id string) ([]LinkChange, error) {
+	var out []LinkChange
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/relink", nil, &out)
+}
+
+func (c *Client) VerifyAudit(ctx context.Context) (AuditVerify, error) {
+	var out AuditVerify
+	return out, c.do(ctx, http.MethodGet, "/v1/audit/verify", nil, &out)
+}

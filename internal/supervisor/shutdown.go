@@ -1,0 +1,79 @@
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
+)
+
+// ShutdownAll e o desligamento do host (PRESHUTDOWN, spec §3.2): para todas as instancias em
+// paralelo, sem avisos progressivos (say -1, #lock, #shutdown direto), e mantem desired_state,
+// para que voltem sozinhas quando o daemon subir depois do reboot.
+// progress e chamado periodicamente por quem reporta StopPending ao SCM; aqui so a instancia importa.
+func (s *Supervisor) ShutdownAll(ctx context.Context) {
+	insts, err := s.st.R.ListInstances(ctx)
+	if err != nil {
+		s.log.Error("desligamento do host: listando instancias", "err", err)
+		return
+	}
+	var wg sync.WaitGroup
+	for _, i := range insts {
+		switch i.Status {
+		case StatusRunning, StatusStarting, StatusStopping, StatusFrozen:
+		default:
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			s.shutdownForHost(ctx, id)
+		}(i.ID)
+	}
+	wg.Wait()
+}
+
+func (s *Supervisor) shutdownForHost(ctx context.Context, id string) {
+	unlock := s.lock(id)
+	defer unlock()
+	inst, err := s.load(ctx, id)
+	if err != nil {
+		return
+	}
+	w := s.currentWatcher(id)
+	if w != nil {
+		w.stopping.Store(true)
+	}
+	ident, ok := identityOf(inst)
+	p, err := proc.Open(ident)
+	if !ok || errors.Is(err, proc.ErrNotRunning) || errors.Is(err, proc.ErrMismatch) {
+		desired := inst.DesiredState
+		s.markStopped(&inst, w)
+		inst.DesiredState = desired
+		s.saveBG(&inst)
+		return
+	}
+	if err != nil {
+		s.log.Error("desligamento do host: reabrindo processo", "instance", id, "err", err)
+		return
+	}
+	defer p.Close()
+
+	desired := inst.DesiredState
+	inst.Status = StatusStopping
+	s.saveBG(&inst)
+	client, err := s.dialRCon(ctx, inst)
+	if err != nil {
+		// Sem RCon nao ha como parar com seguranca; o Windows vai encerrar o processo ao desligar.
+		s.log.Error("ALERTA host_shutdown_unsafe: RCon indisponivel durante o desligamento do host", "alert", "host_shutdown_unsafe", "instance", id, "err", err)
+		return
+	}
+	defer func() { _ = client.Close() }()
+	_, _ = client.Command(ctx, "say -1 O servidor esta sendo desligado para manutencao do host.")
+	if err := s.shutdownAndWait(ctx, &inst, w, p, client); err != nil {
+		s.log.Warn("desligamento do host terminou com erro", "instance", id, "err", err)
+	}
+	inst.DesiredState = desired // shutdownAndWait marca stopped/stopped; o desejo do operador continua
+	s.saveBG(&inst)
+}

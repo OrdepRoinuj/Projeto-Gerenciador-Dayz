@@ -1,0 +1,250 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
+)
+
+// ActorHeader traz o usuario do SO que chamou a CLI. Na F1 o pipe so aceita Administrators,
+// a conta de servico e o dono do daemon (ACL do pipe), entao o valor e registrado como informado.
+const ActorHeader = "X-Ord-Actor"
+
+// Lifecycle e o que a API usa do supervisor.
+type Lifecycle interface {
+	Start(ctx context.Context, id string) error
+	Stop(ctx context.Context, id string, opt supervisor.StopOptions) error
+	Relink(ctx context.Context, id string) ([]depot.Change, error)
+}
+
+// Server atende a API local.
+type Server struct {
+	Store   *store.Store
+	Sup     Lifecycle
+	Audit   *audit.Logger
+	Log     *slog.Logger
+	Version string
+
+	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
+	// para que fechar a CLI no meio de um start nao abandone a readiness.
+	ctx context.Context
+}
+
+// Handler monta as rotas.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, Health{Version: s.Version})
+	})
+	mux.HandleFunc("GET /v1/instances", s.listInstances)
+	mux.HandleFunc("GET /v1/instances/{id}", s.getInstance)
+	mux.HandleFunc("POST /v1/instances/{id}/start", s.start)
+	mux.HandleFunc("POST /v1/instances/{id}/stop", s.stop)
+	mux.HandleFunc("POST /v1/instances/{id}/relink", s.relink)
+	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
+	return mux
+}
+
+// Serve atende em ln ate ctx acabar.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	s.ctx = ctx
+	if s.Log == nil {
+		s.Log = slog.New(slog.DiscardHandler)
+	}
+	hs := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- hs.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+		if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.Log.Warn("API encerrou com erro", "err", err)
+		}
+		return nil
+	case err := <-errc:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func (s *Server) opCtx() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+func (s *Server) instanceView(ctx context.Context, id string) (Instance, error) {
+	inst, err := s.Store.R.GetInstance(ctx, id)
+	if err != nil {
+		return Instance{}, fmt.Errorf("%w: %s", supervisor.ErrNotFound, id)
+	}
+	var cfg *dbq.InstanceServerCfg
+	if c, err := s.Store.R.GetServerCfg(ctx, id); err == nil {
+		cfg = &c
+	}
+	mods, err := s.Store.R.ListInstanceMods(ctx, id)
+	if err != nil {
+		return Instance{}, err
+	}
+	return toInstance(inst, cfg, mods), nil
+}
+
+func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Store.R.ListInstances(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]Instance, 0, len(list))
+	for _, i := range list {
+		v, err := s.instanceView(r.Context(), i.ID)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) getInstance(w http.ResponseWriter, r *http.Request) {
+	v, err := s.instanceView(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) record(r *http.Request, id, action string, opErr error, meta map[string]any) {
+	if s.Audit == nil {
+		return
+	}
+	actor := r.Header.Get(ActorHeader)
+	if actor == "" {
+		actor = "desconhecido"
+	}
+	res := audit.ResultSuccess
+	if opErr != nil {
+		res = audit.ResultFailure
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta["error"] = opErr.Error()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.opCtx()), 5*time.Second)
+	defer cancel()
+	if err := s.Audit.Record(ctx, audit.Entry{ActorType: audit.ActorLocalCLI, ActorID: actor, ActorIP: "local",
+		InstanceID: id, Action: action, Result: res, Metadata: meta}); err != nil {
+		s.Log.Error("falha ao gravar auditoria", "action", action, "err", err)
+	}
+}
+
+func (s *Server) start(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := s.Sup.Start(s.opCtx(), id)
+	s.record(r, id, "instance.start", err, nil)
+	s.respondInstance(w, r, id, err)
+}
+
+func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req StopRequest
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+	}
+	err := s.Sup.Stop(s.opCtx(), id, supervisor.StopOptions{Force: req.Force})
+	action := "instance.stop"
+	if req.Force {
+		action = "instance.force_kill"
+	}
+	s.record(r, id, action, err, map[string]any{"force": req.Force})
+	s.respondInstance(w, r, id, err)
+}
+
+func (s *Server) relink(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ch, err := s.Sup.Relink(s.opCtx(), id)
+	s.record(r, id, "instance.relink", err, nil)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]LinkChange, 0, len(ch))
+	for _, c := range ch {
+		out = append(out, LinkChange{Link: c.Link, Action: c.Action, Target: c.Target})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) respondInstance(w http.ResponseWriter, r *http.Request, id string, opErr error) {
+	if opErr != nil {
+		writeErr(w, opErr)
+		return
+	}
+	v, err := s.instanceView(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
+	n, err := audit.Verify(r.Context(), s.Store)
+	out := AuditVerify{Rows: n, OK: err == nil}
+	if err != nil {
+		out.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	code := cli.Code(err)
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, supervisor.ErrNotFound):
+		code, status = cli.ExitUsage, http.StatusNotFound
+	case code == cli.ExitUsage:
+		status = http.StatusBadRequest
+	case code == cli.ExitAuth:
+		status = http.StatusForbidden
+	case code == cli.ExitConflict:
+		status = http.StatusConflict
+	case code == cli.ExitPrecondition:
+		status = http.StatusPreconditionFailed
+	case code == cli.ExitShutdownTimeout:
+		status = http.StatusGatewayTimeout
+	}
+	writeJSON(w, status, Error{Message: err.Error(), ExitCode: code})
+}

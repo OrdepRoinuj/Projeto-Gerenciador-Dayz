@@ -1,5 +1,4 @@
-// Comando ord: a CLI administrativa do ToxicLoopZ. Fala com o ordd pelo Named Pipe \\.\pipe\ordd;
-// os subcomandos (spec §6.3) entram junto com a API do daemon.
+// Comando ord: a CLI administrativa do ToxicLoopZ. Fala com o ordd pelo Named Pipe \\.\pipe\ordd.
 package main
 
 import (
@@ -8,9 +7,8 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/spf13/cobra"
-
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli/ordcmd"
 )
 
 var (
@@ -20,14 +18,7 @@ var (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	root := &cobra.Command{
-		Use:           "ord",
-		Short:         "CLI administrativa do ToxicLoopZ",
-		Version:       fmt.Sprintf("%s (%s)", version, commit),
-		SilenceUsage:  true,
-		SilenceErrors: true,
-	}
-	err := root.ExecuteContext(ctx)
+	err := ordcmd.New(fmt.Sprintf("%s (%s)", version, commit), ordcmd.StdIO()).ExecuteContext(ctx)
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ord:", err)

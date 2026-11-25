@@ -8,7 +8,7 @@ INSERT INTO instance_server_cfg (instance_id, hostname, password_enc, admin_pass
 VALUES (?, ?, ?, ?, ?, ?);
 
 -- name: ListEnabledMods :many
-SELECT workshop_id, mod_type FROM instance_mods
+SELECT workshop_id, mod_type, active_version FROM instance_mods
 WHERE instance_id = ? AND enabled = 1
 ORDER BY mod_type, load_order;
 
@@ -22,3 +22,7 @@ WHERE id = ?;
 -- name: FailRunningJobs :execrows
 UPDATE jobs SET status = 'failed', error_message = 'daemon_restart', finished_at = ?
 WHERE status = 'running';
+
+-- name: ListInstanceMods :many
+SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
+FROM instance_mods WHERE instance_id = ? ORDER BY mod_type, load_order;

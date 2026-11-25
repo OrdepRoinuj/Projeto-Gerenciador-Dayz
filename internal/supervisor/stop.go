@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -133,4 +134,36 @@ func (s *Supervisor) markStopped(inst *dbq.Instance, w *watcher) {
 	if w != nil {
 		s.dropWatcher(inst.ID, w)
 	}
+}
+
+// Relink recria as junctions de mods a partir do banco (ord instance relink). Exige instancia parada.
+func (s *Supervisor) Relink(ctx context.Context, id string) ([]depot.Change, error) {
+	unlock := s.lock(id)
+	defer unlock()
+	inst, err := s.load(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	switch inst.Status {
+	case StatusStopped, StatusCrashed, StatusCrashLoop:
+	default:
+		return nil, precondition("instancia %s precisa estar parada para recriar as junctions (status %s)", id, inst.Status)
+	}
+	mods, err := s.st.R.ListEnabledMods(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	links := make([]depot.ModLink, 0, len(mods))
+	for _, m := range mods {
+		v := ""
+		if m.ActiveVersion != nil {
+			v = *m.ActiveVersion
+		}
+		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, ActiveVersion: v})
+	}
+	ch, err := depot.Relink(filepath.Join(inst.RootPath, "server"), s.cfg.DepotDir, links)
+	if err != nil {
+		return nil, precondition("%v", err)
+	}
+	return ch, nil
 }

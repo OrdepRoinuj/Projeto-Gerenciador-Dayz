@@ -92,14 +92,15 @@ func (q *Queries) FailRunningJobs(ctx context.Context, finishedAt *int64) (int64
 }
 
 const listEnabledMods = `-- name: ListEnabledMods :many
-SELECT workshop_id, mod_type FROM instance_mods
+SELECT workshop_id, mod_type, active_version FROM instance_mods
 WHERE instance_id = ? AND enabled = 1
 ORDER BY mod_type, load_order
 `
 
 type ListEnabledModsRow struct {
-	WorkshopID string
-	ModType    string
+	WorkshopID    string
+	ModType       string
+	ActiveVersion *string
 }
 
 func (q *Queries) ListEnabledMods(ctx context.Context, instanceID string) ([]ListEnabledModsRow, error) {
@@ -111,7 +112,45 @@ func (q *Queries) ListEnabledMods(ctx context.Context, instanceID string) ([]Lis
 	items := []ListEnabledModsRow{}
 	for rows.Next() {
 		var i ListEnabledModsRow
-		if err := rows.Scan(&i.WorkshopID, &i.ModType); err != nil {
+		if err := rows.Scan(&i.WorkshopID, &i.ModType, &i.ActiveVersion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listInstanceMods = `-- name: ListInstanceMods :many
+SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
+FROM instance_mods WHERE instance_id = ? ORDER BY mod_type, load_order
+`
+
+func (q *Queries) ListInstanceMods(ctx context.Context, instanceID string) ([]InstanceMod, error) {
+	rows, err := q.db.QueryContext(ctx, listInstanceMods, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []InstanceMod{}
+	for rows.Next() {
+		var i InstanceMod
+		if err := rows.Scan(
+			&i.InstanceID,
+			&i.WorkshopID,
+			&i.ModType,
+			&i.LoadOrder,
+			&i.Enabled,
+			&i.CopyKeys,
+			&i.AutoUpdate,
+			&i.ActiveVersion,
+			&i.PinnedVersion,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

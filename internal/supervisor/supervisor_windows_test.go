@@ -372,3 +372,24 @@ func TestExternalGracefulShutdownIsNotACrash(t *testing.T) {
 	i = e.waitStatus(supervisor.StatusStopped, 20*time.Second)
 	assert.EqualValues(t, 0, i.CrashCount)
 }
+
+func TestHostShutdownKeepsDesiredStateAndRestartsOnBoot(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	id, _ := e.identity()
+	p, err := proc.Open(id)
+	require.NoError(t, err)
+	defer p.Close()
+
+	e.sup.ShutdownAll(ctxT(t, 30*time.Second)) // PRESHUTDOWN do Windows
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	assert.Equal(t, supervisor.StatusRunning, i.DesiredState, "o desejo do operador sobrevive ao reboot")
+	assert.False(t, p.Alive(), "parada graciosa pelo #shutdown")
+
+	e.sup.Close() // host "reinicia"
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	e.waitStatus(supervisor.StatusRunning, 30*time.Second)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}

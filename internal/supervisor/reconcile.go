@@ -107,6 +107,13 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 		}
 
 	case StatusStopped, StatusCrashed, StatusCrashLoop:
+		if !alive && inst.Status == StatusStopped && s.shouldRestart(inst) {
+			// Parada pelo desligamento do host (ShutdownAll mantem desired_state) ou boot recusado
+			// por pre-condicao: o operador quer a instancia rodando, entao ela volta com o daemon.
+			log.Info("instancia parada com desired_state=running: iniciando")
+			s.scheduleRestart(id, "daemon_boot")
+			return
+		}
 		if alive {
 			log.Warn("ALERTA adopted_process: processo vivo de instancia parada adotado como running", "alert", "adopted_process")
 			inst.Status = StatusRunning

@@ -229,7 +229,7 @@ O `ordd` nunca é pai "vinculado" de um processo DayZ. Cada instância é lança
 | :--- | :--- |
 | `ordd` parado/reiniciado/atualizado | Instâncias **continuam rodando**. Jobs `running` na fila são marcados `failed` (`error_message = 'daemon_restart'`) e podem ser reenfileirados. Os estados das instâncias são reconciliados no boot (§3.2.1). |
 | SteamCMD em execução durante a parada do daemon | O processo do SteamCMD é encerrado. O depósito não é afetado, porque downloads acontecem só no cache (§4.3). |
-| Desligamento/reboot do host — Windows | O serviço aceita `SERVICE_ACCEPT_PRESHUTDOWN` e executa o desligamento gracioso **em paralelo** de todas as instâncias `running`, sem os avisos progressivos (envia `say -1`, `#lock` e `#shutdown` direto). Requisitos: (1) `ordd service install` grava `SERVICE_CONFIG_PRESHUTDOWN_INFO` via `ChangeServiceConfig2W` com `ORD_SHUTDOWN_TIMEOUT_SEC + 30 s`, porque o padrão do Windows é curto demais; (2) durante o desligamento o serviço reporta `svc.StopPending` periodicamente (a cada <= 5 s), incrementando `CheckPoint` e com `WaitHint` coerente, senão o SCM o considera travado. |
+| Desligamento/reboot do host — Windows | O serviço aceita `SERVICE_ACCEPT_PRESHUTDOWN` e executa o desligamento gracioso **em paralelo** de todas as instâncias `running`, sem os avisos progressivos (envia `say -1`, `#lock` e `#shutdown` direto). O `desired_state` é preservado, para que as instâncias voltem quando o daemon subir depois do reboot (§3.2.1). Requisitos: (1) `ordd service install` grava `SERVICE_CONFIG_PRESHUTDOWN_INFO` via `ChangeServiceConfig2W` com `ORD_SHUTDOWN_TIMEOUT_SEC + 30 s`, porque o padrão do Windows é curto demais; (2) durante o desligamento o serviço reporta `svc.StopPending` periodicamente (a cada <= 5 s), incrementando `CheckPoint` e com `WaitHint` coerente, senão o SCM o considera travado. |
 | Desligamento/reboot do host — Linux [F4] | Tratado pelo `ExecStop` de cada `ord-instance@.service`. |
 
 #### 3.2.1 Reconciliação no Boot do Daemon
@@ -249,7 +249,8 @@ Antes de aceitar comandos, o daemon reconcilia cada instância. "PID vivo" signi
 | `frozen` | Sim | Retoma o encerramento forçado (§5.5). |
 | `frozen` | Não | `crashed`. |
 | `stopped` / `crashed` / `crash_loop` | Sim | PID inesperado vivo: adota como `running` e emite alerta `adopted_process`. |
-| `stopped` / `crashed` / `crash_loop` | Não | Nenhuma ação. |
+| `stopped` | Não | Se `desired_state = 'running'` e `restart_paused = 0` (caso típico: parada pelo desligamento do host, que preserva o `desired_state`), inicia a instância. Caso contrário, nenhuma ação. |
+| `crashed` / `crash_loop` | Não | Nenhuma ação (o reinício automático de `crashed` já foi agendado quando o crash ocorreu). |
 
 Antes dessa tabela, o daemon resolve os lotes de publicação de conteúdo presos em `applying` [F3] (§13.3, passo 5), para que nenhuma instância suba com uma publicação pela metade.
 
@@ -267,7 +268,8 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 **Acesso local (F1):**
 
 * A CLI fala com o daemon por **Named Pipe** `\\.\pipe\ordd` (Windows) ou **Unix Socket** `/run/ord/ordd.sock` (Linux).
-* A ACL do pipe/socket restringe o acesso ao grupo `Administrators` (Windows) / grupo `ord` (Linux) e à conta de serviço.
+* A ACL do pipe/socket restringe o acesso ao grupo `Administrators` (Windows) / grupo `ord` (Linux) e à conta de serviço. No Windows: SDDL `D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;OW)` (Administrators, SYSTEM e o dono do processo do daemon, que no serviço é `NT SERVICE\ToxicLoopZDaemon`).
+* Transporte: HTTP/1.1 sobre o pipe, com as mesmas rotas `/v1/...` que a API HTTP da F2 vai expor. O usuário do SO chega no cabeçalho `X-Ord-Actor`; como o pipe só aceita contas administrativas, o valor é registrado como informado.
 * Chamadas locais são tratadas com papel `Owner` e auditadas com `actor_type = 'local_cli'` e o usuário do SO como `actor_id`.
 
 **Acesso remoto [F2]:**

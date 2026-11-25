@@ -1,0 +1,168 @@
+// Package api expoe o daemon para a CLI. Na F1 o transporte e HTTP sobre o Named Pipe \\.\pipe\ordd
+// (spec §3.4); na F2 o mesmo handler ganha HTTP/WS com autenticacao.
+//
+// Os tipos deste arquivo seguem o contrato JSON da spec §8.2. Nenhum campo *_enc ou segredo
+// descriptografado e exposto.
+package api
+
+import (
+	"encoding/json"
+	"path/filepath"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+)
+
+// Instance e a representacao canonica de uma instancia.
+type Instance struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Runtime   Runtime   `json:"runtime"`
+	Paths     Paths     `json:"paths"`
+	Network   Network   `json:"network"`
+	ServerCfg ServerCfg `json:"server_cfg"`
+	Resources Resources `json:"resources"`
+	Mods      []Mod     `json:"mods"`
+}
+
+type Runtime struct {
+	Status               string          `json:"status"`
+	DesiredState         string          `json:"desired_state"`
+	RestartPaused        bool            `json:"restart_paused"`
+	CrashCount           int64           `json:"crash_count"`
+	ConfigPendingRestart bool            `json:"config_pending_restart"`
+	LastBootFailure      json.RawMessage `json:"last_boot_failure"`
+	PID                  *int64          `json:"pid"`
+	PIDStartedAt         *int64          `json:"pid_started_at"`
+	LastReadyMs          *int64          `json:"last_ready_ms"`
+	ServerAppID          int64           `json:"server_app_id"`
+	ServerBranch         string          `json:"server_branch"`
+	ServerBuildID        *string         `json:"server_build_id"`
+}
+
+type Paths struct {
+	Root            string `json:"root"`
+	ServerBin       string `json:"server_bin"`
+	Profiles        string `json:"profiles"`
+	BattlEye        string `json:"battleye"`
+	MissionTemplate string `json:"mission_template"`
+	MissionFolder   string `json:"mission_folder"`
+	Storage         string `json:"storage"`
+}
+
+type Network struct {
+	PortSlot   int64  `json:"port_slot"`
+	GamePort   int64  `json:"game_port"`
+	QueryPort  int64  `json:"query_port"`
+	RConPort   int64  `json:"rcon_port"`
+	RConBindIP string `json:"rcon_bind_ip"`
+}
+
+type ServerCfg struct {
+	Hostname         string `json:"hostname"`
+	HasPassword      bool   `json:"has_password"`
+	MaxPlayers       int64  `json:"max_players"`
+	InstanceID       int64  `json:"instance_id"`
+	VerifySignatures int64  `json:"verify_signatures"`
+}
+
+type Resources struct {
+	CPUCount        int64    `json:"cpu_count"`
+	LimitFPS        int64    `json:"limit_fps"`
+	CPUAffinityMask *string  `json:"cpu_affinity_mask"`
+	ExtraFlags      []string `json:"extra_flags"`
+}
+
+type Mod struct {
+	WorkshopID    string  `json:"workshop_id"`
+	Type          string  `json:"type"`
+	LoadOrder     int64   `json:"load_order"`
+	Enabled       bool    `json:"enabled"`
+	CopyKeys      bool    `json:"copy_keys"`
+	AutoUpdate    bool    `json:"auto_update"`
+	ActiveVersion *string `json:"active_version"`
+	PinnedVersion *string `json:"pinned_version"`
+}
+
+// LinkChange e o resultado de um relink.
+type LinkChange struct {
+	Link   string `json:"link"`
+	Action string `json:"action"`
+	Target string `json:"target"`
+}
+
+// StopRequest e o corpo de POST /v1/instances/{id}/stop.
+type StopRequest struct {
+	Force bool `json:"force"`
+}
+
+// Health e a resposta de GET /v1/health.
+type Health struct {
+	Version string `json:"version"`
+}
+
+// AuditVerify e a resposta de GET /v1/audit/verify.
+type AuditVerify struct {
+	Rows  int    `json:"rows"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// Error e o corpo de toda resposta de erro.
+type Error struct {
+	Message  string `json:"error"`
+	ExitCode int    `json:"exit_code"`
+}
+
+func b2(v int64) bool { return v != 0 }
+
+func branchOf(appID int64) string {
+	if appID == 1042420 {
+		return "experimental"
+	}
+	return "stable"
+}
+
+func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.InstanceMod) Instance {
+	var failure json.RawMessage = []byte("null")
+	if i.LastBootFailureJson != nil {
+		failure = json.RawMessage(*i.LastBootFailureJson)
+	}
+	var extra []string
+	_ = json.Unmarshal([]byte(i.ExtraCliFlagsJson), &extra)
+	if extra == nil {
+		extra = []string{}
+	}
+	out := Instance{
+		ID: i.ID, Name: i.Name,
+		Runtime: Runtime{
+			Status: i.Status, DesiredState: i.DesiredState, RestartPaused: b2(i.RestartPaused), CrashCount: i.CrashCount,
+			ConfigPendingRestart: b2(i.ConfigPendingRestart), LastBootFailure: failure,
+			PID: i.Pid, PIDStartedAt: i.PidStartedAt, LastReadyMs: i.LastReadyMs,
+			ServerAppID: i.ServerAppID, ServerBranch: branchOf(i.ServerAppID), ServerBuildID: i.ServerBuildID,
+		},
+		Paths: Paths{
+			Root: i.RootPath, ServerBin: filepath.Join("server", "DayZServer_x64.exe"), Profiles: "profiles", BattlEye: "battleye",
+			MissionTemplate: i.MissionTemplate, MissionFolder: i.MissionFolder,
+		},
+		Network:   Network{PortSlot: i.PortSlot, GamePort: i.GamePort, QueryPort: i.QueryPort, RConPort: i.RconPort, RConBindIP: "127.0.0.1"},
+		Resources: Resources{CPUCount: i.CpuCount, LimitFPS: i.LimitFps, CPUAffinityMask: i.CpuAffinityMask, ExtraFlags: extra},
+		Mods:      []Mod{},
+	}
+	storageID := int64(1)
+	if cfg != nil {
+		storageID = cfg.InstanceIDCfg
+		out.ServerCfg = ServerCfg{Hostname: cfg.Hostname, HasPassword: cfg.PasswordEnc != nil, MaxPlayers: cfg.MaxPlayers,
+			InstanceID: cfg.InstanceIDCfg, VerifySignatures: cfg.VerifySignatures}
+	}
+	out.Paths.Storage = filepath.Join("server", "mpmissions", i.MissionFolder, "storage_"+itoa(storageID))
+	for _, m := range mods {
+		out.Mods = append(out.Mods, Mod{WorkshopID: m.WorkshopID, Type: m.ModType, LoadOrder: m.LoadOrder, Enabled: b2(m.Enabled),
+			CopyKeys: b2(m.CopyKeys), AutoUpdate: b2(m.AutoUpdate), ActiveVersion: m.ActiveVersion, PinnedVersion: m.PinnedVersion})
+	}
+	return out
+}
+
+func itoa(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

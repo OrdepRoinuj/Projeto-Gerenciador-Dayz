@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/gamecfg"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
@@ -64,13 +65,21 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	if err != nil {
 		return prepared{}, nil, fmt.Errorf("supervisor: mods de %s: %w", inst.ID, err)
 	}
+	// §4.3: as junctions server/@<id> sao recriadas a partir do banco a cada boot (instancia parada).
+	links := make([]depot.ModLink, 0, len(mods))
+	for _, m := range mods {
+		v := ""
+		if m.ActiveVersion != nil {
+			v = *m.ActiveVersion
+		}
+		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, ActiveVersion: v})
+	}
+	if _, err := depot.Relink(server, s.cfg.DepotDir, links); err != nil {
+		return diag(bootdiag.MissingAddon, "junctions de mods: %v", err)
+	}
 	var clientMods, serverMods []string
 	for _, m := range mods {
 		dir := "@" + m.WorkshopID
-		// As junctions sao criadas pelo depot (fatia seguinte); aqui so conferimos.
-		if _, err := os.Stat(filepath.Join(server, dir)); err != nil {
-			return diag(bootdiag.MissingAddon, "mod %s sem junction em server/%s", m.WorkshopID, dir)
-		}
 		if m.ModType == "servermod" {
 			serverMods = append(serverMods, dir)
 		} else {

@@ -1,0 +1,193 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/spf13/cobra"
+	"gopkg.in/natefinch/lumberjack.v2"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
+)
+
+// daemon junta o que o ordd run monta, para o modo console e o modo servico usarem o mesmo codigo.
+type daemon struct {
+	cfg  *config.Config
+	log  *slog.Logger
+	st   *store.Store
+	sup  *supervisor.Supervisor
+	pipe string
+}
+
+func newRun(load loader) *cobra.Command {
+	var pipe string
+	c := &cobra.Command{
+		Use:   "run",
+		Short: "Roda o daemon (em primeiro plano ou sob o SCM)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := load(cmd)
+			if err != nil {
+				return err
+			}
+			asService, _ := service.IsService()
+			console := cmd.ErrOrStderr()
+			if asService {
+				console = nil // sob o SCM nao ha console; so o arquivo
+			}
+			d, closeLog, err := openDaemon(cmd.Context(), cfg, console, pipe)
+			if err != nil {
+				return err
+			}
+			defer closeLog()
+			defer func() { _ = d.st.Close() }()
+
+			if asService {
+				return service.Run(d.body, d.sup.ShutdownAll, cfg.ShutdownTimeout+30*time.Second)
+			}
+			return d.body(cmd.Context())
+		},
+	}
+	c.Flags().StringVar(&pipe, "pipe", api.DefaultPipe, "nome do Named Pipe da API local")
+	_ = c.Flags().MarkHidden("pipe")
+	return c
+}
+
+func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe string) (*daemon, func(), error) {
+	logDir := filepath.Join(cfg.DataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o750); err != nil {
+		return nil, nil, cli.WithCode(cli.ExitConfig, fmt.Errorf("criando %s: %w", logDir, err))
+	}
+	lj := &lumberjack.Logger{Filename: filepath.Join(logDir, "ordd.log"), MaxSize: 50, MaxBackups: 10, MaxAge: 30}
+	var w io.Writer = lj
+	if console != nil {
+		w = io.MultiWriter(console, lj)
+	}
+	log := newLogger(cfg, w)
+	closeLog := func() { _ = lj.Close() }
+
+	fail := func(code int, err error) (*daemon, func(), error) {
+		log.Error("ordd nao iniciou", "err", err)
+		closeLog()
+		return nil, nil, cli.WithCode(code, err)
+	}
+	key, err := secrets.LoadKey(cfg.MasterKeyFile, cfg.MasterKey)
+	if err != nil {
+		return fail(cli.ExitConfig, err)
+	}
+	box, err := secrets.NewBox(key)
+	if err != nil {
+		return fail(cli.ExitConfig, err)
+	}
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return fail(cli.ExitConfig, err)
+	}
+	pending, err := pendingMigrations(ctx, st)
+	if err != nil {
+		_ = st.Close()
+		return fail(cli.ExitError, err)
+	}
+	if pending > 0 {
+		_ = st.Close()
+		return fail(cli.ExitConfig, fmt.Errorf("%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending))
+	}
+	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log})
+	return &daemon{cfg: cfg, log: log, st: st, sup: sup, pipe: pipe}, closeLog, nil
+}
+
+// body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
+func (d *daemon) body(ctx context.Context) error {
+	d.log.Info("ordd iniciando", "version", version, "data_dir", d.cfg.DataDir, "db", d.cfg.DBPath, "env", d.cfg.Env)
+	// §3.2.1: reconciliar antes de aceitar comandos.
+	if err := d.sup.Reconcile(ctx); err != nil {
+		return err
+	}
+	defer d.sup.Close()
+
+	ln, err := api.Listen(d.pipe)
+	if err != nil {
+		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
+	}
+	srv := &api.Server{Store: d.st, Sup: d.sup, Audit: audit.New(d.st), Log: d.log, Version: version}
+	d.log.Info("API local pronta", "pipe", d.pipe)
+	err = srv.Serve(ctx, ln)
+	d.log.Info("ordd encerrado; as instancias continuam rodando")
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+
+func newService(load loader) *cobra.Command {
+	s := &cobra.Command{Use: "service", Short: "Servico Windows do ordd"}
+	s.AddCommand(&cobra.Command{
+		Use:   "install",
+		Short: "Registra o servico (conta virtual, inicio automatico, PRESHUTDOWN). Requer console elevado",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := load(cmd)
+			if err != nil {
+				return err
+			}
+			exe, err := service.Executable()
+			if err != nil {
+				return err
+			}
+			args := []string{"run", "--data-dir", cfg.DataDir}
+			if cfg.ConfigFile != "" {
+				args = append(args, "--config", cfg.ConfigFile)
+			}
+			pre := cfg.ShutdownTimeout + 30*time.Second
+			if err := service.Install(exe, args, pre); err != nil {
+				return err
+			}
+			// TODO(F1): conceder ao NT SERVICE\ToxicLoopZDaemon acesso ao ORD_DATA_DIR e criar as regras de firewall.
+			fmt.Fprintf(cmd.OutOrStdout(), "servico %s instalado (conta %s, PRESHUTDOWN %s)\n", service.Name, "NT SERVICE\\"+service.Name, pre)
+			return nil
+		},
+	})
+	s.AddCommand(&cobra.Command{
+		Use:   "uninstall",
+		Short: "Remove o servico (as instancias continuam rodando). Requer console elevado",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := service.Uninstall(); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "servico %s removido\n", service.Name)
+			return nil
+		},
+	})
+	s.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "Mostra o estado do servico",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := service.Query()
+			if err != nil {
+				return err
+			}
+			if !st.Installed {
+				fmt.Fprintf(cmd.OutOrStdout(), "servico %s nao instalado\n", service.Name)
+				return nil
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "servico %s: %s\nconta: %s\nbinario: %s\n", service.Name, st.State, st.Account, st.Binary)
+			return nil
+		},
+	})
+	return s
+}

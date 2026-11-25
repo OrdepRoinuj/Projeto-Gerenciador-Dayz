@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,9 +18,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
-	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
-	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 )
 
 // Preenchidos via -ldflags pelo GoReleaser.
@@ -61,7 +58,7 @@ func newRoot(out io.Writer) *cobra.Command {
 		}
 		return c, nil
 	}
-	root.AddCommand(newRun(load), newMigrate(load, &asJSON))
+	root.AddCommand(newRun(load), newMigrate(load, &asJSON), newService(load))
 	return root
 }
 
@@ -75,54 +72,6 @@ func newLogger(c *config.Config, w io.Writer) *slog.Logger {
 		return slog.New(slog.NewTextHandler(w, opts))
 	}
 	return slog.New(slog.NewJSONHandler(w, opts))
-}
-
-func newRun(load loader) *cobra.Command {
-	return &cobra.Command{
-		Use:   "run",
-		Short: "Roda o daemon em primeiro plano (usado pelo SCM)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, err := load(cmd)
-			if err != nil {
-				return err
-			}
-			// TODO(F1): logs/ordd.log com lumberjack e servico Windows (svc) com PRESHUTDOWN.
-			log := newLogger(c, cmd.ErrOrStderr())
-
-			key, err := secrets.LoadKey(c.MasterKeyFile, c.MasterKey)
-			if err != nil {
-				return cli.WithCode(cli.ExitConfig, err)
-			}
-			box, err := secrets.NewBox(key)
-			if err != nil {
-				return cli.WithCode(cli.ExitConfig, err)
-			}
-
-			ctx := cmd.Context()
-			st, err := store.Open(ctx, c.DBPath)
-			if err != nil {
-				return cli.WithCode(cli.ExitConfig, err)
-			}
-			defer func() { _ = st.Close() }()
-			pending, err := pendingMigrations(ctx, st)
-			if err != nil {
-				return err
-			}
-			if pending > 0 {
-				return cli.Codef(cli.ExitConfig, "%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending)
-			}
-
-			log.Info("ordd iniciando", "version", version, "data_dir", c.DataDir, "db", c.DBPath, "env", c.Env)
-			sup := supervisor.New(supervisor.Options{Config: c, Store: st, Box: box, Logger: log})
-			err = sup.Run(ctx)
-			log.Info("ordd encerrado; as instancias continuam rodando")
-			if err != nil && !errors.Is(err, context.Canceled) {
-				return err
-			}
-			return nil
-		},
-	}
 }
 
 func pendingMigrations(ctx context.Context, st *store.Store) (int, error) {
