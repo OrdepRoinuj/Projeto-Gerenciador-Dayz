@@ -1,4 +1,4 @@
-# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.2
+# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.3
 
 > **Propósito deste documento:** Fonte de verdade técnica (*Source of Truth*) para planejamento, implementação e auditoria assistida por agentes de IA do **ToxicLoopZ**, um gerenciador local e remoto de múltiplas instâncias de servidores dedicados DayZ (SteamCMD).
 >
@@ -100,7 +100,7 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 | File watching | `github.com/fsnotify/fsnotify` | F1 | Com *polling* de fallback (§3.1). |
 | Agendamento | `github.com/robfig/cron/v3` | F1 | `restart_cron`, `backup_cron`, checagens periódicas. |
 | IDs | `github.com/oklog/ulid/v2` | F1 | `jobs.id`, `backups.id`, `wipes.id`, `content_revisions.id`, `content_revisions.batch_id`. |
-| APIs do Windows | `golang.org/x/sys/windows`, `.../windows/svc`, `.../windows/svc/mgr` | F1 | `CreateProcessW`, `GetProcessTimes`, `GetProcessMemoryInfo` (`PrivateUsage`), DPAPI (`CryptProtectData`), junctions, Named Pipe, serviço, PE `FileVersion`. |
+| APIs do Windows | `golang.org/x/sys/windows`, `.../windows/svc`, `.../windows/svc/mgr` | F1 | `CreateProcessW`, `GetProcessTimes`, `GetProcessMemoryInfo` (`PrivateUsage`), DPAPI (`CryptProtectData`), junctions, Named Pipe, serviço. |
 | Named Pipe | `github.com/Microsoft/go-winio` | F1 | Listener do pipe `\\.\pipe\ordd` com ACL (security descriptor). |
 | Compressão e criptografia | `compress/gzip`, `archive/zip`, `crypto/aes`, `crypto/cipher` (stdlib) e `golang.org/x/crypto/argon2` | F1 / F2 / F3 | Backups, compressão de `content_revisions`, AES-256-GCM e Argon2id. |
 | WebSocket | `github.com/coder/websocket` | F2 | Console, progresso e telemetria. |
@@ -396,10 +396,10 @@ rcon_port  = game_port + ORD_PORT_RCON_OFFSET                      (padrão +8)
 * **Validação na configuração:** o daemon MUST recusar a inicialização (exit `3`) se as fórmulas produzirem sobreposição entre quaisquer portas de quaisquer slots até `ORD_PORT_MAX_SLOTS` (game reservada, query e RCon de todos os slots, entre si).
 * **Validação no boot:** antes de iniciar, testar *bind* UDP em todas as portas do slot. Porta ocupada -> exit `6` / status `stopped` com erro e diagnóstico `port_in_use` (§5.5.1), **nomeando o processo dono** da porta (PID e executável, via `GetExtendedUdpTable` no Windows). O `doctor` faz a mesma checagem para todas as instâncias paradas.
 * **Onde cada porta é configurada:** `game_port` via `-port=`; `query_port` via `steamQueryPort` no `serverDZ.cfg`; `rcon_port` via `RConPort` no `BEServer_x64.cfg`.
-* **Política de rede:** só as portas efetivamente usadas ficam públicas: `P`, `P+2` e a porta de Query (`steamQueryPort`, sem deslocamento). As regras são criadas por `ordd firewall sync`. `P+1`, `P+3` e `P+4` ficam reservadas, mas fechadas. RCon MUST ficar em `127.0.0.1` (`RConIP 127.0.0.1`).
+* **Política de rede:** só as portas efetivamente usadas ficam públicas: `P`, `P+2` e a porta de Query (`steamQueryPort`, sem deslocamento). As regras são criadas por `ordd firewall sync`. `P+1`, `P+3` e `P+4` ficam reservadas, mas fechadas. RCon MUST ficar em `127.0.0.1` (`RConIP 127.0.0.1`). Confirmado no build 1.30 (S-8): com `RConIP 127.0.0.1` o socket do RCon é aberto só em loopback e não responde pela LAN.
 * **Regras criadas por `ordd firewall sync` (Windows), por instância:**
   1. **Allow Inbound UDP** restrito a **porta + executável** (`<root>\server\DayZServer_x64.exe`) para `P`, `P+2` e `query_port`. Nunca regras de "programa inteiro" sem porta.
-  2. **Block Inbound UDP** explícito em `rcon_port` (perfil todos). No Windows Firewall um Block explícito vence qualquer Allow, então isso neutraliza regras genéricas para `DayZServer_x64.exe` criadas pelo prompt do Windows ou por outros painéis, caso o BattlEye ignore o `RConIP`. O tráfego de loopback não é afetado.
+  2. **Block Inbound UDP** explícito em `rcon_port` (perfil todos). No Windows Firewall um Block explícito vence qualquer Allow, então isso neutraliza regras genéricas para `DayZServer_x64.exe` criadas pelo prompt do Windows ou por outros painéis, como defesa em profundidade caso um `BEServer_x64.cfg` seja editado à mão ou uma versão futura do BattlEye ignore o `RConIP` (o S-8 confirmou que hoje ele é respeitado). O tráfego de loopback não é afetado.
   3. O `doctor` alerta sobre regras Allow genéricas (sem porta) para qualquer `DayZServer_x64.exe` gerenciado.
 
 ### 4.3 Depósito Versionado de Mods
@@ -489,8 +489,8 @@ Regras:
 
 Antes de cada boot:
 
-1. Copiar `server/battleye/BEServer_x64.dll` para `<root>/battleye/` **somente se** estiver ausente no `-BEpath` ou se a cópia de `server/battleye/` for **mais nova**, comparando a versão do recurso PE (`FileVersion`). Diferença de hash sozinha não basta: o BattlEye pode se autoatualizar em tempo de execução dentro do `-BEpath`, e sobrescrever por hash faria downgrade a cada boot. Sem `FileVersion` legível, usa-se a data de modificação. A mesma regra vale após todo `app_update` (⚠ Spike S-4 confirma o comportamento de autoatualização).
-2. Remover arquivos órfãos `BEServer_x64_active_*.cfg` em `<root>/battleye/`.
+1. **Verificar** (não copiar) que `server/battleye/BEServer_x64.dll` existe. Se faltar, o boot é recusado com o diagnóstico `battleye_init` (§5.5.1) e a sugestão de rodar `app_update validate`. O ToxicLoopZ **não** copia a DLL para o `-BEpath`: o próprio DayZ faz isso no boot (S-4, abaixo).
+2. Remover arquivos órfãos `BEServer_x64_active_*.cfg` em `<root>/battleye/`. Durante a execução o BattlEye renomeia o `BEServer_x64.cfg` para `BEServer_x64_active_<hex>.cfg`. Esse arquivo contém a `RConPassword` em texto puro, por isso a pasta `battleye/` segue a ACL restrita da §3.6 e o arquivo é removido depois de cada parada.
 3. Regerar `BEServer_x64.cfg` a partir do banco:
 
 ```text
@@ -501,6 +501,13 @@ RestrictRCon 0
 ```
 
 `RConPort` MUST ser sempre gravado explicitamente. O BattlEye do DayZ não tem porta RCon padrão fixa: sem `RConPort`, ele pode escolher uma porta aleatória, o que quebra a alocação determinística e o health check. O valor MUST NOT ser igual à porta do jogo (o BattlEye recusa) e, pela validação de sobreposição da §4.2, também não pode cair na faixa reservada do motor.
+
+**Comportamento observado no build 1.30 (S-4, resolvido na v3.3):**
+
+* No boot, o DayZ sincroniza sozinho `BEServer_x64.dll` de `<pasta do executável>/battleye/` para o `-BEpath`. Se a DLL está ausente no `-BEpath`, ela é copiada. Se a cópia é idêntica, nada é alterado.
+* Se `<pasta do executável>/battleye/` não existe, o DayZ **apaga** a DLL que estava no `-BEpath`, o BattlEye não sobe e o servidor fica parado na janela `Server creation failed : <porta>`, com as portas do jogo abertas, mas sem query nem RCon. O daemon trata esse estado como `battleye_init` (o processo não encerra sozinho: o timeout de readiness o derruba).
+* A `BEServer_x64.dll` não tem recurso de versão (`FileVersion` e `ProductVersion` vazios). A data de modificação também não serve: cópias com o mesmo SHA-256 tinham datas diferentes. Para diagnóstico, o daemon registra o SHA-256 e o `TimeDateStamp` do cabeçalho PE das duas cópias a cada boot.
+* O mesmo vale com `-BEpath` customizado e com o padrão `<profiles>/BattlEye`.
 
 Se o BattlEye não estiver ativo, o RCon não existe e o desligamento gracioso é impossível. O health check pós-boot (§5.5) trata falha de *handshake* RCon como falha de boot.
 
@@ -572,7 +579,7 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
    * RCon indisponível com processo saudável -> **abortar** o `apply_update`, manter a instância rodando e alertar (`rcon_unavailable`). Ver §5.6 para parada manual.
 5. **Snapshot:** se `backup_before_upd = 1`, cria backup `pre_update` consistente (§5.7).
 6. **Aplicação** (instância parada):
-   * Se houver update de servidor: `app_update <app_id> validate` em `server/`, na fila do SteamCMD com **prioridade urgente** (`priority = 1`, §3.3), já que a instância está parada esperando. Depois, sincronizar `BEServer_x64.dll` pela regra de versão da §4.6 e verificar mudanças no template de missão (§4.4).
+   * Se houver update de servidor: `app_update <app_id> validate` em `server/`, na fila do SteamCMD com **prioridade urgente** (`priority = 1`, §3.3), já que a instância está parada esperando. Depois, verificar a presença de `server/battleye/BEServer_x64.dll` (§4.6; o DayZ a leva ao `-BEpath` no boot) e verificar mudanças no template de missão (§4.4).
    * Atualizar `instance_mods.active_version` e recriar as junctions.
    * Sincronizar `.bikey` (§4.7).
    * Se houver rascunho de conteúdo em `pending_publish` [F3], aplicá-lo conforme a política da §13.3 antes de gerar configs.
@@ -585,7 +592,7 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 2. Em transação SQLite: reservar o menor `port_slot` livre, derivar as portas e inserir `instances` + `instance_server_cfg`.
 3. Provisionar a árvore (`server/`, `profiles/`, `battleye/`, `configs/`, `keys_extra/`, `backups/`, `wipes/`) e aplicar as ACLs (§3.6).
 4. Enfileirar `deploy` na fila do SteamCMD (`app_update <app_id> validate` com `force_install_dir <root>/server`).
-5. Clonar a missão (§4.4) e copiar `BEServer_x64.dll` (§4.6).
+5. Clonar a missão (§4.4) e verificar `server/battleye/BEServer_x64.dll` (§4.6).
 6. Gerar senha RCon aleatória (CSPRNG, 24 caracteres alfanuméricos), cifrar no banco e gerar `serverDZ.cfg`, `BEServer_x64.cfg` e `launch_params.txt`.
 7. Marcar `status = 'stopped'`, `desired_state = 'stopped'`.
 
@@ -594,7 +601,9 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 **Readiness (pós-boot):**
 
 * Durante os primeiros `ORD_RPT_INSPECT_SEC` (padrão `60`), inspecionar `.RPT`, `script_*.log` e `crash_*.log` buscando padrões fatais (`Missing addon`, erros de compilação de script, erro de sintaxe XML). Encontrou -> boot falhou.
-* A instância é considerada `running` quando **A2S responde e o handshake RCon é aceito** dentro de `ready_timeout_sec` (padrão `ORD_READY_TIMEOUT_SEC` = `300`; servidores modados com persistência grande podem levar minutos para carregar).
+* A instância é considerada `running` quando **A2S responde e o handshake RCon é aceito** dentro de `ready_timeout_sec` (padrão `ORD_READY_TIMEOUT_SEC` = `600`).
+* O A2S responde bem antes do RCon (S-6: 14 s contra 68 s no vanilla; 50 s contra 222 s com 34 mods, Deer Isle e 99 MB de persistência). Por isso o **handshake RCon é o marco real de prontidão**: com A2S respondendo e RCon ainda não, a instância fica em `starting`, nunca em `running`, e o servidor já pode aparecer no navegador de servidores antes de estar pronto.
+* Cada boot bem-sucedido grava `instances.last_ready_ms` (tempo até o handshake RCon). O `ord instance inspect` e o `doctor` avisam quando `last_ready_ms` passa de 70% do `ready_timeout_sec` efetivo, sugerindo aumentá-lo.
 * Processo encerrou ou timeout -> boot falhou.
 
 **Liveness (contínua, só em `running`):**
@@ -619,7 +628,7 @@ Todo boot falho (readiness não atingida, processo encerrado ou padrão fatal no
 | `server_cfg_syntax` | Erro de parse do `serverDZ.cfg` | Aponta a linha quando o log a informa. |
 | `economy_load` | Erro de XML/CE (`types.xml`, `events.xml`, `cfgeconomycore.xml`) | Nomeia o arquivo. |
 | `script_compile` | Erro de compilação em `script_*.log` | Nomeia o mod/arquivo do script. |
-| `battleye_init` | BattlEye não inicializou / RCon sem handshake | Verificar `BEServer_x64.dll` e `-BEpath` (§4.6). |
+| `battleye_init` | BattlEye não inicializou / RCon sem handshake / `server/battleye/` ausente / janela `Server creation failed : <porta>` | Verificar `server/battleye/BEServer_x64.dll` (rodar `app_update validate`) e `-BEpath` (§4.6). |
 | `unknown` | Nenhum padrão reconhecido | — |
 
 * A classificação é **heurística**: o diagnóstico sempre inclui as linhas brutas do log que o originaram (até 20), e a UI deixa isso explícito.
@@ -836,7 +845,7 @@ ord content status|validate|diff|publish|discard|history|revert <slug> ...
 | **Watchdog, Saúde e Backups** | | | | | |
 | `ORD_SHUTDOWN_TIMEOUT_SEC` | int | `90` | Não | Não | Espera pelo `#shutdown` gracioso. Faixa válida `30–240`; fora dela -> exit `3`, para não travar o desligamento do SO. |
 | `ORD_RPT_INSPECT_SEC` | int | `60` | Não | Não | Janela de inspeção de logs após o boot. |
-| `ORD_READY_TIMEOUT_SEC` | int | `300` | Não | Não | Prazo padrão para A2S + RCon responderem após o boot. |
+| `ORD_READY_TIMEOUT_SEC` | int | `600` | Não | Não | Prazo padrão para A2S + RCon responderem após o boot. Medido no S-6: 222 s com 34 mods; o padrão dá margem de cerca de 2,7 vezes. |
 | `ORD_LIVENESS_INTERVAL_SEC` | int | `30` | Não | Não | Intervalo da probe A2S. |
 | `ORD_LIVENESS_FAILURES` | int | `4` | Não | Não | Falhas consecutivas para classificar `frozen`. |
 | `ORD_CRASH_LOOP_MAX` | int | `3` | Não | Não | Falhas consecutivas antes de `crash_loop`. |
@@ -888,7 +897,7 @@ ORD_SERVER_CHECK_INTERVAL=30m
 ORD_STEAMCMD_RETRIES=3
 ORD_CLIENT_UPDATE_MAX_DELAY=30m
 ORD_SHUTDOWN_TIMEOUT_SEC=90
-ORD_READY_TIMEOUT_SEC=300
+ORD_READY_TIMEOUT_SEC=600
 ORD_CRASH_LOOP_MAX=3
 ORD_BACKUP_RETENTION_DEFAULT=15
 ```
@@ -963,6 +972,7 @@ CREATE TABLE instances (
     backup_retention        INTEGER NOT NULL DEFAULT 15,
     backup_cron             TEXT,                                 -- NULL = sem backup agendado
     ready_timeout_sec       INTEGER,                              -- NULL = ORD_READY_TIMEOUT_SEC
+    last_ready_ms           INTEGER,                              -- tempo até o handshake RCon no último boot bem-sucedido
     restart_when_empty      INTEGER NOT NULL DEFAULT 0,           -- §5.5.2
     restart_max_defer_min   INTEGER NOT NULL DEFAULT 60,
     mem_restart_mb          INTEGER,                              -- NULL = desligado (PrivateUsage / RssAnon)
@@ -1303,7 +1313,7 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
     "kick_before_shutdown": false,
     "backup_before_update": true,
     "backup_retention_count": 15,
-    "ready_timeout_sec": 300,
+    "ready_timeout_sec": 600,
     "restart_when_empty": false,
     "restart_max_defer_min": 60,
     "mem_restart_mb": null
@@ -1374,7 +1384,7 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * Usar `+app_info_update 1` antes de `+app_info_print` em toda checagem de build.
 * Baixar mods apenas em `depot/cache/` e publicá-los em `depot/mods/<id>/<versão>/` por cópia + `rename` atômico. Versões publicadas são imutáveis.
 * Clonar a missão vanilla para `mpmissions/ord.<mapa>/` e apontar o `template` do `serverDZ.cfg` para ela.
-* Sincronizar `BEServer_x64.dll` em `<root>/battleye/` antes de cada boot e após cada `app_update` pela regra de versão da §4.6 (nunca fazer downgrade de uma DLL autoatualizada), gravando sempre `RConIP 127.0.0.1` e um `RConPort` explícito (nunca omitido, nunca igual à porta do jogo).
+* Verificar `server/battleye/BEServer_x64.dll` antes de cada boot e deixar a cópia para o `-BEpath` a cargo do DayZ (§4.6), gravando sempre `RConIP 127.0.0.1` e um `RConPort` explícito (nunca omitido, nunca igual à porta do jogo).
 * Derivar as portas do `port_slot` e validar a ausência de sobreposição na inicialização do daemon.
 * Passar os parâmetros estruturais (`-config`, `-port`, `-profiles`, `-BEpath`, `-mod`, `-serverMod`, `-cpuCount`, `-limitFPS`) diretamente na linha de comando, usar `-par=` só para flags auxiliares e validar o limite de 32 767 caracteres.
 * Executar `#lock` e `#shutdown` via RCon antes de qualquer backup consistente ou atualização, respeitando `ORD_SHUTDOWN_TIMEOUT_SEC` (`30–240` s).
@@ -1431,7 +1441,7 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 | T-2 | Matar o processo DayZ e reciclar o PID com outro processo | Daemon detecta divergência da tupla e marca `crashed` sem sinalizar o processo alheio. |
 | T-3 | Atualizar o CF usado pelas instâncias A (rodando) e B (atualizando) | B passa para a nova versão; A continua com a versão antiga intacta até sua janela. |
 | T-4 | `app_update 223350 validate` com `types.xml` customizado | `ord.chernarusplus/db/types.xml` inalterado; alerta `mission_template_changed` se o vanilla mudou. |
-| T-5 | Apagar `BEServer_x64.dll` de `<root>/battleye/` | Recopiado no próximo boot; handshake RCon OK. |
+| T-5 | Apagar `BEServer_x64.dll` de `<root>/battleye/` | O DayZ a recopia de `server/battleye/` no boot; handshake RCon OK. Apagar `server/battleye/` inteira -> boot recusado com `battleye_init`. |
 | T-6 | RCon com senha errada durante um `apply_update` agendado | Update abortado, instância segue rodando, alerta `rcon_unavailable`. |
 | T-7 | Dois mods com `.bikey` de mesmo nome e conteúdo diferente | Boot abortado com `bikey_conflict` (exit `6`). |
 | T-8 | Configuração com `PORT_STRIDE_QUERY` causando sobreposição | Daemon recusa iniciar (exit `3`). |
@@ -1442,7 +1452,7 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 | T-13 | Remover manualmente `RConPort` do `BEServer_x64.cfg` e reiniciar pelo ToxicLoopZ | O arquivo é regerado com `RConPort` explícito antes do boot. |
 | T-14 | `mod reorder` trocando os mods de ordem 1 e 2 | Transação concluída sem `UNIQUE constraint failed`. |
 | T-15 | API retorna `T1`, mas o SteamCMD baixa `T2` | Versão publicada como `T2` (lida do `.acf`); nenhum re-download na próxima checagem. |
-| T-16 | `BEServer_x64.dll` no `-BEpath` mais nova que a de `server/battleye/` | A DLL do `-BEpath` não é sobrescrita no boot. |
+| T-16 | Boot normal | SHA-256 e `TimeDateStamp` das duas cópias da `BEServer_x64.dll` registrados no log do boot; nenhum arquivo copiado pelo daemon. |
 | T-17 | Matar o `ordd` com uma instância em `stopping` e outra em `updating` | No boot, as duas são reconciliadas conforme a §3.2.1, sem estados presos. |
 | T-18 | Reboot do Windows com 3 instâncias e `ORD_SHUTDOWN_TIMEOUT_SEC=120` | SCM aguarda (StopPending com CheckPoint crescente); as 3 saem graciosamente. |
 | T-19 | Remover um mod exigido (`@CF`) e iniciar | Boot falha com diagnóstico `missing_addon` nomeando o addon e as linhas do `.RPT`. |
@@ -1477,11 +1487,11 @@ Itens que MUST ser validados empiricamente no build atual do DayZ antes de serem
 | ~~**S-2b**~~ | ✅ **Resolvido (v2.3):** `8766/UDP` não é aberta. | Nenhuma ação. |
 | ~~**S-2c**~~ | ✅ **Resolvido (v2.5):** o `serverDZ.cfg` do teste tinha `steamQueryPort = 27017`. O servidor abre exatamente a porta configurada, sem deslocamento. | Uma porta de query por slot; nenhuma mudança na alocação. |
 | ~~**S-2d**~~ | ✅ **Resolvido (v2.4):** o RCon apareceu sim, como 2306, sob o PID do próprio DayZ. Sem `RConPort` o BattlEye pode escolher porta aleatória; a porta do jogo não é aceita. | `RConPort` sempre explícito (§4.6) e alerta `rcon_exposed` quando o bind não é `127.0.0.1` (§4.2). |
-| **S-8** | O BattlEye do DayZ atual respeita `RConIP 127.0.0.1` (bind só em loopback)? Na medição o RCon estava em `0.0.0.0`, provavelmente porque o teste não tinha `RConIP`. | Como mitigação preventiva (§4.2), `firewall sync` já aplica Block Inbound em `rcon_port` (todos os perfis) sem afetar loopback. |
+| ~~**S-8**~~ | ✅ **Resolvido (v3.3):** no build 1.30.164289, com `RConIP 127.0.0.1` o RCon abriu em `127.0.0.1:<RConPort>`, aceitou login por loopback e não respondeu pelo IP da LAN. Script: `spikes/spike-rcon-ready.ps1`. | O Block Inbound na `rcon_port` (§4.2) fica como defesa em profundidade. |
 | **S-3** | 🟡 **Parcialmente resolvido (v2.9):** referência externa (Apêndice B) confirma que o servidor Linux exige nomes de pastas e arquivos de mods em minúsculas; normalização especificada na §4.3. Falta confirmar se `keys/`, `profiles/` e a missão também são afetados. | Estender a normalização a outras pastas se necessário [F4]. |
-| **S-4** | O `app_update` atualiza `server/battleye/BEServer_x64.dll` e o BattlEye se autoatualiza em `-BEpath` customizado? | A regra de `FileVersion` (§4.6) já impede downgrade; o spike confirma o comportamento exato do BattlEye. |
-| **S-5** | O SteamCMD reescreve arquivos do Workshop no lugar ou via arquivo temporário + rename? | Confirma (ou relaxa) a proibição de hardlinks cache -> depot. |
-| **S-6** | Tempo real de readiness (A2S + RCon) em servidores com 15–30 mods e persistência grande | Calibrar `ORD_READY_TIMEOUT_SEC`. |
+| ~~**S-4**~~ | ✅ **Resolvido (v3.3):** o DayZ copia sozinho a DLL de `<exe>/battleye/` para o `-BEpath` no boot e a apaga se a origem faltar (`Server creation failed`). A DLL não tem `FileVersion` e a data de modificação não é confiável. Nas instalações medidas, todas as cópias tinham o mesmo SHA-256. | Regra de cópia por `FileVersion` removida; o daemon só verifica a origem (§4.6). |
+| **S-5** | O SteamCMD reescreve arquivos do Workshop no lugar ou via arquivo temporário + rename? Indício (v3.3): existem as pastas de staging `workshop/downloads` e `workshop/temp`, o que sugere download separado + move, mas falta medir. Script: `spikes/spike-s5-workshop.ps1` (snapshot do FileId do NTFS antes e comparação depois de um update real). | Confirma (ou relaxa) a proibição de hardlinks cache -> depot. |
+| ~~**S-6**~~ | ✅ **Resolvido (v3.3):** build 1.30.164289, mesma máquina. Vanilla (Chernarus, sem persistência): A2S 14 s, RCon 68 s. Servidor real do DIE (34 mods + 2 server mods, Deer Isle, 99 MB de `storage_1`, configs de mods geradas do zero): A2S 50 s, RCon 222 s, cerca de 8 GB de RAM. | `ORD_READY_TIMEOUT_SEC` passa de `300` para `600`; RCon é o marco de prontidão; `last_ready_ms` e aviso a 70% do prazo (§5.5). |
 
 ---
 
@@ -1638,6 +1648,16 @@ As telas ricas (tabelas, formulários, mapa) são exclusivas do `ord-web`. A CLI
 
 > As entradas anteriores à v2.8 usam o nome antigo do projeto (**OrdeoZ**, prefixo `ORDEOZ_`) e foram mantidas como registro histórico.
 
+### v3.3
+
+| Área | Mudança | Motivo |
+| :--- | :--- | :--- |
+| BattlEye (§4.6, §5.3, §5.4, §5.5.1, §9) | O daemon deixa de copiar `BEServer_x64.dll`: só verifica `server/battleye/` antes do boot. Documentados a sincronização feita pelo próprio DayZ, a falha `Server creation failed` quando a origem falta e o `BEServer_x64_active_<hex>.cfg` com a senha em texto puro. Removida a dependência de `FileVersion`. | Spike S-4: a DLL não tem recurso de versão, a data de modificação não é confiável e o DayZ já faz a cópia. |
+| RCon (§4.2) | `RConIP 127.0.0.1` confirmado; Block Inbound mantido como defesa em profundidade. | Spike S-8. |
+| Readiness (§5.5, §7, §8.1, §8.2) | `ORD_READY_TIMEOUT_SEC` de `300` para `600`; RCon como marco real de prontidão; coluna `instances.last_ready_ms` e aviso a 70% do prazo. | Spike S-6: 222 s até o RCon com 34 mods. |
+| Spikes (§11) | S-4, S-6 e S-8 resolvidos; S-5 com script de medição. Scripts em `spikes/`. | Validação empírica no build 1.30.164289. |
+| Testes (§10) | T-5 e T-16 reescritos. | Refletir o novo comportamento da DLL. |
+
 ### v3.2
 
 | Área | Mudança | Motivo |
@@ -1707,7 +1727,7 @@ As telas ricas (tabelas, formulários, mapa) são exclusivas do `ord-web`. A CLI
 | PRESHUTDOWN (§3.2) | `ChangeServiceConfig2W` no install, `StopPending` com `CheckPoint`; `ORD_SHUTDOWN_TIMEOUT_SEC` limitado a `30–240`. | Sem isso o Windows encerra o serviço antes do fim do gracioso. |
 | Firewall (§4.2) | Allow por porta + executável; Block Inbound explícito na `rcon_port`; `doctor` alerta sobre regras genéricas. | Regras genéricas para `DayZServer_x64.exe` exporiam o RCon. |
 | RCon (§2.4) | Keep-alive, reconexão, remontagem multi-pacote e ACK de mensagens do servidor. | Detalhes do protocolo BattlEye fáceis de esquecer. |
-| BattlEye DLL (§4.6) | Cópia só se ausente ou mais nova (`FileVersion`). | Evitar downgrade da DLL autoatualizada pelo BattlEye. |
+| BattlEye DLL (§4.6) | Cópia só se ausente ou mais nova (`FileVersion`). Substituída na v3.3 (S-4): o DayZ faz a cópia; o daemon só verifica a origem. | Evitar downgrade da DLL autoatualizada pelo BattlEye. |
 | Flags (§8.1, §8.2) | Grafia única `-doLogs`, `-adminLog`, `-netLog`, `-freezeCheck`. | Consistência com a §4.5 e possível case-sensitivity no Linux. |
 | Testes (§10) | T-14 a T-18. | Cobrir as correções acima. |
 
