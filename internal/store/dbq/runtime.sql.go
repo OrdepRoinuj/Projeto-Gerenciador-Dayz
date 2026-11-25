@@ -9,6 +9,23 @@ import (
 	"context"
 )
 
+const beginRedeploy = `-- name: BeginRedeploy :execrows
+UPDATE instances SET status = 'updating', updated_at = ? WHERE id = ? AND status IN ('stopped', 'crashed', 'crash_loop')
+`
+
+type BeginRedeployParams struct {
+	UpdatedAt int64
+	ID        string
+}
+
+func (q *Queries) BeginRedeploy(ctx context.Context, arg BeginRedeployParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, beginRedeploy, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const createInstance = `-- name: CreateInstance :exec
 INSERT INTO instances (id, name, root_path, mission_template, mission_folder, port_slot, game_port, query_port, rcon_port,
                        rcon_password_enc, cpu_count, limit_fps, created_at, updated_at)
@@ -89,6 +106,70 @@ func (q *Queries) FailRunningJobs(ctx context.Context, finishedAt *int64) (int64
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const finishDeploy = `-- name: FinishDeploy :exec
+UPDATE instances SET status = ?, server_build_id = ?, mission_template_hash = ?, updated_at = ? WHERE id = ?
+`
+
+type FinishDeployParams struct {
+	Status              string
+	ServerBuildID       *string
+	MissionTemplateHash *string
+	UpdatedAt           int64
+	ID                  string
+}
+
+func (q *Queries) FinishDeploy(ctx context.Context, arg FinishDeployParams) error {
+	_, err := q.db.ExecContext(ctx, finishDeploy,
+		arg.Status,
+		arg.ServerBuildID,
+		arg.MissionTemplateHash,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	return err
+}
+
+const insertInstance = `-- name: InsertInstance :exec
+INSERT INTO instances (id, name, status, desired_state, server_app_id, root_path, mission_template, mission_folder,
+                       port_slot, game_port, query_port, rcon_port, rcon_password_enc, created_at, updated_at)
+VALUES (?, ?, 'updating', 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertInstanceParams struct {
+	ID              string
+	Name            string
+	ServerAppID     int64
+	RootPath        string
+	MissionTemplate string
+	MissionFolder   string
+	PortSlot        int64
+	GamePort        int64
+	QueryPort       int64
+	RconPort        int64
+	RconPasswordEnc string
+	CreatedAt       int64
+	UpdatedAt       int64
+}
+
+func (q *Queries) InsertInstance(ctx context.Context, arg InsertInstanceParams) error {
+	_, err := q.db.ExecContext(ctx, insertInstance,
+		arg.ID,
+		arg.Name,
+		arg.ServerAppID,
+		arg.RootPath,
+		arg.MissionTemplate,
+		arg.MissionFolder,
+		arg.PortSlot,
+		arg.GamePort,
+		arg.QueryPort,
+		arg.RconPort,
+		arg.RconPasswordEnc,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+	)
+	return err
 }
 
 const listEnabledMods = `-- name: ListEnabledMods :many

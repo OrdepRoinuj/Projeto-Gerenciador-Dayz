@@ -1,5 +1,5 @@
 // Package ordcmd monta a arvore de comandos do ord (spec §6.1, §6.3).
-// Nesta fatia: instance list|inspect|start|stop|relink.
+// instance list|inspect|start|stop|relink|create|deploy e steam queue list|watch|cancel.
 package ordcmd
 
 import (
@@ -84,8 +84,8 @@ func New(version string, stdio IO) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return cli.WithCode(cli.ExitUsage, err) })
 
 	inst := &cobra.Command{Use: "instance", Short: "Ciclo de vida de instancias"}
-	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g))
-	root.AddCommand(inst)
+	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g))
+	root.AddCommand(inst, steamCmd(g))
 	return root
 }
 

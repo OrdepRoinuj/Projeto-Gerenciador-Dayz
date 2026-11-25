@@ -600,6 +600,13 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 6. Gerar senha RCon aleatória (CSPRNG, 24 caracteres alfanuméricos), cifrar no banco e gerar `serverDZ.cfg`, `BEServer_x64.cfg` e `launch_params.txt`.
 7. Marcar `status = 'stopped'`, `desired_state = 'stopped'`.
 
+Detalhes de implementação:
+
+* Durante o deploy a instância fica em `status = 'updating'` (o `start` é recusado com exit `6`). Falha no SteamCMD -> job `failed` com o código classificado (ex.: `no_subscription`, `steam_guard_required`), instância volta para `stopped` sem `server_build_id`; `ord instance deploy <slug>` repete o `app_update validate` como job urgente.
+* O dedicado (`223350`/`1042420`) é baixado com `+login anonymous`; só o Workshop exige conta (§5.1).
+* `passwordAdmin`: a senha entra pela CLI (`--admin-password-stdin`) e nunca volta pela API. Sem ela, o daemon gera uma aleatória (16 caracteres) e a guarda cifrada.
+* A missão é clonada só no primeiro deploy. Nos seguintes, se o hash do template vanilla mudou, o daemon emite `mission_template_changed` e não toca na missão da instância (T-4).
+
 ### 5.5 Health Check, Liveness e Crash Loop
 
 **Readiness (pós-boot):**
@@ -733,7 +740,9 @@ ordd auth create-key --name ci [--instance <slug>] [--scopes ...] [--expires 90d
 # Ciclo de vida de instâncias
 ord instance list [--status running]
 ord instance create <slug> --name "Chernarus #1" --map chernarusplus \
-       [--template dayzOffline.chernarusplus] [--branch stable|experimental] [--max-players 60]
+       [--template dayzOffline.chernarusplus] [--branch stable|experimental] [--max-players 60] \
+       [--admin-password-stdin] [--wait]
+ord instance deploy <slug> [--wait]                # Repete o app_update validate (instancia parada; job urgente)
 ord instance inspect <slug> [--json]
 ord instance start <slug>                         # Também tira a instância de crash_loop
 ord instance stop <slug> [--warn-mins 10,5,1] [--force-after 120s] [--force --yes]

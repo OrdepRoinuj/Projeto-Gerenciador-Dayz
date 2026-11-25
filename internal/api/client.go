@@ -127,3 +127,40 @@ func (c *Client) VerifyAudit(ctx context.Context) (AuditVerify, error) {
 	var out AuditVerify
 	return out, c.do(ctx, http.MethodGet, "/v1/audit/verify", nil, &out)
 }
+
+// CreateInstance enfileira a criacao e o deploy de uma instancia.
+func (c *Client) CreateInstance(ctx context.Context, req CreateInstance) (JobRef, error) {
+	var out JobRef
+	return out, c.do(ctx, http.MethodPost, "/v1/instances", req, &out)
+}
+
+// CreateInstance e o corpo de POST /v1/instances (igual a provision.CreateRequest).
+type CreateInstance struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Map           string `json:"map,omitempty"`
+	Template      string `json:"template,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	MaxPlayers    int    `json:"max_players,omitempty"`
+	AdminPassword string `json:"admin_password,omitempty"`
+}
+
+func (c *Client) Deploy(ctx context.Context, id string) (JobRef, error) {
+	var out JobRef
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/deploy", nil, &out)
+}
+
+func (c *Client) ListJobs(ctx context.Context, queue string, limit int) ([]Job, error) {
+	var out []Job
+	return out, c.do(ctx, http.MethodGet, fmt.Sprintf("/v1/jobs?queue=%s&limit=%d", queue, limit), nil, &out)
+}
+
+func (c *Client) GetJob(ctx context.Context, id string) (Job, error) {
+	var out Job
+	return out, c.do(ctx, http.MethodGet, "/v1/jobs/"+id, nil, &out)
+}
+
+func (c *Client) CancelJob(ctx context.Context, id string) (Job, error) {
+	var out Job
+	return out, c.do(ctx, http.MethodPost, "/v1/jobs/"+id+"/cancel", nil, &out)
+}

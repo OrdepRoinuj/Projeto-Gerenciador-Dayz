@@ -33,6 +33,8 @@ type Lifecycle interface {
 type Server struct {
 	Store   *store.Store
 	Sup     Lifecycle
+	Prov    Provisioning // opcional nos testes
+	Jobs    JobControl
 	Audit   *audit.Logger
 	Log     *slog.Logger
 	Version string
@@ -54,6 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/instances/{id}/stop", s.stop)
 	mux.HandleFunc("POST /v1/instances/{id}/relink", s.relink)
 	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
+	s.routesJobs(mux)
 	return mux
 }
 

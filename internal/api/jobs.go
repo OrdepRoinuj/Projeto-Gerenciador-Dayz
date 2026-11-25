@@ -1,0 +1,150 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+)
+
+// Provisioning e o que a API usa para criar e implantar instancias.
+type Provisioning interface {
+	Create(ctx context.Context, req provision.CreateRequest) (provision.Created, error)
+	Redeploy(ctx context.Context, id, requestedBy string) (string, error)
+}
+
+// JobControl cancela jobs da fila.
+type JobControl interface {
+	Cancel(ctx context.Context, id string) error
+}
+
+// Job e a representacao de um job da fila.
+type Job struct {
+	ID          string  `json:"id"`
+	Queue       string  `json:"queue"`
+	InstanceID  *string `json:"instance_id"`
+	Type        string  `json:"type"`
+	Status      string  `json:"status"`
+	Priority    int64   `json:"priority"`
+	Attempt     int64   `json:"attempt"`
+	ProgressPct *int64  `json:"progress_pct"`
+	Error       *string `json:"error"`
+	RequestedBy string  `json:"requested_by"`
+	CreatedAt   int64   `json:"created_at"`
+	StartedAt   *int64  `json:"started_at"`
+	FinishedAt  *int64  `json:"finished_at"`
+}
+
+// JobRef e a resposta de operacoes que enfileiram trabalho.
+type JobRef struct {
+	InstanceID string `json:"instance_id"`
+	JobID      string `json:"job_id"`
+}
+
+func toJob(j dbq.Job) Job {
+	return Job{ID: j.ID, Queue: j.Queue, InstanceID: j.InstanceID, Type: j.JobType, Status: j.Status, Priority: j.Priority,
+		Attempt: j.Attempt, ProgressPct: j.ProgressPct, Error: j.ErrorMessage, RequestedBy: j.RequestedBy,
+		CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt}
+}
+
+func (s *Server) routesJobs(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/instances", s.createInstance)
+	mux.HandleFunc("POST /v1/instances/{id}/deploy", s.deployInstance)
+	mux.HandleFunc("GET /v1/jobs", s.listJobs)
+	mux.HandleFunc("GET /v1/jobs/{id}", s.getJob)
+	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancelJob)
+}
+
+func actorOf(r *http.Request) string {
+	if a := r.Header.Get(ActorHeader); a != "" {
+		return a
+	}
+	return "desconhecido"
+}
+
+func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
+	if s.Prov == nil {
+		writeErr(w, cli.Codef(cli.ExitError, "provisionamento indisponivel"))
+		return
+	}
+	var req provision.CreateRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	req.RequestedBy = actorOf(r)
+	res, err := s.Prov.Create(s.opCtx(), req)
+	// Nunca a senha: so os campos que descrevem a instancia.
+	s.record(r, req.ID, "instance.create", err, map[string]any{"map": req.Map, "template": req.Template, "branch": req.Branch,
+		"admin_password_informed": req.AdminPassword != ""})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: res.ID, JobID: res.JobID})
+}
+
+func (s *Server) deployInstance(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.Prov == nil {
+		writeErr(w, cli.Codef(cli.ExitError, "provisionamento indisponivel"))
+		return
+	}
+	jobID, err := s.Prov.Redeploy(s.opCtx(), id, actorOf(r))
+	s.record(r, id, "instance.deploy", err, nil)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: id, JobID: jobID})
+}
+
+func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
+	queue := r.URL.Query().Get("queue")
+	if queue == "" {
+		queue = "steamcmd"
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	list, err := s.Store.R.ListRecentJobs(r.Context(), dbq.ListRecentJobsParams{Queue: queue, Limit: int64(limit)})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]Job, 0, len(list))
+	for _, j := range list {
+		out = append(out, toJob(j))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
+	j, err := s.Store.R.GetJob(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "job %s nao existe", r.PathValue("id")))
+		return
+	}
+	writeJSON(w, http.StatusOK, toJob(j))
+}
+
+func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.Jobs == nil {
+		writeErr(w, cli.Codef(cli.ExitError, "fila indisponivel"))
+		return
+	}
+	err := s.Jobs.Cancel(r.Context(), id)
+	s.record(r, "", "job.cancel", err, map[string]any{"job_id": id})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	j, _ := s.Store.R.GetJob(r.Context(), id)
+	writeJSON(w, http.StatusOK, toJob(j))
+}

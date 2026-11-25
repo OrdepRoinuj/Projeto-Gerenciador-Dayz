@@ -26,3 +26,14 @@ WHERE status = 'running';
 -- name: ListInstanceMods :many
 SELECT instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version
 FROM instance_mods WHERE instance_id = ? ORDER BY mod_type, load_order;
+
+-- name: InsertInstance :exec
+INSERT INTO instances (id, name, status, desired_state, server_app_id, root_path, mission_template, mission_folder,
+                       port_slot, game_port, query_port, rcon_port, rcon_password_enc, created_at, updated_at)
+VALUES (?, ?, 'updating', 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: FinishDeploy :exec
+UPDATE instances SET status = ?, server_build_id = ?, mission_template_hash = ?, updated_at = ? WHERE id = ?;
+
+-- name: BeginRedeploy :execrows
+UPDATE instances SET status = 'updating', updated_at = ? WHERE id = ? AND status IN ('stopped', 'crashed', 'crash_loop');

@@ -17,8 +17,11 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 )
@@ -29,6 +32,8 @@ type daemon struct {
 	log  *slog.Logger
 	st   *store.Store
 	sup  *supervisor.Supervisor
+	q    *jobs.Queue
+	prov *provision.Provisioner
 	pipe string
 }
 
@@ -106,7 +111,11 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		return fail(cli.ExitConfig, fmt.Errorf("%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending))
 	}
 	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log})
-	return &daemon{cfg: cfg, log: log, st: st, sup: sup, pipe: pipe}, closeLog, nil
+	q := jobs.New(st, log)
+	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, Log: log.With("component", "steamcmd")}
+	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Log: log}
+	q.Register("deploy", prov.Deploy)
+	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, pipe: pipe}, closeLog, nil
 }
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
@@ -118,11 +127,16 @@ func (d *daemon) body(ctx context.Context) error {
 	}
 	defer d.sup.Close()
 
+	qctx, stopQueue := context.WithCancel(ctx)
+	qdone := make(chan struct{})
+	go func() { d.q.Run(qctx); close(qdone) }()
+	defer func() { stopQueue(); <-qdone }()
+
 	ln, err := api.Listen(d.pipe)
 	if err != nil {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
-	srv := &api.Server{Store: d.st, Sup: d.sup, Audit: audit.New(d.st), Log: d.log, Version: version}
+	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Audit: audit.New(d.st), Log: d.log, Version: version}
 	d.log.Info("API local pronta", "pipe", d.pipe)
 	err = srv.Serve(ctx, ln)
 	d.log.Info("ordd encerrado; as instancias continuam rodando")

@@ -9,6 +9,23 @@ import (
 	"context"
 )
 
+const cancelQueuedJob = `-- name: CancelQueuedJob :execrows
+UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 'queued'
+`
+
+type CancelQueuedJobParams struct {
+	FinishedAt *int64
+	ID         string
+}
+
+func (q *Queries) CancelQueuedJob(ctx context.Context, arg CancelQueuedJobParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, cancelQueuedJob, arg.FinishedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const finishJob = `-- name: FinishJob :exec
 UPDATE jobs SET status = ?, error_message = ?, finished_at = ? WHERE id = ?
 `
@@ -96,6 +113,55 @@ SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progres
 
 func (q *Queries) ListActiveJobs(ctx context.Context) ([]Job, error) {
 	rows, err := q.db.QueryContext(ctx, listActiveJobs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Job{}
+	for rows.Next() {
+		var i Job
+		if err := rows.Scan(
+			&i.Seq,
+			&i.ID,
+			&i.Queue,
+			&i.InstanceID,
+			&i.JobType,
+			&i.Status,
+			&i.Priority,
+			&i.Attempt,
+			&i.ProgressPct,
+			&i.PayloadJson,
+			&i.ErrorMessage,
+			&i.RequestedBy,
+			&i.CreatedAt,
+			&i.StartedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentJobs = `-- name: ListRecentJobs :many
+SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at
+FROM jobs WHERE queue = ? ORDER BY seq DESC LIMIT ?
+`
+
+type ListRecentJobsParams struct {
+	Queue string
+	Limit int64
+}
+
+func (q *Queries) ListRecentJobs(ctx context.Context, arg ListRecentJobsParams) ([]Job, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentJobs, arg.Queue, arg.Limit)
 	if err != nil {
 		return nil, err
 	}

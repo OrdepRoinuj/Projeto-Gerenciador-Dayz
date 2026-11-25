@@ -1,0 +1,252 @@
+// Package steamcmd executa o SteamCMD, interpreta a saida e le os manifestos .acf (spec §4.3, §5.1).
+package steamcmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Codigos de falha classificados a partir da saida.
+const (
+	FailTimeout      = "timeout"       // transitorio
+	FailNoConnection = "no_connection" // transitorio
+	FailSteamGuard   = "steam_guard_required"
+	FailLogin        = "login_failed"
+	FailNoSubscribe  = "no_subscription" // a conta nao possui o app
+	FailDiskSpace    = "disk_space"
+	FailDownload     = "download_failed" // transitorio
+	FailUnknown      = "unknown"
+)
+
+// Error e uma falha do SteamCMD ja classificada.
+type Error struct {
+	Code      string
+	Line      string // linha da saida que originou a classificacao
+	Transient bool
+	ExitCode  int
+}
+
+func (e *Error) Error() string {
+	if e.Line != "" {
+		return fmt.Sprintf("steamcmd: %s: %s", e.Code, e.Line)
+	}
+	return fmt.Sprintf("steamcmd: %s (codigo de saida %d)", e.Code, e.ExitCode)
+}
+
+var (
+	reProgress = regexp.MustCompile(`progress:\s*([0-9]+(?:\.[0-9]+)?)`)
+	failRules  = []struct {
+		code      string
+		re        *regexp.Regexp
+		transient bool
+	}{
+		{FailSteamGuard, regexp.MustCompile(`(?i)steam guard|two-factor|Invalid Login Auth Code|need two-factor`), false},
+		{FailLogin, regexp.MustCompile(`(?i)login failure|invalid password|FAILED login|rate limit exceeded`), false},
+		{FailNoSubscribe, regexp.MustCompile(`(?i)no subscription|not owned`), false},
+		{FailDiskSpace, regexp.MustCompile(`(?i)not enough disk space|disk write failure`), false},
+		{FailTimeout, regexp.MustCompile(`(?i)timeout downloading|timed out`), true},
+		{FailNoConnection, regexp.MustCompile(`(?i)no connection|connection.*(lost|failed)|failed to connect`), true},
+		{FailDownload, regexp.MustCompile(`(?i)ERROR!.*(download item|failed to install|download failed)`), true},
+	}
+	reSuccess = regexp.MustCompile(`(?i)^Success[!.]`)
+)
+
+// Line e uma linha de saida ja interpretada.
+type Line struct {
+	Text     string
+	Progress float64 // -1 quando a linha nao traz progresso
+}
+
+// Runner executa o SteamCMD com retentativas (spec §5.1: backoff 30 s, 60 s, 120 s...).
+type Runner struct {
+	Path    string
+	Retries int
+	Backoff time.Duration // base do backoff; padrao 30 s
+	Log     *slog.Logger
+
+	mu sync.Mutex // uma execucao por vez (spec §3.3: fila global, um job por vez)
+}
+
+// Args montados pelos comandos abaixo.
+
+// AppUpdateArgs: "+force_install_dir" precisa vir antes do login.
+func AppUpdateArgs(installDir, appID string, validate bool) []string {
+	a := []string{"+force_install_dir", installDir, "+login", "anonymous", "+app_update", appID}
+	if validate {
+		a = append(a, "validate")
+	}
+	return append(a, "+quit")
+}
+
+// AppInfoArgs le o buildid atual; "+app_info_update 1" e obrigatorio (sem ele o SteamCMD usa cache).
+func AppInfoArgs(appID string) []string {
+	return []string{"+login", "anonymous", "+app_info_update", "1", "+app_info_print", appID, "+quit"}
+}
+
+// Result e o resultado de uma execucao bem-sucedida.
+type Result struct {
+	Output   string
+	Attempts int
+}
+
+// Run executa com retentativas para falhas transitorias. onLine recebe cada linha (pode ser nil).
+func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	log := r.Log
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	backoff := r.Backoff
+	if backoff <= 0 {
+		backoff = 30 * time.Second
+	}
+	var last error
+	for attempt := 0; attempt <= r.Retries; attempt++ {
+		if attempt > 0 {
+			wait := backoff << (attempt - 1)
+			log.Warn("SteamCMD falhou; nova tentativa", "attempt", attempt+1, "wait", wait, "err", last)
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return Result{}, ctx.Err()
+			case <-t.C:
+			}
+		}
+		out, err := r.once(ctx, args, onLine)
+		if err == nil {
+			return Result{Output: out, Attempts: attempt + 1}, nil
+		}
+		last = err
+		var se *Error
+		if ctx.Err() != nil || !errors.As(err, &se) || !se.Transient {
+			return Result{Output: out, Attempts: attempt + 1}, err
+		}
+	}
+	return Result{Attempts: r.Retries + 1}, last
+}
+
+func (r *Runner) once(ctx context.Context, args []string, onLine func(Line)) (string, error) {
+	cmd := exec.CommandContext(ctx, r.Path, args...) //nolint:gosec // o caminho vem de ORD_STEAMCMD_PATH e os argumentos sao montados aqui
+	cmd.WaitDelay = 10 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("steamcmd: iniciando %s: %w", r.Path, err)
+	}
+	// Instalacoes e downloads terminam com "Success"; consultas (app_info_print) nao.
+	needSuccess := false
+	for _, a := range args {
+		if a == "+app_update" || a == "+workshop_download_item" {
+			needSuccess = true
+		}
+	}
+
+	var all strings.Builder
+	var fail *Error
+	success := false
+	handle := func(text string) {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return
+		}
+		all.WriteString(text)
+		all.WriteByte('\n')
+		l := Line{Text: text, Progress: -1}
+		if m := reProgress.FindStringSubmatch(text); m != nil {
+			l.Progress, _ = strconv.ParseFloat(m[1], 64)
+		}
+		if reSuccess.MatchString(text) {
+			success = true
+		}
+		if fail == nil {
+			fail = classify(text)
+		}
+		if onLine != nil {
+			onLine(l)
+		}
+	}
+
+	// Leitura manual em vez de bufio.Scanner: o prompt do Steam Guard chega sem quebra de linha
+	// e o SteamCMD fica esperando o codigo no stdin; precisamos ver a linha incompleta.
+	buf := make([]byte, 32*1024)
+	var pending []byte
+	for {
+		n, rerr := stdout.Read(buf)
+		pending = append(pending, buf[:n]...)
+		for {
+			i := indexEOL(pending)
+			if i < 0 {
+				break
+			}
+			handle(string(pending[:i]))
+			pending = pending[i+1:]
+		}
+		if fail == nil && len(pending) > 0 {
+			if f := classify(string(pending)); f != nil && f.Code == FailSteamGuard {
+				handle(string(pending))
+				pending = nil
+			}
+		}
+		if fail != nil && fail.Code == FailSteamGuard {
+			_ = cmd.Process.Kill()
+			break
+		}
+		if rerr != nil {
+			handle(string(pending))
+			break
+		}
+	}
+	_, _ = io.Copy(io.Discard, stdout)
+	err = cmd.Wait()
+	out := all.String()
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	if fail != nil {
+		fail.ExitCode = exitCode(err)
+		return out, fail
+	}
+	if err != nil || (needSuccess && !success) {
+		return out, &Error{Code: FailUnknown, ExitCode: exitCode(err), Transient: false}
+	}
+	return out, nil
+}
+
+func indexEOL(b []byte) int {
+	for i, c := range b {
+		if c == '\n' || c == '\r' {
+			return i
+		}
+	}
+	return -1
+}
+func classify(line string) *Error {
+	for _, r := range failRules {
+		if r.re.MatchString(line) {
+			return &Error{Code: r.code, Line: line, Transient: r.transient}
+		}
+	}
+	return nil
+}
+
+func exitCode(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return 0
+}

@@ -25,3 +25,10 @@ SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progres
 
 -- name: ListActiveJobs :many
 SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at FROM jobs WHERE status IN ('queued', 'running') ORDER BY queue, priority DESC, seq;
+
+-- name: CancelQueuedJob :execrows
+UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 'queued';
+
+-- name: ListRecentJobs :many
+SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at
+FROM jobs WHERE queue = ? ORDER BY seq DESC LIMIT ?;

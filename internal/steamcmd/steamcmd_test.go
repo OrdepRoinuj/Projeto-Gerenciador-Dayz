@@ -1,0 +1,147 @@
+package steamcmd_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/testutil/fakesteamcmd"
+)
+
+func TestMain(m *testing.M) {
+	if fakesteamcmd.Enabled() {
+		fakesteamcmd.Main()
+	}
+	os.Exit(m.Run())
+}
+
+const appworkshop = `"AppWorkshop"
+{
+	"appid"		"221100"
+	"SizeOnDisk"		"123"
+	"WorkshopItemsInstalled"
+	{
+		"1559212036"
+		{
+			"size"		"1034227"
+			"timeupdated"		"1731004800"
+			"manifest"		"5312431829591880744"
+		}
+		"1564026768"
+		{
+			"size"		"86048170"
+			"timeupdated"		"1732400000"
+			"manifest"		"4223459311021123951"
+		}
+	}
+	// comentario ignorado
+	"WorkshopItemDetails" { }
+}`
+
+func TestParseAppWorkshop(t *testing.T) {
+	items, err := steamcmd.ParseAppWorkshop(strings.NewReader(appworkshop))
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, "1732400000", items["1564026768"].TimeUpdated)
+	assert.Equal(t, "1034227", items["1559212036"].Size)
+}
+
+func TestParseAppManifestAndEscapes(t *testing.T) {
+	m, err := steamcmd.ParseAppManifest(strings.NewReader("\"AppState\"\n{\n \"appid\" \"223350\"\n \"BuildID\" \"16492811\"\n \"installdir\" \"Day\\\"Z\"\n}\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "223350", m.AppID)
+	assert.Equal(t, "16492811", m.BuildID, "chaves sem diferenciar maiusculas")
+	assert.Equal(t, `Day"Z`, m.InstallDir)
+
+	_, err = steamcmd.ParseVDF(strings.NewReader(`"a" { "b" "c"`))
+	require.Error(t, err)
+	_, err = steamcmd.ParseAppManifest(strings.NewReader(`"Outro" { }`))
+	require.Error(t, err)
+}
+
+func TestBuildIDFromAppInfo(t *testing.T) {
+	out := "Connecting anonymously...OK\nAppID : 223350, change number : 1\n\"223350\"\n{\n\t\"depots\"\n\t{\n\t\t\"branches\"\n\t\t{\n\t\t\t\"public\" { \"buildid\" \"16492811\" }\n\t\t\t\"experimental\" { \"buildid\" \"9\" }\n\t\t}\n\t}\n}\nUnloading Steam API...OK\n"
+	b, err := steamcmd.BuildIDFromAppInfo(out, "223350", "public")
+	require.NoError(t, err)
+	assert.Equal(t, "16492811", b)
+	_, err = steamcmd.BuildIDFromAppInfo(out, "223350", "nao-existe")
+	require.Error(t, err)
+	_, err = steamcmd.BuildIDFromAppInfo("sem bloco", "223350", "public")
+	require.Error(t, err)
+}
+
+func fakeRunner(t *testing.T, mode string) *steamcmd.Runner {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	t.Setenv("ORD_FAKE_STEAMCMD", "1")
+	t.Setenv("ORD_FAKE_STEAM_MODE", mode)
+	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(t.TempDir(), "state"))
+	return &steamcmd.Runner{Path: exe, Retries: 2, Backoff: 50 * time.Millisecond}
+}
+
+func TestRunAppUpdateReportsProgress(t *testing.T) {
+	r := fakeRunner(t, "ok")
+	dir := filepath.Join(t.TempDir(), "server")
+	var progress []float64
+	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(dir, "223350", true), func(l steamcmd.Line) {
+		if l.Progress >= 0 {
+			progress = append(progress, l.Progress)
+		}
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Attempts)
+	assert.Equal(t, []float64{0, 33.3, 66.6, 100}, progress, "linhas com \\r sao separadas")
+	f, err := os.Open(filepath.Join(dir, "steamapps", "appmanifest_223350.acf"))
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	m, err := steamcmd.ParseAppManifest(f)
+	require.NoError(t, err)
+	assert.Equal(t, fakesteamcmd.BuildID, m.BuildID)
+}
+
+func TestTransientFailureIsRetried(t *testing.T) {
+	r := fakeRunner(t, "transient_once")
+	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", false), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Attempts)
+}
+
+func TestPermanentFailures(t *testing.T) {
+	for mode, code := range map[string]string{"nosub": steamcmd.FailNoSubscribe, "guard": steamcmd.FailSteamGuard} {
+		r := fakeRunner(t, mode)
+		start := time.Now()
+		res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", false), nil)
+		var se *steamcmd.Error
+		require.True(t, errors.As(err, &se), mode)
+		assert.Equal(t, code, se.Code, mode)
+		assert.False(t, se.Transient)
+		assert.Equal(t, 1, res.Attempts, "falha permanente nao e repetida")
+		assert.Less(t, time.Since(start), 20*time.Second, "o pedido de Steam Guard nao trava a fila")
+	}
+}
+
+func TestAppInfo(t *testing.T) {
+	r := fakeRunner(t, "ok")
+	res, err := r.Run(context.Background(), steamcmd.AppInfoArgs("223350"), nil)
+	require.NoError(t, err)
+	b, err := steamcmd.BuildIDFromAppInfo(res.Output, "223350", "public")
+	require.NoError(t, err)
+	assert.Equal(t, fakesteamcmd.BuildID, b)
+}
+
+func TestContextCancel(t *testing.T) {
+	r := fakeRunner(t, "guard")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := r.Run(ctx, steamcmd.AppUpdateArgs(t.TempDir(), "223350", false), nil)
+	require.Error(t, err)
+}

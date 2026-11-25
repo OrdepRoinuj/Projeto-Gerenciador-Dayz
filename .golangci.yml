@@ -34,6 +34,8 @@ linters:
     rules:
       - path: _test\.go
         linters: [gosec, unparam]
+      - path: internal/testutil/
+        linters: [gosec]
 
 formatters:
   enable:

@@ -70,6 +70,8 @@ type Config struct {
 
 	Ports Ports
 
+	SteamCMDRetries int // retentativas para falhas transitorias (spec §5.1)
+
 	MasterKeyFile string
 	MasterKey     string // hex; so aceito com Env=development
 
@@ -125,6 +127,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("liveness_interval_sec", 30)
 	v.SetDefault("liveness_failures", 4)
 	v.SetDefault("crash_loop_max", 3)
+	v.SetDefault("steamcmd_retries", 3)
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "json")
 }
@@ -135,7 +138,7 @@ var knownKeys = []string{
 	"port_base_game", "port_stride_game", "port_base_query", "port_stride_query", "port_rcon_offset", "port_max_slots",
 	"master_key_file", "master_key",
 	"shutdown_timeout_sec", "rpt_inspect_sec", "ready_timeout_sec", "liveness_interval_sec", "liveness_failures", "crash_loop_max",
-	"log_level", "log_format",
+	"log_level", "log_format", "steamcmd_retries",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -209,6 +212,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		LivenessInterval: time.Duration(v.GetInt("liveness_interval_sec")) * time.Second,
 		LivenessFailures: v.GetInt("liveness_failures"),
 		CrashLoopMax:     v.GetInt("crash_loop_max"),
+		SteamCMDRetries:  v.GetInt("steamcmd_retries"),
 		LogLevel:         strings.ToLower(v.GetString("log_level")),
 		LogFormat:        strings.ToLower(v.GetString("log_format")),
 	}
@@ -269,6 +273,9 @@ func (c *Config) Validate() error {
 	}
 	if c.RPTInspect < 0 || c.LivenessInterval < 5*time.Second {
 		bad("ORD_RPT_INSPECT_SEC/ORD_LIVENESS_INTERVAL_SEC fora da faixa")
+	}
+	if c.SteamCMDRetries < 0 || c.SteamCMDRetries > 10 {
+		bad("ORD_STEAMCMD_RETRIES %d fora de 0..10", c.SteamCMDRetries)
 	}
 	if c.LivenessFailures < 1 || c.CrashLoopMax < 1 {
 		bad("ORD_LIVENESS_FAILURES e ORD_CRASH_LOOP_MAX precisam ser >= 1")
