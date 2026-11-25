@@ -1,0 +1,168 @@
+package store_test
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+)
+
+func TestMain(m *testing.M) {
+	// O driver mantem goroutines internas por conexao aberta; os testes fecham os pools.
+	goleak.VerifyTestMain(m)
+}
+
+func openMigrated(t *testing.T) *store.Store {
+	t.Helper()
+	ctx := context.Background()
+	s, err := store.Open(ctx, filepath.Join(t.TempDir(), "data", "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	_, err = s.Migrate(ctx)
+	require.NoError(t, err)
+	return s
+}
+
+func TestDSNCarriesPragmas(t *testing.T) {
+	w := store.DSN(`C:\ToxicLoopZ\data\ord.db`, true)
+	assert.True(t, strings.HasPrefix(w, "file:C:/ToxicLoopZ/data/ord.db?"))
+	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28NORMAL%29", "_txlock=immediate"} {
+		assert.Contains(t, w, p)
+	}
+	assert.NotContains(t, store.DSN("x.db", false), "_txlock")
+}
+
+func TestMigrateIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+
+	again, err := s.Migrate(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, again, "segunda execucao nao deve aplicar nada")
+
+	st, err := s.Status(ctx)
+	require.NoError(t, err)
+	require.Len(t, st, 1)
+	assert.True(t, st[0].Applied)
+	assert.Equal(t, "00001_init.sql", st[0].Source)
+}
+
+func TestPragmasApplyToEveryConnection(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+
+	for name, db := range map[string]*sql.DB{"escrita": s.Write, "leitura": s.Read} {
+		var fk int
+		var mode string
+		var busy int
+		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk), name)
+		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode), name)
+		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy), name)
+		assert.Equal(t, 1, fk, name)
+		assert.Equal(t, "wal", mode, name)
+		assert.Equal(t, 5000, busy, name)
+	}
+}
+
+func TestAuditLogIsAppendOnly(t *testing.T) { // T-10
+	ctx := context.Background()
+	s := openMigrated(t)
+
+	_, err := s.W.InsertAudit(ctx, dbq.InsertAuditParams{
+		CreatedAt: 1, ActorType: "system", ActorID: "system", ActorIp: "local",
+		Action: "test.insert", Result: "success", MetadataJson: "{}",
+		PrevHash: strings.Repeat("0", 64), Hash: strings.Repeat("a", 64),
+	})
+	require.NoError(t, err)
+
+	_, err = s.Write.ExecContext(ctx, "UPDATE audit_logs SET action = 'x'")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "append-only")
+
+	_, err = s.Write.ExecContext(ctx, "DELETE FROM audit_logs")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "append-only")
+}
+
+func insertInstance(t *testing.T, s *store.Store, id string, slot int64) {
+	t.Helper()
+	_, err := s.Write.ExecContext(context.Background(), `
+		INSERT INTO instances (id, name, root_path, mission_folder, port_slot, game_port, query_port, rcon_port,
+		                       rcon_password_enc, created_at, updated_at)
+		VALUES (?, ?, ?, 'ord.chernarusplus', ?, ?, ?, ?, 'enc', 1, 1)`,
+		id, id, `C:\ToxicLoopZ\instances\`+id, slot, 2302+slot*100, 27016+slot*10, 2310+slot*100)
+	require.NoError(t, err)
+}
+
+func TestJobQueueOrderAndConstraints(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+	insertInstance(t, s, "chernarus_1", 0)
+
+	inst := "chernarus_1"
+	add := func(id, typ string, prio int64) {
+		_, err := s.W.InsertJob(ctx, dbq.InsertJobParams{
+			ID: id, Queue: "steamcmd", JobType: typ, Priority: prio,
+			PayloadJson: "{}", RequestedBy: "system", CreatedAt: 1, InstanceID: &inst,
+		})
+		require.NoError(t, err)
+	}
+	add("a", "download_mod", 0)
+	add("b", "download_mod", 0)
+	add("c", "update_server", 1) // urgente (§3.3) passa na frente
+
+	next, err := s.R.NextQueuedJob(ctx, "steamcmd")
+	require.NoError(t, err)
+	assert.Equal(t, "c", next.ID)
+
+	n, err := s.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(int64(2)), ID: "c"})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, n)
+	n, err = s.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(int64(2)), ID: "c"})
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, n, "job ja iniciado nao pode ser iniciado de novo")
+
+	next, err = s.R.NextQueuedJob(ctx, "steamcmd")
+	require.NoError(t, err)
+	assert.Equal(t, "a", next.ID, "FIFO entre jobs da mesma prioridade")
+
+	// CHECK composto: job de instancia com tipo da fila steamcmd e rejeitado.
+	_, err = s.W.InsertJob(ctx, dbq.InsertJobParams{
+		ID: "bad", Queue: "instance", JobType: "download_mod", PayloadJson: "{}", RequestedBy: "system", CreatedAt: 1, InstanceID: &inst,
+	})
+	require.Error(t, err)
+	// instance_id NULL so e aceito em job terminal.
+	_, err = s.W.InsertJob(ctx, dbq.InsertJobParams{
+		ID: "orphan", Queue: "instance", JobType: "start", PayloadJson: "{}", RequestedBy: "system", CreatedAt: 1,
+	})
+	require.Error(t, err)
+}
+
+func TestInTxRollsBack(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+	insertInstance(t, s, "never", 5)
+
+	errBoom := assert.AnError
+	err := s.InTx(ctx, func(q *dbq.Queries) error {
+		if err := q.SetInstanceStatus(ctx, dbq.SetInstanceStatusParams{Status: "running", UpdatedAt: 9, ID: "never"}); err != nil {
+			return err
+		}
+		return errBoom
+	})
+	require.ErrorIs(t, err, errBoom)
+
+	got, err := s.R.GetInstance(ctx, "never")
+	require.NoError(t, err)
+	assert.Equal(t, "stopped", got.Status, "rollback desfaz a mudanca")
+}
+
+func ptr[T any](v T) *T { return &v }

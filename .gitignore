@@ -1,0 +1,12 @@
+# Binarios e artefatos de build
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Bancos locais de desenvolvimento
+*.db
+*.db-wal
+*.db-shm

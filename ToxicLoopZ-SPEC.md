@@ -472,7 +472,7 @@ Conteúdo de `configs/launch_params.txt` (um argumento por linha):
 Regras:
 
 * Argumentos `-mod=`/`-serverMod=` vazios são omitidos. Se `extra_cli_flags_json` estiver vazio, `-par=` também é omitido.
-* **Validação de `extra_cli_flags_json`:** o daemon MUST rejeitar (exit `2`) qualquer flag cujo nome pertença à classe estrutural (comparação *case-insensitive*) ou que contenha `=` com caminho ou porta. Parâmetros estruturais só podem ser definidos pelos campos próprios da instância.
+* **Validação de `extra_cli_flags_json`:** o daemon MUST rejeitar (exit `2`) qualquer flag cujo nome pertença à classe estrutural (comparação *case-insensitive*) ou que contenha `=` com caminho ou porta. Também são recusados `-par` e `-mission`: com `-mission=` o servidor entra num modo de teste que adiciona um jogador local e se encerra sozinho em 10 s (observado nos spikes da v3.3); a missão vem sempre do `template` do `serverDZ.cfg`. Parâmetros estruturais só podem ser definidos pelos campos próprios da instância.
 * **Limite de linha de comando:** como `-mod=` volta para a argv, o daemon MUST validar o tamanho total contra o limite de 32 767 caracteres do `CreateProcessW` (exit `6` com erro explícito se excedido). Com nomes curtos `@<workshop_id>` (~12 caracteres por mod), o limite só é atingido com milhares de mods.
 * O working directory do processo é `<root>\server`.
 
@@ -508,6 +508,7 @@ RestrictRCon 0
 * Se `<pasta do executável>/battleye/` não existe, o DayZ **apaga** a DLL que estava no `-BEpath`, o BattlEye não sobe e o servidor fica parado na janela `Server creation failed : <porta>`, com as portas do jogo abertas, mas sem query nem RCon. O daemon trata esse estado como `battleye_init` (o processo não encerra sozinho: o timeout de readiness o derruba).
 * A `BEServer_x64.dll` não tem recurso de versão (`FileVersion` e `ProductVersion` vazios). A data de modificação também não serve: cópias com o mesmo SHA-256 tinham datas diferentes. Para diagnóstico, o daemon registra o SHA-256 e o `TimeDateStamp` do cabeçalho PE das duas cópias a cada boot.
 * O mesmo vale com `-BEpath` customizado e com o padrão `<profiles>/BattlEye`.
+* Numa parada graciosa (`#shutdown`), o próprio BattlEye apaga o `BEServer_x64_active_<hex>.cfg`. O passo 2 acima continua necessário para limpar o que sobra depois de crash ou kill.
 
 Se o BattlEye não estiver ativo, o RCon não existe e o desligamento gracioso é impossível. O health check pós-boot (§5.5) trata falha de *handshake* RCon como falha de boot.
 
@@ -605,6 +606,7 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 * O A2S responde bem antes do RCon (S-6: 14 s contra 68 s no vanilla; 50 s contra 222 s com 34 mods, Deer Isle e 99 MB de persistência). Por isso o **handshake RCon é o marco real de prontidão**: com A2S respondendo e RCon ainda não, a instância fica em `starting`, nunca em `running`, e o servidor já pode aparecer no navegador de servidores antes de estar pronto.
 * Cada boot bem-sucedido grava `instances.last_ready_ms` (tempo até o handshake RCon). O `ord instance inspect` e o `doctor` avisam quando `last_ready_ms` passa de 70% do `ready_timeout_sec` efetivo, sugerindo aumentá-lo.
 * Processo encerrou ou timeout -> boot falhou.
+* **Código de saída não distingue parada graciosa de crash:** no build 1.30 o `DayZServer_x64.exe` sai com `0xFFFFFFFF` (-1) mesmo depois de um `#shutdown` bem-sucedido (cerca de 8 s no vanilla). O supervisor classifica a saída pelo contexto (houve `#shutdown` enviado pelo daemon? o `.RPT` termina com `Termination successfully completed`?), nunca pelo código de saída.
 
 **Liveness (contínua, só em `running`):**
 

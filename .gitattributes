@@ -1,2 +1,10 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Go e arquivos gerados/lidos pelas ferramentas: sempre LF (gofmt exige)
+*.go     text eol=lf
+*.sql    text eol=lf
+*.mod    text eol=lf
+*.sum    text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
