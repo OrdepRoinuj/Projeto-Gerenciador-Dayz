@@ -57,3 +57,28 @@ func TestParseID(t *testing.T) {
 	_, err := workshop.ParseID("https://steamcommunity.com/app/221100")
 	require.Error(t, err)
 }
+
+func TestCollection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/ISteamRemoteStorage/GetCollectionDetails/v1/", r.URL.Path)
+		_ = r.ParseForm()
+		if r.PostForm.Get("publishedfileids[0]") == "555" {
+			_, _ = w.Write([]byte(`{"response":{"result":1,"collectiondetails":[{"publishedfileid":"555","result":1,"children":[
+				{"publishedfileid":"30","sortorder":3,"filetype":0},
+				{"publishedfileid":"10","sortorder":1,"filetype":0},
+				{"publishedfileid":"99","sortorder":2,"filetype":2},
+				{"publishedfileid":"20","sortorder":2,"filetype":0}]}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"response":{"result":1,"collectiondetails":[{"publishedfileid":"1","result":9}]}}`))
+	}))
+	defer srv.Close()
+	c := &workshop.Client{HTTP: srv.Client(), BaseURL: srv.URL}
+	ids, ok, err := c.Collection(context.Background(), "555")
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"10", "20", "30"}, ids, "ordem da colecao, sem colecoes aninhadas")
+	_, ok, err = c.Collection(context.Background(), "1")
+	require.NoError(t, err)
+	assert.False(t, ok, "item comum nao e colecao")
+}

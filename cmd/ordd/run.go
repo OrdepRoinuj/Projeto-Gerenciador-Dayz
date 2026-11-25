@@ -15,6 +15,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
@@ -39,6 +40,7 @@ type daemon struct {
 	prov *provision.Provisioner
 	mods *mods.Manager
 	upd  *updates.Service
+	bk   *backup.Service
 	pipe string
 }
 
@@ -115,15 +117,17 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		_ = st.Close()
 		return fail(cli.ExitConfig, fmt.Errorf("%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending))
 	}
-	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log})
+	bk := &backup.Service{Cfg: cfg, Store: st, Log: log}
+	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot})
+	bk.Lock = sup
 	q := jobs.New(st, log)
 	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, Log: log.With("component", "steamcmd")}
 	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Log: log}
 	q.Register("deploy", prov.Deploy)
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
-	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
-	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, pipe: pipe}, closeLog, nil
+	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
+	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, pipe: pipe}, closeLog, nil
 }
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
@@ -144,6 +148,9 @@ func (d *daemon) body(ctx context.Context) error {
 	uctx, stopUpd := context.WithCancel(ctx)
 	udone := make(chan struct{})
 	go func() { d.upd.Run(uctx); close(udone) }()
+	bdone := make(chan struct{})
+	go func() { d.bk.RunScheduled(uctx, 30*time.Second); close(bdone) }()
+	defer func() { stopUpd(); <-bdone }()
 	defer func() { stopUpd(); <-udone }()
 	go func() {
 		t := time.NewTicker(24 * time.Hour)
@@ -166,7 +173,7 @@ func (d *daemon) body(ctx context.Context) error {
 	if err != nil {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
-	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Audit: audit.New(d.st), Log: d.log, Version: version}
+	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Audit: audit.New(d.st), Log: d.log, Version: version}
 	d.log.Info("API local pronta", "pipe", d.pipe)
 	err = srv.Serve(ctx, ln)
 	d.log.Info("ordd encerrado; as instancias continuam rodando")

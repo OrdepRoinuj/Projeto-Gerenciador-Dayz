@@ -18,6 +18,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli/ordcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
@@ -68,12 +69,30 @@ func newHarness(t *testing.T) *harness {
 	wsAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		id := r.PostForm.Get("publishedfileids[0]")
-		_, _ = fmt.Fprintf(w, `{"response":{"result":1,"publishedfiledetails":[{"publishedfileid":"%s","result":1,"title":"Mod %s","time_updated":1731004800,"consumer_app_id":221100}]}}`, id, id)
+		if strings.Contains(r.URL.Path, "GetCollectionDetails") {
+			if id == "777" {
+				_, _ = fmt.Fprint(w, `{"response":{"collectiondetails":[{"result":1,"children":[{"publishedfileid":"71","sortorder":1,"filetype":0},{"publishedfileid":"72","sortorder":2,"filetype":0}]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"response":{"collectiondetails":[{"result":9}]}}`)
+			return
+		}
+		var items []string
+		for i := 0; ; i++ {
+			v := r.PostForm.Get(fmt.Sprintf("publishedfileids[%d]", i))
+			if v == "" {
+				break
+			}
+			items = append(items, fmt.Sprintf(`{"publishedfileid":"%s","result":1,"title":"Mod %s","time_updated":1731004800,"consumer_app_id":221100}`, v, v))
+		}
+		_, _ = fmt.Fprintf(w, `{"response":{"result":1,"publishedfiledetails":[%s]}}`, strings.Join(items, ","))
 	}))
 	t.Cleanup(wsAPI.Close)
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: prov.Runner, Workshop: &workshop.Client{HTTP: wsAPI.Client(), BaseURL: wsAPI.URL}}
 	q.Register("download_mod", mm.Download)
-	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box})
+	bk := &backup.Service{Cfg: cfg, Store: st}
+	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, AfterBoot: bk.CountBoot})
+	bk.Lock = sup
 
 	pipe := fmt.Sprintf(`\\.\pipe\ordcmd-test-%d`, time.Now().UnixNano())
 	ln, err := api.Listen(pipe)
@@ -81,7 +100,7 @@ func newHarness(t *testing.T) *harness {
 	sctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{}, 2)
 	go func() { q.Run(sctx); done <- struct{}{} }()
-	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Audit: audit.New(st), Version: "teste"}
+	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Backups: bk, Audit: audit.New(st), Version: "teste"}
 	go func() { _ = srv.Serve(sctx, ln); done <- struct{}{} }()
 	t.Cleanup(func() { cancel(); <-done; <-done; sup.Close() })
 	return &harness{pipe: pipe, st: st, box: box}
@@ -270,4 +289,72 @@ func TestDepotAndRestartFlags(t *testing.T) {
 	assert.Equal(t, cli.ExitUsage, code)
 	_, _, code = h.ord(t, "", "instance", "stop", "dep_1", "--warn-mins", "5,-1")
 	assert.Equal(t, cli.ExitUsage, code)
+}
+
+func TestBackupWipeAndCleanupCommands(t *testing.T) {
+	h := newHarness(t)
+	_, errOut, code := h.ord(t, "", "instance", "create", "bk_1", "--name", "B", "--map", "chernarusplus", "--wait")
+	require.Zero(t, code, errOut)
+	inst, _ := h.st.R.GetInstance(context.Background(), "bk_1")
+	storage := filepath.Join(inst.RootPath, "server", "mpmissions", "ord.chernarusplus", "storage_1")
+	require.NoError(t, os.MkdirAll(filepath.Join(storage, "data"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(storage, "players.db"), []byte("p"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(storage, "data", "w.bin"), []byte("mundo"), 0o640))
+
+	out, errOut, code := h.ord(t, "", "backup", "create", "bk_1", "--label", "antes")
+	require.Zero(t, code, errOut)
+	var b api.BackupResult
+	require.NoError(t, json.Unmarshal([]byte(out), &b))
+	assert.Equal(t, "consistent", b.Consistency)
+
+	_, _, code = h.ord(t, "", "instance", "wipe", "bk_1", "--mode", "world")
+	assert.Equal(t, cli.ExitUsage, code, "wipe sem --yes fora de TTY")
+	_, errOut, code = h.ord(t, "", "instance", "wipe", "bk_1", "--mode", "world", "--yes")
+	require.Zero(t, code, errOut)
+	assert.NoFileExists(t, filepath.Join(storage, "data", "w.bin"))
+	assert.FileExists(t, filepath.Join(storage, "players.db"))
+
+	_, errOut, code = h.ord(t, "", "instance", "wipe-undo", "bk_1", "--yes")
+	require.Zero(t, code, errOut)
+	assert.FileExists(t, filepath.Join(storage, "data", "w.bin"))
+
+	require.NoError(t, os.WriteFile(filepath.Join(storage, "data", "w.bin"), []byte("estragado"), 0o640))
+	_, errOut, code = h.ord(t, "", "backup", "restore", "bk_1", b.ID, "--yes")
+	require.Zero(t, code, errOut)
+	got, _ := os.ReadFile(filepath.Join(storage, "data", "w.bin"))
+	assert.Equal(t, "mundo", string(got))
+
+	out, _, code = h.ord(t, "", "backup", "list", "bk_1")
+	require.Zero(t, code)
+	var items []api.BackupItem
+	require.NoError(t, json.Unmarshal([]byte(out), &items))
+	require.Len(t, items, 2, "manual + pre_restore")
+
+	_, _, code = h.ord(t, "", "instance", "cleanup", "bk_1", "--dry-run")
+	require.Zero(t, code)
+
+	rows, _ := h.st.R.ListAuditChain(context.Background())
+	var actions []string
+	for _, r := range rows {
+		actions = append(actions, r.Action)
+	}
+	for _, a := range []string{"backup.create", "instance.wipe", "instance.wipe_undo", "backup.restore"} {
+		assert.Contains(t, actions, a)
+	}
+}
+
+func TestModAddCollection(t *testing.T) {
+	h := newHarness(t)
+	_, errOut, code := h.ord(t, "", "instance", "create", "col_1", "--name", "C", "--map", "chernarusplus", "--wait")
+	require.Zero(t, code, errOut)
+	_, errOut, code = h.ord(t, "", "mod", "add", "col_1", "777", "--type", "mod")
+	assert.Equal(t, cli.ExitUsage, code, "colecao exige confirmacao")
+	assert.Contains(t, errOut, "colecao com 2 itens")
+	_, errOut, code = h.ord(t, "", "mod", "add", "col_1", "https://steamcommunity.com/sharedfiles/filedetails/?id=777", "--type", "mod", "--yes")
+	require.Zero(t, code, errOut)
+	out, _, _ := h.ord(t, "", "mod", "list", "col_1")
+	var list []api.Mod
+	require.NoError(t, json.Unmarshal([]byte(out), &list))
+	require.Len(t, list, 2)
+	assert.Equal(t, "71", list[0].WorkshopID, "ordem da colecao")
 }

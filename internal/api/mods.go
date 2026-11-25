@@ -23,6 +23,7 @@ type ModControl interface {
 	Auth(ctx context.Context, user, password, guardCode string) (mods.AuthResult, error)
 	DepotStatus(ctx context.Context) ([]mods.VersionInfo, error)
 	GC(ctx context.Context, dryRun bool) ([]mods.VersionInfo, error)
+	Collection(ctx context.Context, ref string) ([]mods.CollectionItem, bool, error)
 }
 
 // ModVersion e uma versao publicada no deposito.
@@ -78,6 +79,7 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/mods/local", s.importLocal)
 	mux.HandleFunc("POST /v1/steam/auth", s.steamAuth)
 	mux.HandleFunc("GET /v1/depot", s.depotStatus)
+	mux.HandleFunc("GET /v1/workshop/{ref}/collection", s.collection)
 	mux.HandleFunc("POST /v1/depot/gc", s.depotGC)
 }
 
@@ -252,4 +254,25 @@ func (s *Server) depotGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, removed)
+}
+
+// CollectionResponse e a resposta de GET /v1/workshop/{ref}/collection.
+type CollectionResponse struct {
+	IsCollection bool                  `json:"is_collection"`
+	Items        []mods.CollectionItem `json:"items"`
+}
+
+func (s *Server) collection(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	items, ok, err := s.Mods.Collection(r.Context(), r.PathValue("ref"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if items == nil {
+		items = []mods.CollectionItem{}
+	}
+	writeJSON(w, http.StatusOK, CollectionResponse{IsCollection: ok, Items: items})
 }

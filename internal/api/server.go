@@ -37,6 +37,7 @@ type Server struct {
 	Prov    Provisioning // opcional nos testes
 	Jobs    JobControl
 	Mods    ModControl
+	Backups BackupControl
 	Audit   *audit.Logger
 	Log     *slog.Logger
 	Version string
@@ -61,6 +62,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
 	s.routesJobs(mux)
 	s.routesMods(mux)
+	s.routesBackups(mux)
 	return mux
 }
 

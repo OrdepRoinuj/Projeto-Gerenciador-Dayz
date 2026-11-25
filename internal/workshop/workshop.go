@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -143,4 +144,60 @@ func ParseID(s string) (string, error) {
 		return "", fmt.Errorf("workshop: %q nao e um ID nem um link do Workshop", s)
 	}
 	return s, nil
+}
+
+// Collection devolve os itens de uma colecao em ordem; ok=false se o ID nao for uma colecao.
+func (c *Client) Collection(ctx context.Context, id string) ([]string, bool, error) {
+	if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+		return nil, false, fmt.Errorf("workshop: id invalido %q", id)
+	}
+	form := url.Values{"collectioncount": {"1"}, "publishedfileids[0]": {id}}
+	base := c.BaseURL
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/ISteamRemoteStorage/GetCollectionDetails/v1/", strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("workshop: consultando colecao: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("workshop: Steam Web API respondeu %s", resp.Status)
+	}
+	var r struct {
+		Response struct {
+			Details []struct {
+				Result   int `json:"result"`
+				Children []struct {
+					ID        string  `json:"publishedfileid"`
+					SortOrder flexInt `json:"sortorder"`
+					FileType  flexInt `json:"filetype"`
+				} `json:"children"`
+			} `json:"collectiondetails"`
+		} `json:"response"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&r); err != nil {
+		return nil, false, fmt.Errorf("workshop: resposta invalida: %w", err)
+	}
+	if len(r.Response.Details) == 0 || r.Response.Details[0].Result != 1 || len(r.Response.Details[0].Children) == 0 {
+		return nil, false, nil
+	}
+	ch := r.Response.Details[0].Children
+	sort.SliceStable(ch, func(i, j int) bool { return ch[i].SortOrder < ch[j].SortOrder })
+	out := make([]string, 0, len(ch))
+	for _, c := range ch {
+		if c.FileType == 0 { // 0 = item; colecoes aninhadas nao sao expandidas
+			out = append(out, c.ID)
+		}
+	}
+	return out, true, nil
 }

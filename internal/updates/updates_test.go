@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
@@ -271,4 +272,32 @@ func TestManualModeNeverApplies(t *testing.T) {
 	e.svc.Tick(context.Background())
 	e.svc.Wait()
 	assert.Zero(t, e.sup.count())
+}
+
+type fakeBackuper struct{ kinds []string }
+
+func (f *fakeBackuper) CreateLocked(_ context.Context, _, kind, _, _ string) (backup.Backup, error) {
+	f.kinds = append(f.kinds, kind)
+	return backup.Backup{Kind: kind}, nil
+}
+
+func TestPreUpdateBackup(t *testing.T) {
+	e := setup(t, 0)
+	fb := &fakeBackuper{}
+	e.svc.Backups = fb
+	_, _ = e.st.Write.Exec(`UPDATE instances SET update_mode='immediate' WHERE id='i1'`) // backup_before_upd = 1 por padrao
+	e.addMod(t, "111", "mod", "1", "1", "2")
+	e.svc.Tick(context.Background())
+	e.svc.Wait()
+	assert.Equal(t, []string{backup.KindPreUpdate}, fb.kinds, "snapshot pre_update dentro do restart (instancia parada)")
+
+	// restart agendado sem atualizacao nao faz backup
+	fb.kinds = nil
+	_, _ = e.st.Write.Exec(`DELETE FROM instance_mods`)
+	_, _ = e.st.Write.Exec(`UPDATE instances SET restart_cron='* * * * *' WHERE id='i1'`)
+	e.svc.Tick(context.Background())
+	e.advance(2 * time.Minute)
+	e.svc.Tick(context.Background())
+	e.svc.Wait()
+	assert.Empty(t, fb.kinds)
 }

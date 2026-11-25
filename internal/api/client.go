@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os/user"
 	"strings"
 
@@ -256,4 +257,70 @@ func (c *Client) DepotStatus(ctx context.Context) ([]DepotVersion, error) {
 func (c *Client) DepotGC(ctx context.Context, dryRun bool) ([]DepotVersion, error) {
 	var out []DepotVersion
 	return out, c.do(ctx, http.MethodPost, "/v1/depot/gc", GCRequest{DryRun: dryRun}, &out)
+}
+
+func (c *Client) Collection(ctx context.Context, ref string) (CollectionResponse, error) {
+	var out CollectionResponse
+	return out, c.do(ctx, http.MethodGet, "/v1/workshop/"+url.PathEscape(ref)+"/collection", nil, &out)
+}
+
+// BackupResult espelha backup.Backup.
+type BackupResult struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Consistency string `json:"consistency"`
+	Path        string `json:"path"`
+	SizeBytes   int64  `json:"size_bytes"`
+	Files       int    `json:"files"`
+	Skipped     int    `json:"skipped"`
+}
+
+// WipeResult espelha backup.WipeResult.
+type WipeResult struct {
+	ID             string `json:"id"`
+	Mode           string `json:"mode"`
+	StorageRelPath string `json:"storage_rel_path"`
+	Path           string `json:"path"`
+	SizeBytes      int64  `json:"size_bytes"`
+}
+
+// CleanupResult espelha backup.CleanupResult.
+type CleanupResult struct {
+	Items []struct {
+		Category string `json:"category"`
+		Path     string `json:"path"`
+		Size     int64  `json:"size"`
+	} `json:"items"`
+	Freed   int64    `json:"freed_bytes"`
+	Skipped []string `json:"skipped"`
+}
+
+func (c *Client) CreateBackup(ctx context.Context, id string, req BackupRequest) (BackupResult, error) {
+	var out BackupResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/backups", req, &out)
+}
+
+func (c *Client) ListBackups(ctx context.Context, id string) ([]BackupItem, error) {
+	var out []BackupItem
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/backups", nil, &out)
+}
+
+func (c *Client) RestoreBackup(ctx context.Context, id, backupID string) (BackupResult, error) {
+	var out BackupResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/backups/"+backupID+"/restore", nil, &out)
+}
+
+func (c *Client) Wipe(ctx context.Context, id, mode string) (WipeResult, error) {
+	var out WipeResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/wipe", WipeRequest{Mode: mode}, &out)
+}
+
+func (c *Client) WipeUndo(ctx context.Context, id string) (WipeResult, error) {
+	var out WipeResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/wipe-undo", nil, &out)
+}
+
+func (c *Client) Cleanup(ctx context.Context, id string, req CleanupRequest) (CleanupResult, error) {
+	var out CleanupResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/cleanup", req, &out)
 }

@@ -53,6 +53,7 @@ type Options struct {
 	RestartBackoff time.Duration // espera antes de um reinicio automatico; padrao 5 s
 	StableAfter    time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
 	WarnUnit       time.Duration // unidade dos avisos de restart; padrao 1 min (testes usam menos)
+	AfterBoot      AfterBootFunc // opcional; chamado depois de cada boot que chega a running
 	Now            func() time.Time
 }
 
@@ -272,3 +273,23 @@ func conflict(format string, a ...any) error { return cli.Codef(cli.ExitConflict
 func precondition(format string, a ...any) error {
 	return cli.Codef(cli.ExitPrecondition, format, a...)
 }
+
+// WithStopped roda fn com a trava da instancia, exigindo que ela esteja parada (exit 9 caso contrario).
+// Usado por backup consistente, restore e wipe, para que nenhum start aconteca no meio.
+func (s *Supervisor) WithStopped(ctx context.Context, id string, fn func(inst dbq.Instance) error) error {
+	unlock := s.lock(id)
+	defer unlock()
+	inst, err := s.load(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch inst.Status {
+	case StatusStopped, StatusCrashed, StatusCrashLoop:
+		return fn(inst)
+	default:
+		return precondition("instancia %s precisa estar parada (status %s)", id, inst.Status)
+	}
+}
+
+// AfterBoot e chamado a cada boot bem-sucedido (ex.: contar boots apos um wipe). Opcional.
+type AfterBootFunc func(ctx context.Context, instanceID string)

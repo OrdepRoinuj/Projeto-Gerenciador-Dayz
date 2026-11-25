@@ -409,3 +409,36 @@ func (m *Manager) Auth(ctx context.Context, user, password, guardCode string) (A
 
 // IsNotFound ajuda a API a distinguir "nao encontrado".
 func IsNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+// CollectionItem e um item de uma colecao do Workshop.
+type CollectionItem struct {
+	WorkshopID string `json:"workshop_id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+}
+
+// Collection expande uma colecao (spec §4.3) para confirmacao antes de adicionar.
+// ok=false quando a referencia e um item comum.
+func (m *Manager) Collection(ctx context.Context, ref string) ([]CollectionItem, bool, error) {
+	id, err := workshop.ParseID(ref)
+	if err != nil {
+		return nil, false, usage("%v", err)
+	}
+	ids, ok, err := m.Workshop.Collection(ctx, id)
+	if err != nil {
+		return nil, false, cli.WithCode(cli.ExitSteamCMD, err)
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	items, err := m.Workshop.Details(ctx, ids)
+	if err != nil {
+		return nil, true, cli.WithCode(cli.ExitSteamCMD, err)
+	}
+	out := make([]CollectionItem, 0, len(ids))
+	for _, i := range ids {
+		it := items[i]
+		out = append(out, CollectionItem{WorkshopID: i, Name: it.Title, Status: it.RemoteStatus()})
+	}
+	return out, true, nil
+}

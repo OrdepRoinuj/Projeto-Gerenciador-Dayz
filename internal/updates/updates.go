@@ -15,6 +15,7 @@ import (
 	"github.com/robfig/cron/v3"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/a2s"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
@@ -39,6 +40,11 @@ type Deployer interface {
 	Redeploy(ctx context.Context, id, requestedBy string) (string, error)
 }
 
+// Backuper faz o backup pre_update com a trava ja tomada pelo restart (backup.Service).
+type Backuper interface {
+	CreateLocked(ctx context.Context, id, kind, label, by string) (backup.Backup, error)
+}
+
 // Service roda o ciclo de atualizacao.
 type Service struct {
 	Cfg      *config.Config
@@ -46,6 +52,7 @@ type Service struct {
 	Sup      Restarter
 	Mods     Downloader
 	Prov     Deployer
+	Backups  Backuper // opcional
 	Queue    *jobs.Queue
 	Runner   *steamcmd.Runner
 	Workshop *workshop.Client
@@ -396,6 +403,13 @@ func (s *Service) apply(ctx context.Context, inst dbq.Instance, p Pending, reaso
 		run := func(ctx context.Context) error {
 			return s.Sup.Restart(ctx, inst.ID, supervisor.RestartOptions{WarnMins: warn, Reason: msg,
 				BeforeStart: func(ctx context.Context) error {
+					// §5.3 passo 5: snapshot consistente com a instancia parada. A falha nao bloqueia o
+					// update (ele nao toca na persistencia), mas gera alerta.
+					if p.Any() && inst.BackupBeforeUpd == 1 && s.Backups != nil {
+						if _, err := s.Backups.CreateLocked(ctx, inst.ID, backup.KindPreUpdate, "antes da atualizacao", "system"); err != nil {
+							s.log().Error("ALERTA backup_failed: backup pre_update falhou; atualizando mesmo assim", "alert", "backup_failed", "instance", inst.ID, "err", err)
+						}
+					}
 					if !p.Server {
 						return nil
 					}

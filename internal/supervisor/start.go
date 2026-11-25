@@ -110,6 +110,9 @@ func (s *Supervisor) finishBoot(ctx context.Context, inst *dbq.Instance, p *proc
 	}
 	s.log.Info("instancia pronta", "instance", inst.ID, "ready_after", readyAfter.Round(time.Second))
 	s.auditPorts(*inst, p.Identity().PID)
+	if s.opt.AfterBoot != nil {
+		s.opt.AfterBoot(context.WithoutCancel(ctx), inst.ID)
+	}
 	s.watch(inst.ID, p)
 	return nil
 }

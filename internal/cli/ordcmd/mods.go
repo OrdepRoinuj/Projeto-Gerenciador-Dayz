@@ -13,6 +13,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 )
 
 func modCmd(g *globals) *cobra.Command {
@@ -51,7 +52,7 @@ func modListCmd(g *globals) *cobra.Command {
 
 func modAddCmd(g *globals) *cobra.Command {
 	var req api.AddMod
-	var keys, noKeys bool
+	var keys, noKeys, yes bool
 	c := &cobra.Command{
 		Use:   "add <slug> <workshop_id|url|local_<slug>>",
 		Short: "Adiciona um mod (baixa pelo SteamCMD se ainda nao houver versao)",
@@ -69,6 +70,15 @@ func modAddCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if !strings.HasPrefix(req.Ref, "local_") {
+				col, err := cl.Collection(cmd.Context(), req.Ref)
+				if err != nil {
+					return err
+				}
+				if col.IsCollection {
+					return addCollection(cmd, g, cl, args[0], req, col.Items, yes)
+				}
+			}
 			res, err := cl.AddMod(cmd.Context(), args[0], req)
 			if err != nil {
 				return err
@@ -85,6 +95,7 @@ func modAddCmd(g *globals) *cobra.Command {
 	c.Flags().IntVar(&req.Order, "order", 0, "posicao na ordem de carga (padrao: no fim)")
 	c.Flags().BoolVar(&keys, "keys", false, "copia as .bikey do mod para server/keys")
 	c.Flags().BoolVar(&noKeys, "no-keys", false, "nao copia as .bikey")
+	c.Flags().BoolVar(&yes, "yes", false, "confirma a adicao de todos os itens de uma colecao")
 	return c
 }
 
@@ -318,4 +329,42 @@ func steamAuthCmd(g *globals) *cobra.Command {
 	c.Flags().StringVar(&user, "user", "", "conta Steam dona do DayZ (a mesma de ORD_STEAM_USER)")
 	c.Flags().BoolVar(&pwStdin, "password-stdin", false, "le a senha (e, se pedido, o codigo) da entrada padrao")
 	return c
+}
+
+// addCollection mostra os itens da colecao, pede confirmacao e adiciona na ordem da colecao.
+func addCollection(cmd *cobra.Command, g *globals, cl *api.Client, inst string, req api.AddMod, items []mods.CollectionItem, yes bool) error {
+	fmt.Fprintf(g.io.Err, "%s e uma colecao com %d itens:\n", req.Ref, len(items))
+	for i, it := range items {
+		fmt.Fprintf(g.io.Err, "  %2d. %s  %s  (%s)\n", i+1, it.WorkshopID, it.Name, it.Status)
+	}
+	if !yes {
+		if !g.io.Interactive {
+			return cli.Codef(cli.ExitUsage, "colecao: confirme com --yes em modo nao interativo")
+		}
+		fmt.Fprint(g.io.Err, "Adicionar todos como "+req.Type+"? [s/N] ")
+		line, _ := bufio.NewReader(g.io.In).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(line)); a != "s" && a != "sim" && a != "y" {
+			return cli.Codef(cli.ExitUsage, "nada foi adicionado")
+		}
+	}
+	var added []api.AddedMod
+	for _, it := range items {
+		if it.Status != "ok" {
+			g.info("pulando %s (%s)", it.WorkshopID, it.Status)
+			continue
+		}
+		r := req
+		r.Ref, r.Order = it.WorkshopID, 0
+		res, err := cl.AddMod(cmd.Context(), inst, r)
+		if err != nil {
+			if cli.Code(err) == cli.ExitConflict {
+				g.info("%s ja esta na instancia; mantido", it.WorkshopID)
+				continue
+			}
+			return err
+		}
+		added = append(added, res)
+	}
+	g.info("%d mod(s) da colecao adicionados; as versoes entram no proximo start", len(added))
+	return g.emit(added, func(io.Writer) {})
 }

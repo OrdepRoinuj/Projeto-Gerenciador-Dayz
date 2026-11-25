@@ -421,7 +421,7 @@ O depósito resolve dois problemas: mods compartilhados entre instâncias rodand
 
 **Coleções e dependências da Oficina:**
 
-* `ord mod add <slug> <id|url>` aceita o ID ou link de um item **ou de uma coleção**. Coleções são expandidas via `ISteamRemoteStorage/GetCollectionDetails` (API pública, sem key) e cada item entra como mod da instância, na ordem da coleção, mostrando a lista para confirmação antes.
+* `ord mod add <slug> <id|url>` aceita o ID ou link de um item **ou de uma coleção**. Coleções são expandidas via `ISteamRemoteStorage/GetCollectionDetails` (API pública, sem key) e cada item entra como mod da instância, na ordem da coleção, mostrando a lista para confirmação antes (`--yes` sem terminal). Coleções aninhadas não são expandidas; itens indisponíveis são pulados e itens que já estão na instância são mantidos.
 * **Itens obrigatórios** ("Required items", ex.: CF) não existem na API, só na página web do item. O daemon MAY lê-los dessa página em modo *best-effort* (só o bloco de itens obrigatórios, nunca outros links) e **apenas alerta** sobre os ausentes, oferecendo adicioná-los. Nunca instala dependências sem confirmação. Falha de leitura da página não é erro.
 
 **Mods locais:**
@@ -689,6 +689,13 @@ Complementos ao `restart_cron` (por instância, todos desligados por padrão):
 
 **Restore:** exige instância parada (exit `9` caso contrário), MFA [F2], confirmação ou `--yes`. Cria um `pre_restore` antes de sobrescrever.
 
+Implementação F1 (`internal/backup`):
+
+* O zip é conferido inteiro (SHA-256 do arquivo e de cada entrada contra o `manifest.json`, caminhos sem `..` nem absolutos) numa área temporária **antes** de qualquer troca. Corrupção ou entrada suspeita aborta o restore sem alterar nada.
+* A missão e `keys_extra/` são trocadas pela versão do backup; a antiga fica guardada até a troca terminar. Em `profiles/`, os arquivos do backup sobrescrevem os atuais e os logs existentes ficam. O `serverDZ.cfg` não é restaurado: ele é regerado do banco a cada boot.
+* Backup, restore e wipe tomam a mesma trava de instância do supervisor, para nenhum `start` acontecer no meio. O `pre_update` roda dentro do restart do `apply_update`, que já segura a trava. Se o `pre_update` falhar, a atualização segue com alerta `backup_failed`, porque ela não toca na persistência.
+* Num backup online, os arquivos em uso ficam de fora e são listados em `manifest.json` (`skipped`).
+
 ### 5.8 Wipe Reversível
 
 Um wipe **nunca apaga** a persistência: ele a **move** para `<root>/wipes/<timestamp>/`, o que permite desfazê-lo.
@@ -704,6 +711,7 @@ Regras:
 * Cria uma linha em `wipes` (§8.1) gravando `mode`, `storage_rel_path` (caminho relativo da pasta `storage_<instanceId>` naquele momento), `path`, `size_bytes`, `boots_after = 0` e `undone_at = NULL`. Cada boot bem-sucedido da instância incrementa `boots_after` do wipe mais recente.
 * **Desfazer** (`ord instance wipe-undo <slug>`) só é permitido se: (1) a instância estiver parada, (2) `boots_after = 0` e (3) `undone_at IS NULL`. Restaura o conteúdo exatamente para `storage_rel_path` (validando se `instance_id_cfg` não diverge do alvo) e marca `undone_at`. Depois que o servidor gerou estado novo ou o wipe já foi desfeito, o comando é recusado (exit `9`) com explicação. O operador ainda pode restaurar manualmente a partir de um backup.
 * Retenção: os snapshots de wipe mais antigos que `ORD_WIPE_RETENTION_DAYS` (padrão `30`) são removidos pela limpeza (§5.9), **mantendo sempre o mais recente**.
+* A pasta do snapshot é `wipes/<AAAAMMDD-HHMMSS>-<sufixo>`. O sufixo único evita colisão entre dois wipes no mesmo segundo, já que a linha de um wipe desfeito continua em `wipes`.
 
 ### 5.9 Limpeza de Disco
 

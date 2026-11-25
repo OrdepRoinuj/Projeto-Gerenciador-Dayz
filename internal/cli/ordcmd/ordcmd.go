@@ -84,8 +84,8 @@ func New(version string, stdio IO) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return cli.WithCode(cli.ExitUsage, err) })
 
 	inst := &cobra.Command{Use: "instance", Short: "Ciclo de vida de instancias"}
-	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g), restartCmd(g))
-	root.AddCommand(inst, steamCmd(g), modCmd(g), depotCmd(g))
+	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g), restartCmd(g), wipeCmd(g), wipeUndoCmd(g), cleanupCmd(g))
+	root.AddCommand(inst, steamCmd(g), modCmd(g), depotCmd(g), backupCmd(g))
 	return root
 }
 
