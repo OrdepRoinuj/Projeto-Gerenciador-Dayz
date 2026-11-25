@@ -17,7 +17,8 @@ $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
 public static class FileIdent {
-  [StructLayout(LayoutKind.Sequential)] struct BHFI { public uint a; public long c, l, w; public uint vol, hi, lo, links, idxHi, idxLo; }
+  // FILETIME tem alinhamento de 4 bytes: usar pares de uint (com long o struct desalinhava e lia os campos errados)
+  [StructLayout(LayoutKind.Sequential)] struct BHFI { public uint a, cLo, cHi, lLo, lHi, wLo, wHi, vol, sizeHi, sizeLo, links, idxHi, idxLo; }
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle h, out BHFI i);
   public static string Get(string p) {
     using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
