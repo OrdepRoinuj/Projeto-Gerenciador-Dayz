@@ -1,0 +1,164 @@
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
+)
+
+// Reconcile aplica a tabela da spec §3.2.1 a todas as instancias. Roda antes de aceitar comandos.
+func (s *Supervisor) Reconcile(ctx context.Context) error {
+	now := s.opt.Now().UnixMilli()
+	if n, err := s.st.W.FailRunningJobs(ctx, &now); err != nil {
+		return fmt.Errorf("supervisor: marcando jobs interrompidos: %w", err)
+	} else if n > 0 {
+		s.log.Warn("jobs interrompidos pela parada do daemon marcados como failed", "count", n)
+	}
+	insts, err := s.st.R.ListInstances(ctx)
+	if err != nil {
+		return fmt.Errorf("supervisor: listando instancias: %w", err)
+	}
+	for _, inst := range insts {
+		s.reconcileOne(ctx, inst.ID)
+	}
+	return nil
+}
+
+func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
+	unlock := s.lock(id)
+	defer unlock()
+	inst, err := s.load(ctx, id)
+	if err != nil {
+		return
+	}
+	log := s.log.With("instance", id, "status", inst.Status)
+
+	var p *proc.Process
+	if ident, ok := identityOf(inst); ok {
+		p, err = proc.Open(ident)
+		switch {
+		case err == nil:
+		case errors.Is(err, proc.ErrNotRunning), errors.Is(err, proc.ErrMismatch):
+			p = nil
+		default:
+			log.Error("nao foi possivel verificar o processo; instancia deixada como esta", "err", err)
+			return
+		}
+	}
+	alive := p != nil
+	handed := false
+	defer func() {
+		if p != nil && !handed {
+			p.Close()
+		}
+	}()
+
+	switch inst.Status {
+	case StatusRunning:
+		if alive {
+			log.Info("retomando monitoramento", "pid", p.Identity().PID)
+			handed = true
+			s.watch(id, p)
+			return
+		}
+		log.Error("ALERTA crash: processo morreu com o daemon parado", "alert", "crash")
+		s.recordCrash(&inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "o processo encerrou enquanto o daemon estava parado"})
+		if s.shouldRestart(inst) {
+			s.scheduleRestart(id, "crashed_while_daemon_down")
+		}
+
+	case StatusStarting, StatusUpdating:
+		if alive {
+			log.Info("retomando readiness", "pid", p.Identity().PID)
+			handed = true
+			s.resumeBoot(id, p)
+			return
+		}
+		if inst.Status == StatusUpdating {
+			log.Warn("ALERTA update_interrupted: reaplique o update", "alert", "update_interrupted")
+			inst.Status = StatusStopped
+			clearIdentity(&inst)
+			s.saveBG(&inst)
+			return
+		}
+		s.recordCrash(&inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "boot interrompido: o processo nao esta mais vivo"})
+
+	case StatusStopping:
+		if alive {
+			log.Info("retomando parada graciosa", "pid", p.Identity().PID)
+			handed = true
+			s.resumeStop(id, p)
+			return
+		}
+		s.markStopped(&inst, nil)
+
+	case StatusFrozen:
+		if alive {
+			log.Error("ALERTA frozen: retomando encerramento forcado", "alert", "frozen")
+			s.killAndWait(p)
+		}
+		s.recordCrash(&inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "instancia travada (frozen)"})
+		if s.shouldRestart(inst) {
+			s.scheduleRestart(id, "frozen")
+		}
+
+	case StatusStopped, StatusCrashed, StatusCrashLoop:
+		if alive {
+			log.Warn("ALERTA adopted_process: processo vivo de instancia parada adotado como running", "alert", "adopted_process")
+			inst.Status = StatusRunning
+			s.saveBG(&inst)
+			handed = true
+			s.watch(id, p)
+		}
+	}
+}
+
+// resumeBoot retoma a readiness de uma instancia que estava subindo quando o daemon parou.
+// O prazo conta a partir de pid_started_at.
+func (s *Supervisor) resumeBoot(id string, p *proc.Process) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		unlock := s.lock(id)
+		defer unlock()
+		inst, err := s.load(s.ctx, id)
+		if err != nil {
+			p.Close()
+			return
+		}
+		inst.Status = StatusStarting
+		if err := s.finishBoot(s.ctx, &inst, p); err != nil && s.ctx.Err() == nil {
+			s.log.Error("readiness retomada falhou", "instance", id, "err", err)
+		}
+	}()
+}
+
+// resumeStop retoma uma parada interrompida: reenvia o #shutdown e espera (spec §3.2.1).
+func (s *Supervisor) resumeStop(id string, p *proc.Process) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer p.Close()
+		unlock := s.lock(id)
+		defer unlock()
+		inst, err := s.load(s.ctx, id)
+		if err != nil {
+			return
+		}
+		client, err := s.dialRCon(s.ctx, inst)
+		if err != nil {
+			s.log.Error("RCon indisponivel ao retomar a parada; instancia segue em stopping", "instance", id, "err", err)
+			return
+		}
+		defer func() { _ = client.Close() }()
+		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.ShutdownTimeout+30*time.Second)
+		defer cancel()
+		if err := s.shutdownAndWait(ctx, &inst, nil, p, client); err != nil {
+			s.log.Warn("parada retomada terminou com erro", "instance", id, "err", err)
+		}
+	}()
+}

@@ -1,0 +1,270 @@
+// Package supervisor controla o ciclo de vida das instancias: boot com readiness, monitoramento
+// (saida inesperada, liveness, crash loop), parada graciosa e reconciliacao no boot do daemon
+// (spec §3.1, §3.2.1, §5.5, §5.6).
+//
+// Regras centrais:
+//   - o daemon nunca e pai vinculado da instancia: fechar o Supervisor nao para nenhum servidor;
+//   - nenhum sinal e enviado a um PID sem revalidar a tupla (pid, inicio, executavel);
+//   - nenhuma instancia saudavel e morta antes de esgotar o desligamento gracioso via RCon;
+//   - a saida do processo e classificada pelo contexto, nunca pelo codigo (o DayZ sai com -1 sempre).
+package supervisor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
+)
+
+// Estados de instancia (CHECK de instances.status).
+const (
+	StatusStopped   = "stopped"
+	StatusStarting  = "starting"
+	StatusRunning   = "running"
+	StatusStopping  = "stopping"
+	StatusUpdating  = "updating"
+	StatusCrashed   = "crashed"
+	StatusCrashLoop = "crash_loop"
+	StatusFrozen    = "frozen"
+)
+
+// ErrNotFound indica slug inexistente.
+var ErrNotFound = errors.New("supervisor: instancia nao encontrada")
+
+// Options configura o Supervisor. Os campos de tempo zerados recebem os padroes da spec.
+type Options struct {
+	Config *config.Config
+	Store  *store.Store
+	Box    *secrets.Box
+	Logger *slog.Logger
+
+	RestartBackoff time.Duration // espera antes de um reinicio automatico; padrao 5 s
+	StableAfter    time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
+	Now            func() time.Time
+}
+
+// Supervisor coordena todas as instancias de um host.
+type Supervisor struct {
+	cfg *config.Config
+	st  *store.Store
+	box *secrets.Box
+	log *slog.Logger
+	opt Options
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu       sync.Mutex
+	locks    map[string]*sync.Mutex
+	watchers map[string]*watcher
+}
+
+type watcher struct {
+	cancel   context.CancelFunc
+	stopping atomic.Bool // marcado por Stop antes do #shutdown: a saida que vier e esperada
+}
+
+// New cria o Supervisor. Chame Reconcile (ou Run) antes de aceitar comandos.
+func New(o Options) *Supervisor {
+	if o.RestartBackoff <= 0 {
+		o.RestartBackoff = 5 * time.Second
+	}
+	if o.StableAfter <= 0 {
+		o.StableAfter = 10 * time.Minute
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Supervisor{
+		cfg: o.Config, st: o.Store, box: o.Box, log: o.Logger.With("component", "supervisor"), opt: o,
+		ctx: ctx, cancel: cancel,
+		locks: map[string]*sync.Mutex{}, watchers: map[string]*watcher{},
+	}
+}
+
+// Run reconcilia e mantem o monitoramento ate ctx acabar. As instancias continuam rodando depois.
+func (s *Supervisor) Run(ctx context.Context) error {
+	if err := s.Reconcile(ctx); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	s.Close()
+	return nil
+}
+
+// Close encerra o monitoramento e as tarefas em segundo plano. Nao para nenhuma instancia.
+func (s *Supervisor) Close() {
+	s.cancel()
+	s.wg.Wait()
+}
+
+// lock serializa as operacoes de ciclo de vida de uma instancia (spec §3.3, trava por instancia).
+func (s *Supervisor) lock(id string) func() {
+	s.mu.Lock()
+	m := s.locks[id]
+	if m == nil {
+		m = &sync.Mutex{}
+		s.locks[id] = m
+	}
+	s.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+func (s *Supervisor) currentWatcher(id string) *watcher {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.watchers[id]
+}
+
+func (s *Supervisor) dropWatcher(id string, w *watcher) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.watchers[id] == w {
+		delete(s.watchers, id)
+	}
+	w.cancel()
+}
+
+func (s *Supervisor) load(ctx context.Context, id string) (dbq.Instance, error) {
+	inst, err := s.st.R.GetInstance(ctx, id)
+	if err != nil {
+		return inst, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return inst, nil
+}
+
+func (s *Supervisor) save(ctx context.Context, inst *dbq.Instance) error {
+	err := s.st.W.SaveRuntime(ctx, dbq.SaveRuntimeParams{
+		Status: inst.Status, DesiredState: inst.DesiredState, CrashCount: inst.CrashCount,
+		RestartPaused: inst.RestartPaused, LastBootFailureJson: inst.LastBootFailureJson,
+		Pid: inst.Pid, PidStartedAt: inst.PidStartedAt, PidExecutablePath: inst.PidExecutablePath,
+		LastReadyMs: inst.LastReadyMs, UpdatedAt: s.opt.Now().UnixMilli(), ID: inst.ID,
+	})
+	if err != nil {
+		return fmt.Errorf("supervisor: gravando estado de %s: %w", inst.ID, err)
+	}
+	return nil
+}
+
+// saveBG grava com o contexto do daemon: usado depois que a operacao ja aconteceu no SO.
+func (s *Supervisor) saveBG(inst *dbq.Instance) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 10*time.Second)
+	defer cancel()
+	if err := s.save(ctx, inst); err != nil {
+		s.log.Error("falha ao gravar estado", "instance", inst.ID, "err", err)
+	}
+}
+
+func identityOf(inst dbq.Instance) (proc.Identity, bool) {
+	if inst.Pid == nil || inst.PidStartedAt == nil || inst.PidExecutablePath == nil {
+		return proc.Identity{}, false
+	}
+	return proc.Identity{PID: int(*inst.Pid), StartedAt: *inst.PidStartedAt, Exe: *inst.PidExecutablePath}, true
+}
+
+func setIdentity(inst *dbq.Instance, id proc.Identity) {
+	pid, at, exe := int64(id.PID), id.StartedAt, id.Exe
+	inst.Pid, inst.PidStartedAt, inst.PidExecutablePath = &pid, &at, &exe
+}
+
+func clearIdentity(inst *dbq.Instance) {
+	inst.Pid, inst.PidStartedAt, inst.PidExecutablePath = nil, nil, nil
+}
+
+func slotOf(inst dbq.Instance) config.SlotPorts {
+	return config.SlotPorts{Game: int(inst.GamePort), Query: int(inst.QueryPort), RCon: int(inst.RconPort)}
+}
+
+func (s *Supervisor) readyTimeout(inst dbq.Instance) time.Duration {
+	if inst.ReadyTimeoutSec != nil && *inst.ReadyTimeoutSec > 0 {
+		return time.Duration(*inst.ReadyTimeoutSec) * time.Second
+	}
+	return s.cfg.ReadyTimeout
+}
+
+func (s *Supervisor) setDiagnosis(inst *dbq.Instance, d *bootdiag.Diagnosis) {
+	if d == nil {
+		inst.LastBootFailureJson = nil
+		return
+	}
+	if d.At == 0 {
+		d.At = s.opt.Now().UnixMilli()
+	}
+	if d.LogLines == nil {
+		d.LogLines = []string{}
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return
+	}
+	str := string(b)
+	inst.LastBootFailureJson = &str
+}
+
+// recordCrash aplica a contagem de crash e o crash loop (spec §5.5).
+func (s *Supervisor) recordCrash(inst *dbq.Instance, d *bootdiag.Diagnosis) {
+	inst.CrashCount++
+	inst.Status = StatusCrashed
+	clearIdentity(inst)
+	s.setDiagnosis(inst, d)
+	if inst.CrashCount >= int64(s.cfg.CrashLoopMax) {
+		inst.Status = StatusCrashLoop
+		inst.RestartPaused = 1
+		s.log.Error("ALERTA crash_loop: reinicio automatico pausado ate start manual",
+			"alert", "crash_loop", "instance", inst.ID, "crash_count", inst.CrashCount)
+	}
+	s.saveBG(inst)
+}
+
+func (s *Supervisor) shouldRestart(inst dbq.Instance) bool {
+	return inst.DesiredState == StatusRunning && inst.RestartPaused == 0 && inst.Status != StatusCrashLoop
+}
+
+// scheduleRestart reinicia a instancia em segundo plano depois do backoff.
+func (s *Supervisor) scheduleRestart(id, reason string) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		t := time.NewTimer(s.opt.RestartBackoff)
+		defer t.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+		}
+		unlock := s.lock(id)
+		defer unlock()
+		inst, err := s.load(s.ctx, id)
+		if err != nil || !s.shouldRestart(inst) || (inst.Status != StatusCrashed && inst.Status != StatusStopped) {
+			return
+		}
+		s.log.Info("reinicio automatico", "instance", id, "reason", reason)
+		if err := s.boot(s.ctx, &inst); err != nil && s.ctx.Err() == nil {
+			s.log.Error("reinicio automatico falhou", "instance", id, "err", err)
+		}
+	}()
+}
+
+func conflict(format string, a ...any) error { return cli.Codef(cli.ExitConflict, format, a...) }
+
+func precondition(format string, a ...any) error {
+	return cli.Codef(cli.ExitPrecondition, format, a...)
+}

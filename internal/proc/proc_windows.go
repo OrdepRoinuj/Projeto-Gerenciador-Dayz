@@ -1,0 +1,265 @@
+//go:build windows
+
+package proc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const stillActive = 259 // STILL_ACTIVE
+
+var (
+	kernel32                    = windows.NewLazySystemDLL("kernel32.dll")
+	procSetProcessAffinityMask  = kernel32.NewProc("SetProcessAffinityMask")
+	procGetProcessAffinityMask  = kernel32.NewProc("GetProcessAffinityMask")
+	procK32GetProcessMemoryInfo = kernel32.NewProc("K32GetProcessMemoryInfo")
+)
+
+// Process e um handle aberto para um processo identificado.
+type Process struct {
+	h  windows.Handle
+	id Identity
+}
+
+// Identity devolve a tupla do processo.
+func (p *Process) Identity() Identity { return p.id }
+
+// Spawn lanca o processo destacado do daemon: DETACHED_PROCESS, novo grupo, fora do Job do daemon,
+// sem janela de console e com stdin/stdout/stderr em NUL (nunca pipes do daemon, spec §3.1).
+// So o handle do NUL e herdado (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+func Spawn(spec SpawnSpec) (*SpawnResult, error) {
+	if spec.Exe == "" || spec.CommandLine == "" {
+		return nil, errors.New("proc: executavel e linha de comando sao obrigatorios")
+	}
+	sa := &windows.SecurityAttributes{InheritHandle: 1}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	nul, err := windows.CreateFile(windows.StringToUTF16Ptr("NUL"),
+		windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		sa, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return nil, fmt.Errorf("proc: abrindo NUL: %w", err)
+	}
+	defer func() { _ = windows.CloseHandle(nul) }()
+
+	attrs, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		return nil, fmt.Errorf("proc: lista de atributos: %w", err)
+	}
+	defer attrs.Delete()
+	inherit := []windows.Handle{nul}
+	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&inherit[0]), uintptr(len(inherit))*unsafe.Sizeof(inherit[0])); err != nil {
+		return nil, fmt.Errorf("proc: lista de handles herdados: %w", err)
+	}
+
+	si := &windows.StartupInfoEx{
+		StartupInfo: windows.StartupInfo{
+			Flags:     windows.STARTF_USESTDHANDLES,
+			StdInput:  nul,
+			StdOutput: nul,
+			StdErr:    nul,
+		},
+		ProcThreadAttributeList: attrs.List(),
+	}
+	si.Cb = uint32(unsafe.Sizeof(*si))
+
+	exe, err := windows.UTF16PtrFromString(spec.Exe)
+	if err != nil {
+		return nil, fmt.Errorf("proc: executavel: %w", err)
+	}
+	cmdline, err := windows.UTF16PtrFromString(spec.CommandLine)
+	if err != nil {
+		return nil, fmt.Errorf("proc: linha de comando: %w", err)
+	}
+	var dir *uint16
+	if spec.Dir != "" {
+		if dir, err = windows.UTF16PtrFromString(spec.Dir); err != nil {
+			return nil, fmt.Errorf("proc: diretorio: %w", err)
+		}
+	}
+
+	base := uint32(windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW |
+		windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT)
+	var pi windows.ProcessInformation
+	brokeAway := true
+	err = windows.CreateProcess(exe, cmdline, nil, nil, true, base|windows.CREATE_BREAKAWAY_FROM_JOB, nil, dir, &si.StartupInfo, &pi)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		// O Job do daemon nao permite breakaway. Tenta sem; o chamador decide se aceita.
+		brokeAway = false
+		err = windows.CreateProcess(exe, cmdline, nil, nil, true, base, nil, dir, &si.StartupInfo, &pi)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("proc: CreateProcess %s: %w", spec.Exe, err)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+
+	p := &Process{h: pi.Process}
+	if spec.Affinity != 0 {
+		if r, _, e := procSetProcessAffinityMask.Call(uintptr(pi.Process), uintptr(spec.Affinity)); r == 0 {
+			_ = windows.TerminateProcess(pi.Process, 1)
+			p.Close()
+			return nil, fmt.Errorf("proc: SetProcessAffinityMask 0x%X: %w", spec.Affinity, e)
+		}
+	}
+	id, err := identityOf(pi.Process, int(pi.ProcessId))
+	if err != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		p.Close()
+		return nil, err
+	}
+	p.id = id
+	return &SpawnResult{Process: p, BrokeAway: brokeAway}, nil
+}
+
+func identityOf(h windows.Handle, pid int) (Identity, error) {
+	var created, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exit, &kernel, &user); err != nil {
+		return Identity{}, fmt.Errorf("proc: GetProcessTimes(%d): %w", pid, err)
+	}
+	exe, err := imagePath(h)
+	if err != nil {
+		return Identity{}, fmt.Errorf("proc: caminho do executavel de %d: %w", pid, err)
+	}
+	return Identity{PID: pid, StartedAt: created.Nanoseconds() / int64(time.Millisecond), Exe: exe}, nil
+}
+
+func imagePath(h windows.Handle) (string, error) {
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+const openAccess = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE | windows.PROCESS_TERMINATE
+
+// Open reabre um processo pela tupla e so devolve o handle se os tres campos coincidirem.
+func Open(id Identity) (*Process, error) {
+	if id.PID <= 0 {
+		return nil, ErrNotRunning
+	}
+	h, err := windows.OpenProcess(openAccess, false, uint32(id.PID))
+	if err != nil {
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return nil, ErrNotRunning
+		}
+		return nil, fmt.Errorf("proc: OpenProcess(%d): %w", id.PID, err)
+	}
+	p := &Process{h: h}
+	if !p.alive() {
+		p.Close()
+		return nil, ErrNotRunning
+	}
+	cur, err := identityOf(h, id.PID)
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	if !cur.Matches(id) {
+		p.Close()
+		return nil, fmt.Errorf("%w: gravado %+v, atual %+v", ErrMismatch, id, cur)
+	}
+	p.id = cur
+	return p, nil
+}
+
+// ExePath devolve o executavel de um PID qualquer (usado para nomear o dono de uma porta).
+func ExePath(pid int) (string, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return "", fmt.Errorf("proc: OpenProcess(%d): %w", pid, err)
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	return imagePath(h)
+}
+
+func (p *Process) alive() bool {
+	var code uint32
+	return windows.GetExitCodeProcess(p.h, &code) == nil && code == stillActive
+}
+
+// Alive informa se o processo ainda roda.
+func (p *Process) Alive() bool { return p.alive() }
+
+// Wait espera o processo terminar ou ctx acabar. Devolve o codigo de saida.
+// Lembrete (spec §5.5): o DayZ sai com 0xFFFFFFFF ate em parada graciosa; nao classifique pelo codigo.
+func (p *Process) Wait(ctx context.Context) (uint32, error) {
+	for {
+		ev, err := windows.WaitForSingleObject(p.h, 250)
+		if err != nil {
+			return 0, fmt.Errorf("proc: WaitForSingleObject: %w", err)
+		}
+		if ev == windows.WAIT_OBJECT_0 {
+			var code uint32
+			if err := windows.GetExitCodeProcess(p.h, &code); err != nil {
+				return 0, fmt.Errorf("proc: GetExitCodeProcess: %w", err)
+			}
+			return code, nil
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+	}
+}
+
+// Kill encerra o processo a forca. So deve ser usado nos casos permitidos pela spec (§5.5, §5.6).
+func (p *Process) Kill() error {
+	if err := windows.TerminateProcess(p.h, 1); err != nil {
+		if !p.alive() {
+			return nil
+		}
+		return fmt.Errorf("proc: TerminateProcess(%d): %w", p.id.PID, err)
+	}
+	return nil
+}
+
+type memoryCountersEx struct {
+	cb                         uint32
+	pageFaultCount             uint32
+	peakWorkingSetSize         uintptr
+	workingSetSize             uintptr
+	quotaPeakPagedPoolUsage    uintptr
+	quotaPagedPoolUsage        uintptr
+	quotaPeakNonPagedPoolUsage uintptr
+	quotaNonPagedPoolUsage     uintptr
+	pagefileUsage              uintptr
+	peakPagefileUsage          uintptr
+	privateUsage               uintptr
+}
+
+// PrivateBytes devolve o PrivateUsage do processo (spec §5.5.2: evita contar o cache de .pbo do Working Set).
+func (p *Process) PrivateBytes() (uint64, error) {
+	var m memoryCountersEx
+	m.cb = uint32(unsafe.Sizeof(m))
+	if r, _, e := procK32GetProcessMemoryInfo.Call(uintptr(p.h), uintptr(unsafe.Pointer(&m)), uintptr(m.cb)); r == 0 {
+		return 0, fmt.Errorf("proc: GetProcessMemoryInfo: %w", e)
+	}
+	return uint64(m.privateUsage), nil
+}
+
+// Affinity devolve a mascara de CPU atual do processo.
+func (p *Process) Affinity() (uint64, error) {
+	var procMask, sysMask uintptr
+	if r, _, e := procGetProcessAffinityMask.Call(uintptr(p.h), uintptr(unsafe.Pointer(&procMask)), uintptr(unsafe.Pointer(&sysMask))); r == 0 {
+		return 0, fmt.Errorf("proc: GetProcessAffinityMask: %w", e)
+	}
+	return uint64(procMask), nil
+}
+
+// Close libera o handle. O processo continua rodando.
+func (p *Process) Close() {
+	if p.h != 0 {
+		_ = windows.CloseHandle(p.h)
+		p.h = 0
+	}
+}
+
+// SameExe compara caminhos de executavel do jeito do NTFS.
+func SameExe(a, b string) bool { return strings.EqualFold(a, b) }

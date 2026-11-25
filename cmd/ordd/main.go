@@ -1,23 +1,27 @@
-// Comando ordd: o daemon do ToxicLoopZ. Nesta primeira fatia so expoe as migracoes do banco;
-// run, service, doctor, secrets e firewall entram nas proximas (spec §6.2).
+// Comando ordd: o daemon do ToxicLoopZ (spec §6.2).
+// Nesta fatia: "run" (reconciliacao + monitoramento das instancias) e "migrate".
+// service, doctor, secrets, firewall e o Named Pipe entram nas proximas.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"runtime"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 )
 
 // Preenchidos via -ldflags pelo GoReleaser.
@@ -36,37 +40,8 @@ func main() {
 	os.Exit(cli.Code(err))
 }
 
-type globals struct {
-	dataDir string
-	dbPath  string
-	json    bool
-}
-
-// defaultDataDir segue a spec §1/§7.2: C:\ToxicLoopZ no Windows, /var/lib/toxicloopz no Linux.
-func defaultDataDir() string {
-	if v := os.Getenv("ORD_DATA_DIR"); v != "" {
-		return v
-	}
-	if runtime.GOOS == "windows" {
-		return `C:\ToxicLoopZ`
-	}
-	return "/var/lib/toxicloopz"
-}
-
-// resolveDB aplica a precedencia flag > ORD_DB_PATH > ${dataDir}/data/ord.db.
-// TODO(F1, internal/config): substituir por viper com ord.toml (spec §7.1).
-func (g *globals) resolveDB() string {
-	if g.dbPath != "" {
-		return g.dbPath
-	}
-	if v := os.Getenv("ORD_DB_PATH"); v != "" {
-		return v
-	}
-	return filepath.Join(g.dataDir, "data", "ord.db")
-}
-
 func newRoot(out io.Writer) *cobra.Command {
-	g := &globals{}
+	var asJSON bool
 	root := &cobra.Command{
 		Use:           "ordd",
 		Short:         "Daemon do ToxicLoopZ (gerenciador de servidores DayZ da Divisao ADM do DIE)",
@@ -75,33 +50,124 @@ func newRoot(out io.Writer) *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.SetOut(out)
-	root.PersistentFlags().StringVar(&g.dataDir, "data-dir", defaultDataDir(), "raiz de dados (ORD_DATA_DIR)")
-	root.PersistentFlags().StringVar(&g.dbPath, "db", "", "caminho do ord.db (padrao: ORD_DB_PATH ou <data-dir>/data/ord.db)")
-	root.PersistentFlags().BoolVar(&g.json, "json", false, "saida em JSON")
+	config.RegisterFlags(root.PersistentFlags())
+	root.PersistentFlags().BoolVar(&asJSON, "json", false, "saida em JSON")
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return cli.WithCode(cli.ExitUsage, err) })
 
-	root.AddCommand(newMigrate(g))
+	load := func(cmd *cobra.Command) (*config.Config, error) {
+		c, err := config.Load(cmd.Flags(), nil)
+		if err != nil {
+			return nil, cli.WithCode(cli.ExitConfig, err)
+		}
+		return c, nil
+	}
+	root.AddCommand(newRun(load), newMigrate(load, &asJSON))
 	return root
 }
 
-func newMigrate(g *globals) *cobra.Command {
+type loader func(*cobra.Command) (*config.Config, error)
+
+func newLogger(c *config.Config, w io.Writer) *slog.Logger {
+	var lvl slog.Level
+	_ = lvl.UnmarshalText([]byte(c.LogLevel))
+	opts := &slog.HandlerOptions{Level: lvl}
+	if c.LogFormat == "console" {
+		return slog.New(slog.NewTextHandler(w, opts))
+	}
+	return slog.New(slog.NewJSONHandler(w, opts))
+}
+
+func newRun(load loader) *cobra.Command {
+	return &cobra.Command{
+		Use:   "run",
+		Short: "Roda o daemon em primeiro plano (usado pelo SCM)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, err := load(cmd)
+			if err != nil {
+				return err
+			}
+			// TODO(F1): logs/ordd.log com lumberjack e servico Windows (svc) com PRESHUTDOWN.
+			log := newLogger(c, cmd.ErrOrStderr())
+
+			key, err := secrets.LoadKey(c.MasterKeyFile, c.MasterKey)
+			if err != nil {
+				return cli.WithCode(cli.ExitConfig, err)
+			}
+			box, err := secrets.NewBox(key)
+			if err != nil {
+				return cli.WithCode(cli.ExitConfig, err)
+			}
+
+			ctx := cmd.Context()
+			st, err := store.Open(ctx, c.DBPath)
+			if err != nil {
+				return cli.WithCode(cli.ExitConfig, err)
+			}
+			defer func() { _ = st.Close() }()
+			pending, err := pendingMigrations(ctx, st)
+			if err != nil {
+				return err
+			}
+			if pending > 0 {
+				return cli.Codef(cli.ExitConfig, "%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending)
+			}
+
+			log.Info("ordd iniciando", "version", version, "data_dir", c.DataDir, "db", c.DBPath, "env", c.Env)
+			sup := supervisor.New(supervisor.Options{Config: c, Store: st, Box: box, Logger: log})
+			err = sup.Run(ctx)
+			log.Info("ordd encerrado; as instancias continuam rodando")
+			if err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
+			return nil
+		},
+	}
+}
+
+func pendingMigrations(ctx context.Context, st *store.Store) (int, error) {
+	status, err := st.Status(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, m := range status {
+		if !m.Applied {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func newMigrate(load loader, asJSON *bool) *cobra.Command {
 	m := &cobra.Command{Use: "migrate", Short: "Migracoes do banco ord.db"}
+	open := func(cmd *cobra.Command) (*store.Store, error) {
+		c, err := load(cmd)
+		if err != nil {
+			return nil, err
+		}
+		s, err := store.Open(cmd.Context(), c.DBPath)
+		if err != nil {
+			return nil, cli.WithCode(cli.ExitConfig, err)
+		}
+		return s, nil
+	}
 
 	m.AddCommand(&cobra.Command{
 		Use:   "up",
 		Short: "Aplica as migracoes pendentes",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			s, err := store.Open(cmd.Context(), g.resolveDB())
+			s, err := open(cmd)
 			if err != nil {
-				return cli.WithCode(cli.ExitConfig, err)
+				return err
 			}
 			defer func() { _ = s.Close() }()
 			res, err := s.Migrate(cmd.Context())
 			if err != nil {
 				return err
 			}
-			if g.json {
+			if *asJSON {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(res)
 			}
 			if len(res) == 0 {
@@ -120,16 +186,16 @@ func newMigrate(g *globals) *cobra.Command {
 		Short: "Lista as migracoes e se ja foram aplicadas",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			s, err := store.Open(cmd.Context(), g.resolveDB())
+			s, err := open(cmd)
 			if err != nil {
-				return cli.WithCode(cli.ExitConfig, err)
+				return err
 			}
 			defer func() { _ = s.Close() }()
 			st, err := s.Status(cmd.Context())
 			if err != nil {
 				return err
 			}
-			if g.json {
+			if *asJSON {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(st)
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)

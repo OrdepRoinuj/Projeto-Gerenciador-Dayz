@@ -25,6 +25,8 @@ linters:
     gosec:
       excludes:
         - G115 # conversoes de inteiro checadas manualmente nos protocolos binarios
+        - G103 # unsafe e obrigatorio nas chamadas de API do Windows (x/sys/windows, kernel32, iphlpapi)
+        - G304 # caminhos vem da configuracao e do banco, nunca de entrada web (revisar na F2)
   exclusions:
     paths:
       - cc-skills-golang-main

@@ -1,0 +1,374 @@
+//go:build windows
+
+package supervisor_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/testutil/fakedayz"
+)
+
+func TestMain(m *testing.M) {
+	if fakedayz.Enabled() {
+		fakedayz.Main()
+	}
+	goleak.VerifyTestMain(m)
+}
+
+var portSeq atomic.Int64
+
+// freeGamePort escolhe uma porta de jogo cujo slot inteiro (P..P+4, P+8, query) esteja livre.
+func freeGamePort(t *testing.T) (game, query, rconPort int) {
+	t.Helper()
+	for range 50 {
+		g := 31000 + int(portSeq.Add(1)%300)*20 + int(time.Now().UnixNano()%7)*2
+		ports := []int{g, g + 1, g + 2, g + 3, g + 4, g + 8, g + 12}
+		ok := true
+		for _, p := range ports {
+			c, err := net.ListenUDP("udp4", &net.UDPAddr{Port: p})
+			if err != nil {
+				ok = false
+				break
+			}
+			_ = c.Close()
+		}
+		if ok {
+			return g, g + 12, g + 8
+		}
+	}
+	t.Fatal("sem portas livres")
+	return
+}
+
+type env struct {
+	t   *testing.T
+	st  *store.Store
+	box *secrets.Box
+	cfg *config.Config
+	sup *supervisor.Supervisor
+	id  string
+}
+
+func newEnv(t *testing.T, mode string, tweak func(*config.Config)) *env {
+	t.Helper()
+	t.Setenv("ORD_FAKE_DAYZ", "1") // herdado pelo processo filho
+	t.Setenv("ORD_FAKE_MODE", mode)
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	key, _ := secrets.GenerateKey()
+	box, _ := secrets.NewBox(key)
+	cfg := &config.Config{
+		ShutdownTimeout: 10 * time.Second, ReadyTimeout: 20 * time.Second, RPTInspect: time.Second,
+		LivenessInterval: time.Hour, LivenessFailures: 2, CrashLoopMax: 3,
+	}
+	if tweak != nil {
+		tweak(cfg)
+	}
+
+	root := filepath.Join(dir, "instances", "teste")
+	server := filepath.Join(root, "server")
+	require.NoError(t, os.MkdirAll(filepath.Join(server, "battleye"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(server, "mpmissions", "ord.chernarusplus"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(server, "battleye", "BEServer_x64.dll"), []byte("fake"), 0o640))
+	self, err := os.Executable()
+	require.NoError(t, err)
+	copyFile(t, self, filepath.Join(server, "DayZServer_x64.exe"))
+
+	game, query, rp := freeGamePort(t)
+	rconEnc, _ := box.Encrypt("RconTeste123")
+	adminEnc, _ := box.Encrypt("adm")
+	now := time.Now().UnixMilli()
+	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{
+		ID: "teste", Name: "Teste", RootPath: root, MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus",
+		PortSlot: 1, GamePort: int64(game), QueryPort: int64(query), RconPort: int64(rp), RconPasswordEnc: rconEnc,
+		CpuCount: 2, LimitFps: 60, CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.W.CreateServerCfg(ctx, dbq.CreateServerCfgParams{
+		InstanceID: "teste", Hostname: "fake-teste", AdminPasswordEnc: adminEnc, MaxPlayers: 4,
+	}))
+
+	e := &env{t: t, st: st, box: box, cfg: cfg, id: "teste"}
+	e.sup = e.newSupervisor()
+	t.Cleanup(func() {
+		e.sup.Close()
+		e.killLeftover()
+	})
+	return e
+}
+
+func (e *env) newSupervisor() *supervisor.Supervisor {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if testing.Verbose() {
+		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return supervisor.New(supervisor.Options{Config: e.cfg, Store: e.st, Box: e.box, Logger: log,
+		RestartBackoff: 200 * time.Millisecond, StableAfter: time.Hour})
+}
+
+func (e *env) inst() dbq.Instance {
+	i, err := e.st.R.GetInstance(context.Background(), e.id)
+	require.NoError(e.t, err)
+	return i
+}
+
+func (e *env) waitStatus(status string, within time.Duration) dbq.Instance {
+	e.t.Helper()
+	var last dbq.Instance
+	require.Eventually(e.t, func() bool { last = e.inst(); return last.Status == status }, within, 50*time.Millisecond,
+		"esperava status %s", status)
+	return last
+}
+
+func (e *env) identity() (proc.Identity, bool) {
+	i := e.inst()
+	if i.Pid == nil {
+		return proc.Identity{}, false
+	}
+	return proc.Identity{PID: int(*i.Pid), StartedAt: *i.PidStartedAt, Exe: *i.PidExecutablePath}, true
+}
+
+func (e *env) killLeftover() {
+	id, ok := e.identity()
+	if !ok {
+		return
+	}
+	if p, err := proc.Open(id); err == nil {
+		_ = p.Kill()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = p.Wait(ctx)
+		cancel()
+		p.Close()
+	}
+}
+
+func copyFile(t *testing.T, src, dst string) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dst, b, 0o750))
+}
+
+func ctxT(t *testing.T, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestStartAndGracefulStop(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusRunning, i.Status)
+	assert.Equal(t, supervisor.StatusRunning, i.DesiredState)
+	require.NotNil(t, i.LastReadyMs)
+	require.NotNil(t, i.Pid)
+	id, _ := e.identity()
+	p, err := proc.Open(id)
+	require.NoError(t, err, "tupla gravada identifica o processo")
+	defer p.Close()
+
+	// arquivos gerados
+	be, err := os.ReadFile(filepath.Join(i.RootPath, "battleye", "BEServer_x64.cfg"))
+	require.NoError(t, err)
+	assert.Contains(t, string(be), "RConIP 127.0.0.1")
+	assert.Contains(t, string(be), fmt.Sprintf("RConPort %d", i.RconPort))
+
+	// iniciar de novo e conflito
+	err = e.sup.Start(ctxT(t, 5*time.Second), e.id)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+	i = e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	assert.Equal(t, supervisor.StatusStopped, i.DesiredState)
+	assert.Nil(t, i.Pid)
+	assert.False(t, p.Alive(), "o processo saiu pelo #shutdown")
+	assert.EqualValues(t, 0, i.CrashCount)
+}
+
+func TestStopWithoutRConRefusesThenForce(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+
+	// Senha trocada no banco: o RCon recusa o login, como num RCon indisponivel.
+	wrong, _ := e.box.Encrypt("outra")
+	_, err := e.st.Write.Exec("UPDATE instances SET rcon_password_enc = ? WHERE id = ?", wrong, e.id)
+	require.NoError(t, err)
+
+	err = e.sup.Stop(ctxT(t, 20*time.Second), e.id, supervisor.StopOptions{})
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusRunning, i.Status, "sem RCon a instancia segue rodando")
+	id, _ := e.identity()
+	p, err := proc.Open(id)
+	require.NoError(t, err)
+	defer p.Close()
+
+	require.NoError(t, e.sup.Stop(ctxT(t, 20*time.Second), e.id, supervisor.StopOptions{Force: true}))
+	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
+	assert.False(t, p.Alive())
+}
+
+func TestShutdownTimeoutKills(t *testing.T) {
+	e := newEnv(t, "hang_shutdown", func(c *config.Config) { c.ShutdownTimeout = 2 * time.Second })
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	err := e.sup.Stop(ctxT(t, 20*time.Second), e.id, supervisor.StopOptions{})
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitShutdownTimeout, cli.Code(err))
+	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
+}
+
+func TestBootFailureIsDiagnosed(t *testing.T) {
+	e := newEnv(t, "missing_addon", func(c *config.Config) { c.CrashLoopMax = 10 })
+	// desired_state volta para stopped logo depois, para o reinicio automatico nao interferir
+	err := e.sup.Start(ctxT(t, 30*time.Second), e.id)
+	require.Error(t, err)
+	i := e.inst()
+	require.NotNil(t, i.LastBootFailureJson)
+	var d bootdiag.Diagnosis
+	require.NoError(t, json.Unmarshal([]byte(*i.LastBootFailureJson), &d))
+	assert.Equal(t, bootdiag.MissingAddon, d.Code)
+	assert.NotEmpty(t, d.LogLines)
+	assert.GreaterOrEqual(t, i.CrashCount, int64(1))
+	require.NoError(t, e.sup.Stop(ctxT(t, 10*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestCrashLoopPausesRestarts(t *testing.T) {
+	e := newEnv(t, "crash_ready", func(c *config.Config) { c.CrashLoopMax = 2 })
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id), "o primeiro boot fica pronto")
+	i := e.waitStatus(supervisor.StatusCrashLoop, 60*time.Second)
+	assert.EqualValues(t, 1, i.RestartPaused)
+	assert.EqualValues(t, 2, i.CrashCount)
+
+	// start manual tira do crash_loop (e cai de novo no mesmo modo, mas zera a contagem antes)
+	t.Setenv("ORD_FAKE_MODE", "normal")
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	i = e.inst()
+	assert.Equal(t, supervisor.StatusRunning, i.Status)
+	assert.EqualValues(t, 0, i.RestartPaused)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestFrozenInstanceIsKilledAndRestarted(t *testing.T) {
+	e := newEnv(t, "freeze_ready", func(c *config.Config) {
+		c.LivenessInterval = 300 * time.Millisecond
+		c.CrashLoopMax = 10
+	})
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	first, _ := e.identity()
+	t.Setenv("ORD_FAKE_MODE", "normal") // o reinicio sobe saudavel
+	require.Eventually(t, func() bool {
+		i := e.inst()
+		id, ok := e.identity()
+		return i.Status == supervisor.StatusRunning && ok && id.PID != first.PID && i.CrashCount >= 1
+	}, 60*time.Second, 100*time.Millisecond, "frozen -> kill -> reinicio")
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestPortInUse(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	busy, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(e.inst().GamePort) + 2})
+	require.NoError(t, err)
+	defer func() { _ = busy.Close() }()
+
+	err = e.sup.Start(ctxT(t, 10*time.Second), e.id)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	require.NotNil(t, i.LastBootFailureJson)
+	assert.Contains(t, *i.LastBootFailureJson, bootdiag.PortInUse)
+	assert.Contains(t, *i.LastBootFailureJson, fmt.Sprint(os.Getpid()), "nomeia o processo dono")
+}
+
+func TestDaemonRestartKeepsInstance(t *testing.T) { // T-1
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	id, _ := e.identity()
+
+	e.sup.Close() // "daemon" para: a instancia continua
+	p, err := proc.Open(id)
+	require.NoError(t, err, "instancia sobrevive ao fim do supervisor")
+	defer p.Close()
+
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	assert.Equal(t, supervisor.StatusRunning, e.inst().Status)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+	assert.False(t, p.Alive())
+}
+
+func TestReconcileMarksCrashWhenProcessDiedWhileDown(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	e.sup.Close()
+	_, _ = e.st.Write.Exec("UPDATE instances SET desired_state = 'stopped' WHERE id = ?", e.id) // sem reinicio automatico
+	e.killLeftover()
+
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusCrashed, i.Status)
+	assert.EqualValues(t, 1, i.CrashCount)
+	assert.Nil(t, i.Pid)
+}
+
+func TestReconcileRejectsRecycledPID(t *testing.T) { // T-2
+	e := newEnv(t, "normal", nil)
+	// Grava como "running" a tupla do proprio processo de teste com outro horario de inicio:
+	// mesmo PID vivo, mas nao e a instancia. O daemon nao pode adotar nem sinalizar.
+	self, _ := os.Executable()
+	_, err := e.st.Write.Exec(`UPDATE instances SET status='running', desired_state='stopped', pid=?, pid_started_at=?, pid_executable_path=? WHERE id=?`,
+		os.Getpid(), int64(1), self, e.id)
+	require.NoError(t, err)
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	assert.Equal(t, supervisor.StatusCrashed, e.inst().Status, "PID reciclado tratado como processo morto")
+}
+
+func TestExternalGracefulShutdownIsNotACrash(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	_, _ = e.st.Write.Exec("UPDATE instances SET desired_state = 'stopped' WHERE id = ?", e.id)
+
+	i := e.inst()
+	c, err := rcon.Dial(ctxT(t, 5*time.Second), rcon.Config{Addr: fmt.Sprintf("127.0.0.1:%d", i.RconPort), Password: "RconTeste123"})
+	require.NoError(t, err)
+	_, _ = c.Command(ctxT(t, 5*time.Second), "#shutdown")
+	_ = c.Close()
+
+	i = e.waitStatus(supervisor.StatusStopped, 20*time.Second)
+	assert.EqualValues(t, 0, i.CrashCount)
+}

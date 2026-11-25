@@ -1,0 +1,143 @@
+package supervisor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/gamecfg"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
+)
+
+// prepared e o que o boot precisa depois de gerar os arquivos.
+type prepared struct {
+	cmd      gamecfg.Command
+	affinity uint64
+}
+
+// prepare gera serverDZ.cfg, BEServer_x64.cfg e launch_params.txt a partir do banco (spec §4.5, §4.6)
+// e confere as pre-condicoes do boot. Erros vem com o diagnostico ja classificado.
+func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, *bootdiag.Diagnosis, error) {
+	root := inst.RootPath
+	server := filepath.Join(root, "server")
+	diag := func(code, format string, a ...any) (prepared, *bootdiag.Diagnosis, error) {
+		msg := fmt.Sprintf(format, a...)
+		return prepared{}, &bootdiag.Diagnosis{Code: code, Message: msg}, precondition("%s", msg)
+	}
+
+	if _, err := os.Stat(filepath.Join(server, "DayZServer_x64.exe")); err != nil {
+		return diag(bootdiag.Unknown, "servidor nao instalado em %s (rode o deploy/app_update)", server)
+	}
+	// §4.6 passo 1: so verificar; o proprio DayZ copia a DLL para o -BEpath (S-4).
+	if _, err := os.Stat(filepath.Join(server, "battleye", "BEServer_x64.dll")); err != nil {
+		return diag(bootdiag.BattlEyeInit, "server/battleye/BEServer_x64.dll ausente: rode app_update validate")
+	}
+	if _, err := os.Stat(filepath.Join(server, "mpmissions", inst.MissionFolder)); err != nil {
+		return diag(bootdiag.Unknown, "missao da instancia %s ausente em server/mpmissions", inst.MissionFolder)
+	}
+
+	scfg, err := s.st.R.GetServerCfg(ctx, inst.ID)
+	if err != nil {
+		return prepared{}, nil, fmt.Errorf("supervisor: lendo instance_server_cfg de %s: %w", inst.ID, err)
+	}
+	adminPw, err := s.box.Decrypt(scfg.AdminPasswordEnc)
+	if err != nil {
+		return prepared{}, nil, fmt.Errorf("supervisor: senha de admin de %s: %w", inst.ID, err)
+	}
+	var joinPw string
+	if scfg.PasswordEnc != nil {
+		if joinPw, err = s.box.Decrypt(*scfg.PasswordEnc); err != nil {
+			return prepared{}, nil, fmt.Errorf("supervisor: senha de entrada de %s: %w", inst.ID, err)
+		}
+	}
+	rconPw, err := s.box.Decrypt(inst.RconPasswordEnc)
+	if err != nil {
+		return prepared{}, nil, fmt.Errorf("supervisor: senha RCon de %s: %w", inst.ID, err)
+	}
+
+	mods, err := s.st.R.ListEnabledMods(ctx, inst.ID)
+	if err != nil {
+		return prepared{}, nil, fmt.Errorf("supervisor: mods de %s: %w", inst.ID, err)
+	}
+	var clientMods, serverMods []string
+	for _, m := range mods {
+		dir := "@" + m.WorkshopID
+		// As junctions sao criadas pelo depot (fatia seguinte); aqui so conferimos.
+		if _, err := os.Stat(filepath.Join(server, dir)); err != nil {
+			return diag(bootdiag.MissingAddon, "mod %s sem junction em server/%s", m.WorkshopID, dir)
+		}
+		if m.ModType == "servermod" {
+			serverMods = append(serverMods, dir)
+		} else {
+			clientMods = append(clientMods, dir)
+		}
+	}
+
+	var extra []string
+	if err := json.Unmarshal([]byte(inst.ExtraCliFlagsJson), &extra); err != nil {
+		return prepared{}, nil, fmt.Errorf("supervisor: extra_cli_flags_json de %s: %w", inst.ID, err)
+	}
+
+	cfgText, err := gamecfg.ServerDZ{
+		Hostname: scfg.Hostname, Password: joinPw, AdminPassword: adminPw,
+		MaxPlayers: int(scfg.MaxPlayers), InstanceID: int(scfg.InstanceIDCfg), VerifySignatures: int(scfg.VerifySignatures),
+		Disable3rdPerson: scfg.Disable3rdPerson == 1, DisableCrosshair: scfg.DisableCrosshair == 1,
+		ServerTime: scfg.ServerTime, TimeAccel: scfg.ServerTimeAccel, NightAccel: scfg.ServerNightAccel,
+		SteamQueryPort: int(inst.QueryPort), MissionFolder: inst.MissionFolder, ExtraJSON: scfg.ExtraJson,
+	}.Render()
+	if err != nil {
+		return diag(bootdiag.ServerCfgSyntax, "serverDZ.cfg: %v", err)
+	}
+	beText, err := gamecfg.BattlEye{RConPassword: rconPw, RConPort: int(inst.RconPort), GamePort: int(inst.GamePort)}.Render()
+	if err != nil {
+		return diag(bootdiag.BattlEyeInit, "BEServer_x64.cfg: %v", err)
+	}
+	cmd, err := gamecfg.Launch{
+		Root: root, GamePort: int(inst.GamePort), CPUCount: int(inst.CpuCount), LimitFPS: int(inst.LimitFps),
+		Mods: clientMods, ServerMods: serverMods, ExtraFlags: extra,
+	}.Build()
+	if err != nil {
+		return diag(bootdiag.Unknown, "linha de comando: %v", err)
+	}
+	var affinity uint64
+	if inst.CpuAffinityMask != nil && *inst.CpuAffinityMask != "" {
+		if affinity, err = strconv.ParseUint(strings.TrimPrefix(strings.ToLower(*inst.CpuAffinityMask), "0x"), 16, 64); err != nil {
+			return diag(bootdiag.Unknown, "cpu_affinity_mask %q invalida", *inst.CpuAffinityMask)
+		}
+	}
+
+	beDir := filepath.Join(root, "battleye")
+	for _, d := range []string{filepath.Join(root, "configs"), filepath.Join(root, "profiles"), beDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			return prepared{}, nil, fmt.Errorf("supervisor: criando %s: %w", d, err)
+		}
+	}
+	// §4.6 passo 2: o BattlEye renomeia o cfg para *_active_<hex>.cfg (com a senha) e so o apaga na parada limpa.
+	removeActiveCfgs(beDir)
+	// TODO(F1, §3.6): aplicar ACL restrita (conta de servico + Administrators) em configs/ e battleye/.
+	files := map[string][]byte{
+		filepath.Join(root, "configs", "serverDZ.cfg"): cfgText,
+		filepath.Join(beDir, "BEServer_x64.cfg"):       beText,
+	}
+	if cmd.ParPath != "" {
+		files[cmd.ParPath] = cmd.ParContent
+	}
+	for path, data := range files {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			return prepared{}, nil, fmt.Errorf("supervisor: gravando %s: %w", path, err)
+		}
+	}
+	return prepared{cmd: cmd, affinity: affinity}, nil, nil
+}
+
+func removeActiveCfgs(beDir string) {
+	old, _ := filepath.Glob(filepath.Join(beDir, "BEServer_x64_active_*.cfg"))
+	for _, f := range old {
+		_ = os.Remove(f)
+	}
+}

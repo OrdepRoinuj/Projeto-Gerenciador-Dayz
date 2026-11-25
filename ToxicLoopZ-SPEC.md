@@ -203,7 +203,8 @@ O `ordd` nunca é pai "vinculado" de um processo DayZ. Cada instância é lança
 
 **Windows (F1):**
 
-* Lançar via `CreateProcessW` com `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW`.
+* Lançar via `CreateProcessW` com `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW`. Só o handle do `NUL` é herdado (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), para nenhum outro handle do daemon vazar para a instância.
+* Se o daemon estiver num Job Object que proíbe *breakaway* (`ERROR_ACCESS_DENIED`, comum ao rodar a partir de um terminal ou IDE), o lançamento é repetido sem `CREATE_BREAKAWAY_FROM_JOB` e o daemon registra um aviso: a instância pode cair junto com o Job. Isso é aceitável só em desenvolvimento; o serviço instalado não roda em Job.
 * `stdin`, `stdout` e `stderr` do filho MUST ser redirecionados para `NUL` (ou para arquivo em `profiles/`). MUST NOT ligar pipes do daemon ao filho: se o daemon morrer, o filho pode travar ou receber *broken pipe*.
 * Após o *spawn*, persistir no `ord.db` a tupla `(pid, pid_started_at, pid_executable_path)`, obtida via `GetProcessTimes` e `QueryFullProcessImageNameW`.
 * Ao reiniciar, o daemon reabre cada PID e só retoma o monitoramento se **os três campos** coincidirem. Divergência = PID reciclado -> instância reconciliada conforme §3.2.1.
@@ -612,6 +613,8 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 
 * A2S a cada `ORD_LIVENESS_INTERVAL_SEC` (padrão `30`).
 * `ORD_LIVENESS_FAILURES` (padrão `4`) falhas consecutivas **e** RCon sem resposta -> instância `frozen` -> encerramento forçado permitido -> reinício se `desired_state = 'running'`.
+
+**Saída limpa não pedida pelo daemon:** se o processo sai e o `.RPT` termina com `Termination successfully completed`, mas o daemon não enviou `#shutdown` (admin no jogo, outro painel, `messages.xml`), a saída **não** conta como crash: status `stopped`, alerta `external_shutdown`, e reinício normal se `desired_state = 'running'`.
 
 **Crash loop:**
 

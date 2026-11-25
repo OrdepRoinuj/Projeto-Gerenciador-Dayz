@@ -7,6 +7,7 @@ package rcontest
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -43,9 +44,23 @@ type Server struct {
 // New inicia o servidor em 127.0.0.1 numa porta livre e registra o encerramento em t.Cleanup.
 func New(t testing.TB, password string) *Server {
 	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	s, err := Listen("127.0.0.1:0", password)
 	if err != nil {
-		t.Fatalf("rcontest: listen: %v", err)
+		t.Fatalf("rcontest: %v", err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+// Listen inicia o servidor em addr (ex.: "127.0.0.1:2410"). Usado fora de testes pelo DayZ falso.
+func Listen(addr, password string) (*Server, error) {
+	ua, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.ListenUDP("udp", ua)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
 	s := &Server{
 		Password: password,
@@ -56,8 +71,7 @@ func New(t testing.TB, password string) *Server {
 	}
 	s.wg.Add(1)
 	go s.loop()
-	t.Cleanup(s.Close)
-	return s
+	return s, nil
 }
 
 // Addr devolve host:porta do servidor.
