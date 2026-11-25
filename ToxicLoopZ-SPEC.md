@@ -1,10 +1,10 @@
-# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.0
+# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.2
 
 > **Propósito deste documento:** Fonte de verdade técnica (*Source of Truth*) para planejamento, implementação e auditoria assistida por agentes de IA do **ToxicLoopZ**, um gerenciador local e remoto de múltiplas instâncias de servidores dedicados DayZ (SteamCMD).
 >
 > **Convenção normativa:** As palavras **MUST**, **MUST NOT**, **SHOULD** e **MAY** seguem a RFC 2119. Itens marcados com **⚠ Spike S-n** dependem de validação empírica listada na §11 antes de serem implementados como definitivos.
 >
-> O histórico de mudanças em relação à v1 está no Apêndice A.
+> O histórico de mudanças em relação à v1 está no Apêndice A; as referências externas e restrições de licença estão no Apêndice B.
 
 ---
 
@@ -45,7 +45,7 @@ O **ToxicLoopZ** separa estritamente o **Plano de Controle** (`ord-web` / `ord`)
 
 | Camada | Decisão | Justificativa |
 | :--- | :--- | :--- |
-| Daemon e CLI | **Go (Golang) ≥ 1.23**, monorepo único com dois `main` | Binários estáticos, goroutines para fila do SteamCMD, sockets UDP e *streaming* de logs. |
+| Daemon e CLI | **Go (Golang) >= 1.23**, monorepo único com dois `main` | Binários estáticos, goroutines para fila do SteamCMD, sockets UDP e *streaming* de logs. |
 | Driver SQLite | **`modernc.org/sqlite`** (Go puro, sem cgo) | Preserva o binário estático e a compilação cruzada. `mattn/go-sqlite3` é **proibido** (exige cgo). |
 | Serviço Windows | `golang.org/x/sys/windows/svc` nativo | Wrappers externos (NSSM, WinSW) são **proibidos**: costumam colocar filhos em Job Objects com *kill-on-close*. |
 | Interface Web | **React + TypeScript**, build estático embarcado via `embed.FS` | Mesma origem da API: elimina CORS no caso padrão e permite cookies `SameSite=Strict`. |
@@ -67,9 +67,9 @@ O **ToxicLoopZ** separa estritamente o **Plano de Controle** (`ord-web` / `ord`)
 
 | Fase | Escopo | Fora de escopo |
 | :--- | :--- | :--- |
-| **F1 — MVP Windows** | `ordd` + `ord` em Windows; acesso local via Named Pipe; ciclo de vida, mods, depósito versionado, backups, SteamCMD, RCon, health/liveness, auditoria. | Web, acesso remoto, Linux. |
+| **F1 — MVP Windows** | `ordd` + `ord` em Windows; acesso local via Named Pipe; ciclo de vida, mods, depósito versionado, backups, SteamCMD, RCon, health/liveness, wipes, limpeza, histórico de config, auditoria. | Web, acesso remoto, Editor de Conteúdo, Linux. |
 | **F2 — Controle Remoto e Painel de Operações** | `ord-web` embarcado com a área **Infra & Operações** (§12), API HTTP, JWT/refresh, API keys, MFA, RBAC, túnel/proxy, alertas Discord, jogadores e moderação. | Editor de Conteúdo, Linux. |
-| **F3 — Editor de Conteúdo** | Área **Editor de Conteúdo** do `ord-web` (§13): economia central, anexos, presets, globais, gameplay, clima, loadout de spawn, spawns no mapa, validador com correção automática; ciclo rascunho → validação → publicação. | Linux. |
+| **F3 — Editor de Conteúdo** | Área **Editor de Conteúdo** do `ord-web` (§13): economia central, anexos, presets, globais, gameplay, clima, loadout de spawn, spawns no mapa, validador com correção automática; ciclo rascunho -> validação -> publicação. | Linux. |
 | **F4 — Linux** | Suporte a `DayZServer` Linux com unidades `ord-instance@.service`, symlinks e normalização de *case* (⚠ Spike S-3). | Multi-host. |
 | **F5 — Multi-host** *(futuro)* | Um plano de controle gerenciando vários `ordd`. | — |
 
@@ -84,9 +84,9 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 
 ### 2.4 Bibliotecas, Layout e Skills de Desenvolvimento
 
-**Princípio:** preferir a biblioteca padrão do Go. Dependências externas só entram quando resolvem um problema que a stdlib não cobre bem. A lista abaixo é **fechada**: adicionar uma dependência fora dela exige atualizar esta seção primeiro.
+**Princípio:** preferir a biblioteca padrão do Go. Dependências externas só entram quando resolvem um problema que a stdlib não cobre bem. A lista abaixo é **fechada para o backend e a CLI em Go**: adicionar uma dependência Go fora dela exige atualizar esta seção primeiro. As bibliotecas do frontend `web/` (roteador, tabelas virtualizadas para arquivos `types.xml` grandes, canvas/zoom de mapa da F3) serão fechadas em uma atualização desta seção antes do início da **F2**.
 
-#### Dependências aprovadas
+#### Dependências Go aprovadas
 
 | Finalidade | Biblioteca | Fase | Observações |
 | :--- | :--- | :--- | :--- |
@@ -99,10 +99,10 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 | Queries tipadas | `sqlc` (gerador, não é dependência de runtime) | F1 | SQL escrito à mão em `internal/store/queries/*.sql`; o código Go é gerado. Proibido ORM. |
 | File watching | `github.com/fsnotify/fsnotify` | F1 | Com *polling* de fallback (§3.1). |
 | Agendamento | `github.com/robfig/cron/v3` | F1 | `restart_cron`, `backup_cron`, checagens periódicas. |
-| IDs | `github.com/oklog/ulid/v2` | F1 | `jobs.id`, `backups.id`. |
-| APIs do Windows | `golang.org/x/sys/windows`, `.../windows/svc`, `.../windows/svc/mgr` | F1 | `CreateProcessW`, `GetProcessTimes`, DPAPI (`CryptProtectData`), junctions, Named Pipe, serviço. |
+| IDs | `github.com/oklog/ulid/v2` | F1 | `jobs.id`, `backups.id`, `wipes.id`, `content_revisions.id`, `content_revisions.batch_id`. |
+| APIs do Windows | `golang.org/x/sys/windows`, `.../windows/svc`, `.../windows/svc/mgr` | F1 | `CreateProcessW`, `GetProcessTimes`, `GetProcessMemoryInfo` (`PrivateUsage`), DPAPI (`CryptProtectData`), junctions, Named Pipe, serviço, PE `FileVersion`. |
 | Named Pipe | `github.com/Microsoft/go-winio` | F1 | Listener do pipe `\\.\pipe\ordd` com ACL (security descriptor). |
-| Criptografia | `crypto/aes`, `crypto/cipher` (stdlib) e `golang.org/x/crypto/argon2` | F1 / F2 | AES-256-GCM e Argon2id. |
+| Compressão e criptografia | `compress/gzip`, `archive/zip`, `crypto/aes`, `crypto/cipher` (stdlib) e `golang.org/x/crypto/argon2` | F1 / F2 / F3 | Backups, compressão de `content_revisions`, AES-256-GCM e Argon2id. |
 | WebSocket | `github.com/coder/websocket` | F2 | Console, progresso e telemetria. |
 | Roteamento HTTP | `net/http` (`ServeMux` com padrões do Go 1.22+) | F2 | Sem framework web. |
 | JWT | `github.com/golang-jwt/jwt/v5` | F2 | Só HMAC-SHA256; algoritmo fixado na validação. |
@@ -111,13 +111,14 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 
 #### Implementações próprias (sem biblioteca)
 
-| Componente | Pacote | Motivo |
+| Componente | Pacote | Motivo e requisitos obrigatórios |
 | :--- | :--- | :--- |
-| BattlEye RCon (UDP, CRC32, sequência, keep-alive) | `internal/rcon` | Protocolo pequeno e sem biblioteca Go madura. Testado contra um servidor fake em UDP. Requisitos obrigatórios: (1) **keep-alive**: enviar um pacote de comando vazio a cada ≤ 30 s, porque o servidor derruba silenciosamente sessões ociosas (~45 s); (2) **reconexão transparente** com novo login ao detectar sessão perdida; (3) **remontagem de respostas multi-pacote** (cabeçalho `0x00 <total> <índice>`), necessária em `players` e listas de bans com servidor cheio; (4) responder (ACK) toda mensagem de servidor (`0x02`) recebida, senão o BattlEye a reenvia. |
+| BattlEye RCon (UDP, CRC32, sequência, keep-alive) | `internal/rcon` | Protocolo pequeno e sem biblioteca Go madura. Testado contra um servidor fake em UDP. Requisitos obrigatórios: (1) **keep-alive**: enviar um pacote de comando vazio a cada <= 30 s, porque o servidor derruba silenciosamente sessões ociosas (~45 s); (2) **reconexão transparente** com novo login ao detectar sessão perdida; (3) **remontagem de respostas multi-pacote** (cabeçalho `0x00 <total> <índice>`), necessária em `players` e listas de bans com servidor cheio; (4) responder (ACK) toda mensagem de servidor (`0x02`) recebida, senão o BattlEye a reenvia. |
 | Steam A2S (`A2S_INFO`, `A2S_PLAYER`, `A2S_RULES`, challenge) | `internal/a2s` | Protocolo pequeno; evita dependência pouco mantida. |
-| Parser da saída do SteamCMD (progresso, erros, Steam Guard) | `internal/steamcmd` | Específico do domínio. |
+| Parser da saída do SteamCMD e manifestos `.acf` | `internal/steamcmd` | Específico do domínio (progresso, erros, Steam Guard e leitura de `appworkshop_221100.acf` / `appmanifest_*.acf`). |
 | Gerador de `serverDZ.cfg` e `BEServer_x64.cfg` | `internal/gamecfg` | Formato próprio do DayZ/BattlEye. |
-| Editor de XML com preservação de tokens [F3] | `internal/content/xmlpatch` | `encoding/xml` não faz *round-trip* fiel (perde comentários e formatação); §13.4. |
+| Editor de XML com preservação de tokens [F3] | `internal/content/xmlpatch` | `encoding/xml` não faz *round-trip* fiel (perde comentários, ordem de atributos e formatação); §13.4. |
+| Editor de JSON com preservação de tokens [F3] | `internal/content/jsonpatch` | `encoding/json` embaralha chaves ao usar mapas e reformata espaçamento; preserva ordem de chaves, chaves desconhecidas e indentação (§13.4). |
 
 #### Dependências proibidas
 
@@ -128,28 +129,28 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 ```text
 toxicloopz/
 ├── cmd/
-│   ├── ordd/main.go          # Monta dependências e entrega ao cobra
+│   ├── ordd/main.go             # Monta dependências e entrega ao cobra
 │   └── ord/main.go
 ├── internal/
-│   ├── config/                  # viper → struct tipada + validação (portas, chave mestra)
-│   ├── store/                   # SQLite, migrações (goose), queries (sqlc)
+│   ├── config/                  # viper -> struct tipada + validação (portas, chave mestra)
+│   ├── store/                   # SQLite (DSN pragmas), migrações (goose), queries (sqlc)
 │   │   ├── migrations/*.sql
 │   │   └── queries/*.sql
-│   ├── supervisor/              # Ciclo de vida, readiness, liveness, crash loop
-│   ├── proc/                    # proc_windows.go / proc_linux.go (spawn destacado, tupla do PID)
+│   ├── supervisor/              # Ciclo de vida, reconciliação, readiness, liveness, crash loop, bootdiag
+│   ├── proc/                    # proc_windows.go / proc_linux.go (spawn destacado, tupla do PID, memória)
 │   ├── jobs/                    # Fila do SteamCMD + travas por instância
-│   ├── steamcmd/                # Execução e parser do SteamCMD
+│   ├── steamcmd/                # Execução, parser do SteamCMD e parser ACF
 │   ├── depot/                   # Versões imutáveis, junctions, GC
 │   ├── gamecfg/                 # serverDZ.cfg, BEServer_x64.cfg, linha de comando e -par=
 │   ├── keys/                    # Sincronização de .bikey
-│   ├── rcon/                    # BattlEye RCon
+│   ├── rcon/                    # BattlEye RCon (keep-alive, multi-pacote, ACK)
 │   ├── a2s/                     # Steam Query
 │   ├── logtail/                 # fsnotify + polling
 │   ├── backup/
 │   ├── secrets/                 # AES-GCM, dpapi_windows.go
 │   ├── audit/                   # Append-only + cadeia de hash
 │   ├── netcheck/                # Bind de portas e portas reais por PID
-│   ├── content/                 # [F3] xmlpatch, catálogo, validador, rascunho/publicação
+│   ├── content/                 # [F3] xmlpatch, jsonpatch, catálogo, validador, rascunho/publicação
 │   ├── api/                     # Named Pipe (F1), HTTP/WS (F2)
 │   └── cli/                     # Comandos cobra do ord
 ├── web/                         # [F2] React + TypeScript, build embarcado
@@ -164,7 +165,7 @@ Regras: nada em `pkg/` (o ToxicLoopZ não é biblioteca). Código específico de
 
 #### Ferramentas
 
-* **Go ≥ 1.23**, `go vet`, `golangci-lint` (config em `.golangci.yml`, executado no CI).
+* **Go >= 1.23**, `go vet`, `golangci-lint` (config em `.golangci.yml`, executado no CI).
 * **GoReleaser** para gerar `ordd`/`ord` de Windows e Linux com versão e commit embutidos via `-ldflags`.
 * `govulncheck` no CI.
 
@@ -205,7 +206,7 @@ O `ordd` nunca é pai "vinculado" de um processo DayZ. Cada instância é lança
 * Lançar via `CreateProcessW` com `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW`.
 * `stdin`, `stdout` e `stderr` do filho MUST ser redirecionados para `NUL` (ou para arquivo em `profiles/`). MUST NOT ligar pipes do daemon ao filho: se o daemon morrer, o filho pode travar ou receber *broken pipe*.
 * Após o *spawn*, persistir no `ord.db` a tupla `(pid, pid_started_at, pid_executable_path)`, obtida via `GetProcessTimes` e `QueryFullProcessImageNameW`.
-* Ao reiniciar, o daemon reabre cada PID e só retoma o monitoramento se **os três campos** coincidirem. Divergência = PID reciclado → instância marcada `crashed`.
+* Ao reiniciar, o daemon reabre cada PID e só retoma o monitoramento se **os três campos** coincidirem. Divergência = PID reciclado -> instância reconciliada conforme §3.2.1.
 * Aplicar `SetProcessAffinityMask` com `cpu_affinity_mask` logo após o *spawn*.
 
 **Linux [F4]:**
@@ -221,13 +222,13 @@ O `ordd` nunca é pai "vinculado" de um processo DayZ. Cada instância é lança
 2. **Steam Query Protocol (A2S, UDP):** status, jogadores, mapa e fila. É a base da *liveness probe* (§5.5).
 3. **Tail de arquivos (`fsnotify` + *polling* de fallback):** `*.RPT`, `script_*.log`, `crash_*.log` e `*.ADM` em `profiles/`, transmitidos via WebSocket. É a **única** fonte de console, já que o `stdout` do processo não é capturado.
 
-### 3.2 Ciclo de Vida do Daemon × Ciclo de Vida do Host
+### 3.2 Ciclo de Vida do Daemon e Ciclo de Vida do Host
 
 | Evento | Comportamento obrigatório |
 | :--- | :--- |
 | `ordd` parado/reiniciado/atualizado | Instâncias **continuam rodando**. Jobs `running` na fila são marcados `failed` (`error_message = 'daemon_restart'`) e podem ser reenfileirados. Os estados das instâncias são reconciliados no boot (§3.2.1). |
 | SteamCMD em execução durante a parada do daemon | O processo do SteamCMD é encerrado. O depósito não é afetado, porque downloads acontecem só no cache (§4.3). |
-| Desligamento/reboot do host — Windows | O serviço aceita `SERVICE_ACCEPT_PRESHUTDOWN` e executa o desligamento gracioso **em paralelo** de todas as instâncias `running`, sem os avisos progressivos (envia `say -1`, `#lock` e `#shutdown` direto). Requisitos: (1) `ordd service install` grava `SERVICE_CONFIG_PRESHUTDOWN_INFO` via `ChangeServiceConfig2W` com `ORD_SHUTDOWN_TIMEOUT_SEC + 30 s`, porque o padrão do Windows é curto demais; (2) durante o desligamento o serviço reporta `svc.StopPending` periodicamente (a cada ≤ 5 s), incrementando `CheckPoint` e com `WaitHint` coerente, senão o SCM o considera travado. |
+| Desligamento/reboot do host — Windows | O serviço aceita `SERVICE_ACCEPT_PRESHUTDOWN` e executa o desligamento gracioso **em paralelo** de todas as instâncias `running`, sem os avisos progressivos (envia `say -1`, `#lock` e `#shutdown` direto). Requisitos: (1) `ordd service install` grava `SERVICE_CONFIG_PRESHUTDOWN_INFO` via `ChangeServiceConfig2W` com `ORD_SHUTDOWN_TIMEOUT_SEC + 30 s`, porque o padrão do Windows é curto demais; (2) durante o desligamento o serviço reporta `svc.StopPending` periodicamente (a cada <= 5 s), incrementando `CheckPoint` e com `WaitHint` coerente, senão o SCM o considera travado. |
 | Desligamento/reboot do host — Linux [F4] | Tratado pelo `ExecStop` de cada `ord-instance@.service`. |
 
 #### 3.2.1 Reconciliação no Boot do Daemon
@@ -240,7 +241,7 @@ Antes de aceitar comandos, o daemon reconcilia cada instância. "PID vivo" signi
 | `running` | Não | `crashed`; incrementa `crash_count`; reinicia se `desired_state = 'running'` e `restart_paused = 0`. |
 | `starting` | Sim | Retoma a readiness (§5.5) com o prazo contado a partir de `pid_started_at`. |
 | `starting` | Não | Boot falhou: `crashed` + `crash_count`. |
-| `stopping` | Sim | Retoma o watchdog de shutdown, com prazo a partir do início registrado no job `stop`. Sem job → reenvia `#shutdown`. |
+| `stopping` | Sim | Retoma o watchdog de shutdown, com prazo a partir do início registrado no job `stop`. Sem job -> reenvia `#shutdown`. |
 | `stopping` | Não | `stopped`. |
 | `updating` | Sim | Processo subiu durante o update (boot do passo 7): trata como `starting`. |
 | `updating` | Não | `stopped` + alerta `update_interrupted`. Junctions e configs são regenerados a partir do banco no próximo `start`; o operador reaplica o update. |
@@ -249,14 +250,16 @@ Antes de aceitar comandos, o daemon reconcilia cada instância. "PID vivo" signi
 | `stopped` / `crashed` / `crash_loop` | Sim | PID inesperado vivo: adota como `running` e emite alerta `adopted_process`. |
 | `stopped` / `crashed` / `crash_loop` | Não | Nenhuma ação. |
 
+Antes dessa tabela, o daemon resolve os lotes de publicação de conteúdo presos em `applying` [F3] (§13.3, passo 5), para que nenhuma instância suba com uma publicação pela metade.
+
 ### 3.3 Filas, Travas e Concorrência
 
 Existem **dois tipos de serialização**, que não devem ser confundidos:
 
-1. **Fila global do SteamCMD (`queue = 'steamcmd'`):** FIFO estrita por `jobs.seq`, com **uma única execução por vez** (mutex). Cobre `deploy`, `update_server` e `download_mod`. Impede a corrupção concorrente de `appworkshop_221100.acf` e `appmanifest_*.acf`. A saída (`stdout`/`stderr`) é transmitida em tempo real.
-2. **Trava por instância (`queue = 'instance'`):** no máximo **uma operação de ciclo de vida por instância** ao mesmo tempo (`start`, `stop`, `restart`, `backup`, `restore`, `apply_update`, `wipe`, `wipe_undo`, `cleanup`). Operações em instâncias diferentes rodam em paralelo e **não** aguardam a fila do SteamCMD.
+1. **Fila global do SteamCMD (`queue = 'steamcmd'`):** ordenada por `jobs.priority DESC, jobs.seq ASC`, com **uma única execução por vez** (mutex). Prioridade `1` (**urgente**) é dada a jobs que bloqueiam uma instância **já parada**, como o `update_server` disparado no passo 6 do `apply_update` (§5.3); os demais têm prioridade `0`. Um job urgente passa à frente dos que estão `queued`, mas nunca interrompe o job em execução. Dentro da mesma prioridade, a ordem é FIFO. Cobre `deploy`, `update_server` e `download_mod`. Impede a corrupção concorrente de `appworkshop_221100.acf` e `appmanifest_*.acf`. A saída (`stdout`/`stderr`) é transmitida em tempo real.
+2. **Trava por instância (`queue = 'instance'`):** no máximo **uma operação de ciclo de vida por instância** ao mesmo tempo (`start`, `stop`, `restart`, `backup`, `restore`, `apply_update`, `wipe`, `wipe_undo`, `cleanup`, `content_publish`). Operações em instâncias diferentes rodam em paralelo e **não** aguardam a fila do SteamCMD.
 
-Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_mod`/`update_server` dos quais dependa (`payload_json.depends_on`).
+Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_mod` dos quais dependa (`payload_json.depends_on`).
 
 ### 3.4 Comunicação Segura
 
@@ -304,7 +307,7 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
   2. **Linux [F4]:** `LoadCredential=` do systemd (`$CREDENTIALS_DIRECTORY/master.key`).
   3. `ORD_MASTER_KEY_FILE` (arquivo com ACL restrita a `0600` ou equivalente).
   4. `ORD_MASTER_KEY` (hex). **Permitido apenas com `ORD_ENV=development`.** Em produção o daemon recusa a inicialização (exit `3`).
-* **Rotação:** `ordd secrets rotate-master-key` recifra todos os campos `*_enc` em uma única transação.
+* **Rotação:** `ordd secrets rotate-master-key` recifra todas as colunas `*_enc` das tabelas principais (`instances`, `instance_server_cfg`, `users`) em uma única transação. `config_revisions` não armazena segredos (§4.8), evitando falhas de descriptografia após rotação.
 * **Limite honesto do modelo:** a senha RCon e as senhas do `serverDZ.cfg` precisam existir em **texto puro** nos arquivos lidos pelo DayZ/BattlEye. A cifra no banco protege backups e exportações do `ord.db`, não o host. Por isso o daemon MUST aplicar ACL restrita (conta de serviço + Administrators) nas pastas `battleye/` e `configs/` de cada instância.
 * **Conta de serviço:** o daemon roda como conta virtual `NT SERVICE\ToxicLoopZDaemon` (Windows) ou usuário `ord` sem shell (Linux). MUST NOT rodar como `LocalSystem`/`root`.
 * **Firewall:** regras do Windows Firewall / `nftables` exigem privilégio elevado. São criadas por `ordd firewall sync`, executado de forma elevada pelo operador (ou durante `service install`). O daemon em execução só **verifica** e alerta sobre divergências.
@@ -317,7 +320,7 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 ### 4.1 Estrutura de Diretórios
 
 ```text
-${ORD_DATA_DIR}/                          # Ex: C:\ToxicLoopZ ou /var/lib/toxicloopz
+${ORD_DATA_DIR}/                             # Ex: C:\ToxicLoopZ ou /var/lib/toxicloopz
 ├── bin/
 │   ├── ordd.exe
 │   └── ord.exe
@@ -326,20 +329,22 @@ ${ORD_DATA_DIR}/                          # Ex: C:\ToxicLoopZ ou /var/lib/toxicl
 │   ├── master.key.dpapi                     # Chave mestra protegida por DPAPI (Windows)
 │   └── certs/                               # Certificados TLS / mTLS [F2]
 ├── data/
-│   └── ord.db                            # SQLite WAL
+│   └── ord.db                               # SQLite WAL
 ├── logs/
-│   └── ordd.log                          # Logs estruturados JSON
+│   └── ordd.log                             # Logs estruturados JSON
 ├── steamcmd/
 │   └── steamcmd.exe
 ├── depot/
 │   ├── cache/                               # force_install_dir do SteamCMD para Workshop (descartável)
-│   │   └── steamapps/workshop/content/221100/<id>/
+│   │   └── steamapps/workshop/
+│   │       ├── appworkshop_221100.acf       # Fonte autoritativa do timeupdated efetivamente baixado
+│   │       └── content/221100/<id>/
 │   └── mods/                                # Depósito versionado e IMUTÁVEL (gerenciado só pelo ordd)
 │       ├── 1559212036/
-│       │   ├── 1731004800/                  # versão = time_updated da Steam
+│       │   ├── 1731004800/                  # versão = timeupdated lido do .acf
 │       │   └── 1732400000/
 │       └── local_server_tweaks/
-│           └── sha256-3f9a…/                # versão = hash de conteúdo (mods locais)
+│           └── sha256-3f9a.../              # versão = hash de conteúdo (mods locais)
 └── instances/
     └── inst_chernarus_prod/
         ├── server/                          # Binários dedicados (AppID 223350 ou 1042420)
@@ -348,17 +353,18 @@ ${ORD_DATA_DIR}/                          # Ex: C:\ToxicLoopZ ou /var/lib/toxicl
         │   ├── keys/                        # Gerenciada 100% pelo ordd
         │   ├── mpmissions/
         │   │   ├── dayzOffline.chernarusplus/   # Template vanilla: o validate pode sobrescrever
-        │   │   └── ord.chernarusplus/        # Missão da instância (clonada do template)
+        │   │   └── ord.chernarusplus/           # Missão da instância (clonada do template)
         │   │       └── storage_1/               # Persistência (storage_<instanceId>)
-        │   ├── @1559212036  →  <DATA_DIR>\depot\mods\1559212036\1732400000   (Junction, caminho ABSOLUTO)
-        │   └── @local_server_tweaks → <DATA_DIR>\depot\mods\local_server_tweaks\sha256-3f9a…
+        │   ├── @1559212036 -> <DATA_DIR>\depot\mods\1559212036\1732400000   (Junction, caminho ABSOLUTO)
+        │   └── @local_server_tweaks -> <DATA_DIR>\depot\mods\local_server_tweaks\sha256-3f9a...
         ├── profiles/                        # .RPT, .ADM, script_*.log e configs JSON de mods
-        ├── battleye/                        # -BEpath: BEServer_x64.dll (copiado) + BEServer_x64.cfg (gerado)
+        ├── battleye/                        # -BEpath: BEServer_x64.dll (sincronizado) + BEServer_x64.cfg (gerado)
         ├── configs/
         │   ├── serverDZ.cfg                 # Gerado a partir do banco
         │   └── launch_params.txt            # Só flags auxiliares, via -par= (ver §4.5)
         ├── keys_extra/                      # .bikey adicionais mantidos manualmente pelo admin
-        └── backups/
+        ├── backups/                         # Snapshots .zip com manifest.json (§5.7)
+        └── wipes/                           # Persistência movida em wipes reversíveis (§5.8)
 ```
 
 **Regras de links:**
@@ -369,26 +375,26 @@ ${ORD_DATA_DIR}/                          # Ex: C:\ToxicLoopZ ou /var/lib/toxicl
 
 ### 4.2 Alocação Determinística de Portas
 
-Cada instância recebe um `port_slot` inteiro (0, 1, 2, …), único e atômico no banco. As portas são **derivadas** do slot:
+Cada instância recebe um `port_slot` inteiro (0, 1, 2, ...), único e atômico no banco. As portas são **derivadas** do slot:
 
 ```text
-game_port  = ORD_PORT_BASE_GAME  + slot × ORD_PORT_STRIDE_GAME     (padrão 2302 + slot×100)
-query_port = ORD_PORT_BASE_QUERY + slot × ORD_PORT_STRIDE_QUERY    (padrão 27016 + slot×10)
-rcon_port  = game_port + ORD_PORT_RCON_OFFSET                         (padrão +8)
+game_port  = ORD_PORT_BASE_GAME  + slot * ORD_PORT_STRIDE_GAME     (padrão 2302 + slot*100)
+query_port = ORD_PORT_BASE_QUERY + slot * ORD_PORT_STRIDE_QUERY    (padrão 27016 + slot*10)
+rcon_port  = game_port + ORD_PORT_RCON_OFFSET                      (padrão +8)
 ```
 
 | Slot | Game Port (`-port`) | Faixa reservada do motor | Steam Query (`steamQueryPort`) | BattlEye RCon (`RConPort`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **0** | `2302` | `2302–2306` | `27016` | `2310` |
-| **1** | `2402` | `2402–2406` | `27026` | `2410` |
-| **2** | `2502` | `2502–2506` | `27036` | `2510` |
+| **0** | `2302` | `2302-2306` | `27016` | `2310` |
+| **1** | `2402` | `2402-2406` | `27026` | `2410` |
+| **2** | `2502` | `2502-2506` | `27036` | `2510` |
 
-* **Faixa reservada do motor:** `game_port … game_port + 4`. **Observado empiricamente** (v2.4, `Get-NetUDPEndpoint` em servidor real): o motor abre `P` e `P+2` (2302, 2304). A porta 2306 vista na medição era o RCon do teste (`RConPort 2306`), e não uma porta do motor. `P+1`, `P+3` e `P+4` continuam reservadas como margem, para que nenhuma outra porta do ToxicLoopZ caia entre elas. O RCon (`+8`) fica fora da faixa.
+* **Faixa reservada do motor:** `game_port ... game_port + 4`. **Observado empiricamente** (v2.4, `Get-NetUDPEndpoint` em servidor real): o motor abre `P` e `P+2` (2302, 2304). A porta 2306 vista na medição era o RCon do teste (`RConPort 2306`), e não uma porta do motor. `P+1`, `P+3` e `P+4` continuam reservadas como margem, para que nenhuma outra porta do ToxicLoopZ caia entre elas. O RCon (`+8`) fica fora da faixa.
 * **Porta `8766/UDP`:** citada por fontes de hospedagem, mas **não foi aberta** pelo DayZ atual. O ToxicLoopZ não a aloca nem cria regra de firewall para ela.
 * **Bind:** o servidor escuta em `0.0.0.0` (todas as interfaces).
 * **Verificação empírica contínua:** após cada boot bem-sucedido, o daemon lista as portas UDP abertas pelo PID da instância (`GetExtendedUdpTable` no Windows, `/proc/net/udp` + inode do processo no Linux) e registra em log. Qualquer porta fora de `{faixa reservada, query_port, rcon_port}` gera o alerta `unexpected_port`. O socket do RCon pertence ao próprio processo do DayZ (o BattlEye roda dentro dele). Se `rcon_port` aparecer em qualquer endereço diferente de `127.0.0.1` (ex.: `0.0.0.0`), o daemon emite o alerta **crítico** `rcon_exposed`. Isso confirma ou corrige a faixa reservada em produção, sem depender de documentação de terceiros.
 * **Validação na configuração:** o daemon MUST recusar a inicialização (exit `3`) se as fórmulas produzirem sobreposição entre quaisquer portas de quaisquer slots até `ORD_PORT_MAX_SLOTS` (game reservada, query e RCon de todos os slots, entre si).
-* **Validação no boot:** antes de iniciar, testar *bind* UDP em todas as portas do slot. Porta ocupada → exit `6` / status `stopped` com erro e diagnóstico `port_in_use` (§5.5.1), **nomeando o processo dono** da porta (PID e executável, via `GetExtendedUdpTable` no Windows). O `doctor` faz a mesma checagem para todas as instâncias paradas.
+* **Validação no boot:** antes de iniciar, testar *bind* UDP em todas as portas do slot. Porta ocupada -> exit `6` / status `stopped` com erro e diagnóstico `port_in_use` (§5.5.1), **nomeando o processo dono** da porta (PID e executável, via `GetExtendedUdpTable` no Windows). O `doctor` faz a mesma checagem para todas as instâncias paradas.
 * **Onde cada porta é configurada:** `game_port` via `-port=`; `query_port` via `steamQueryPort` no `serverDZ.cfg`; `rcon_port` via `RConPort` no `BEServer_x64.cfg`.
 * **Política de rede:** só as portas efetivamente usadas ficam públicas: `P`, `P+2` e a porta de Query (`steamQueryPort`, sem deslocamento). As regras são criadas por `ordd firewall sync`. `P+1`, `P+3` e `P+4` ficam reservadas, mas fechadas. RCon MUST ficar em `127.0.0.1` (`RConIP 127.0.0.1`).
 * **Regras criadas por `ordd firewall sync` (Windows), por instância:**
@@ -406,7 +412,7 @@ O depósito resolve dois problemas: mods compartilhados entre instâncias rodand
 2. Concluído o download, o daemon lê o `timeupdated` **efetivamente gravado** pelo SteamCMD para aquele item em `depot/cache/steamapps/workshop/appworkshop_221100.acf`. **Esse valor, e não o retornado antes pela Steam Web API, é a versão.** Isso evita a corrida em que a API devolve `T1`, o autor publica `T2` e o SteamCMD baixa `T2`. Se a versão lida já existir em `mod_versions`, o download é descartado (idempotente).
 3. O daemon **copia** o conteúdo para `depot/mods/<id>/<timeupdated>.tmp/`, calcula `content_hash` e o tamanho, indexa os `.bikey` e faz `rename` atômico para `depot/mods/<id>/<timeupdated>/`.
    * Hardlinks a partir do cache são **proibidos**: o SteamCMD pode reescrever arquivos no lugar em downloads futuros (⚠ Spike S-5).
-4. Registra a linha em `mod_versions` com `status = 'ready'`.
+4. Registra a linha em `mod_versions` com `status = 'ready'` e atualiza `mods.remote_updated_at = max(remote_updated_at, timeupdated * 1000)`.
 
 **Normalização de *case* (Linux) [F4]:** o servidor DayZ Linux exige nomes de pastas e arquivos de mods em **minúsculas**. Ao publicar uma versão no depot em host Linux, o daemon renomeia a árvore para minúsculas (pastas, `.pbo`, `.bisign`, `keys/`) e falha a publicação (`case_collision`) se dois nomes colidirem após a conversão. Em Windows nada é renomeado.
 
@@ -434,7 +440,7 @@ O depósito resolve dois problemas: mods compartilhados entre instâncias rodand
 ### 4.4 Missão da Instância
 
 * Na criação, o daemon clona `server/mpmissions/<mission_template>/` (ex.: `dayzOffline.chernarusplus`) para `server/mpmissions/ord.<mapa>/` e grava esse nome em `instances.mission_folder`.
-* O `serverDZ.cfg` aponta `template = "ord.<mapa>";`. O `app_update … validate` só restaura arquivos de pastas vanilla, e a missão da instância fica intocada.
+* O `serverDZ.cfg` aponta `template = "ord.<mapa>";`. O `app_update ... validate` só restaura arquivos de pastas vanilla, e a missão da instância fica intocada.
 * O daemon grava o hash dos arquivos do template no momento do clone. Após `app_update`, se o template vanilla mudou, emite o alerta `mission_template_changed` com a lista de arquivos alterados (ex.: `types.xml`). **Não há merge automático.**
 * Persistência: `server/mpmissions/<mission_folder>/storage_<instanceId>/`, com `instanceId` vindo de `instance_server_cfg.instance_id_cfg` (padrão `1`).
 * `ordd doctor` SHOULD alertar quando `db/messages.xml` da missão contém entradas de shutdown/restart que concorrem com o agendamento do ToxicLoopZ.
@@ -446,7 +452,7 @@ O depósito resolve dois problemas: mods compartilhados entre instâncias rodand
 | Classe | Onde vai | Parâmetros |
 | :--- | :--- | :--- |
 | **Estruturais** (rede, caminhos, mods, recursos nativos) | **Linha de comando principal** (argv do `CreateProcessW`) | `-config=`, `-port=`, `-profiles=`, `-BEpath=`, `-mod=`, `-serverMod=`, `-cpuCount=`, `-limitFPS=` |
-| **Flags auxiliares** (logging e diagnóstico, sem valor de caminho/rede) | `configs/launch_params.txt`, referenciado por `-par=` | `-adminLog`, `-netLog`, `-freezeCheck`, `-doLogs` e demais itens de `extra_cli_flags_json` |
+| **Flags auxiliares** (logging e diagnóstico, sem valor de caminho/rede) | `configs/launch_params.txt`, referenciado por `-par=` | `-doLogs`, `-adminLog`, `-netLog`, `-freezeCheck` e demais itens de `extra_cli_flags_json` |
 
 Linha de comando gerada (ordem fixa; caminhos absolutos entre aspas):
 
@@ -466,7 +472,7 @@ Conteúdo de `configs/launch_params.txt` (um argumento por linha):
 Regras:
 
 * Argumentos `-mod=`/`-serverMod=` vazios são omitidos. Se `extra_cli_flags_json` estiver vazio, `-par=` também é omitido.
-* **Validação de `extra_cli_flags_json`:** o daemon MUST rejeitar (exit `2`) qualquer flag cujo nome pertença à classe estrutural ou que contenha `=` com caminho ou porta. Parâmetros estruturais só podem ser definidos pelos campos próprios da instância.
+* **Validação de `extra_cli_flags_json`:** o daemon MUST rejeitar (exit `2`) qualquer flag cujo nome pertença à classe estrutural (comparação *case-insensitive*) ou que contenha `=` com caminho ou porta. Parâmetros estruturais só podem ser definidos pelos campos próprios da instância.
 * **Limite de linha de comando:** como `-mod=` volta para a argv, o daemon MUST validar o tamanho total contra o limite de 32 767 caracteres do `CreateProcessW` (exit `6` com erro explícito se excedido). Com nomes curtos `@<workshop_id>` (~12 caracteres por mod), o limite só é atingido com milhares de mods.
 * O working directory do processo é `<root>\server`.
 
@@ -505,7 +511,7 @@ A pasta `server/keys/` é **totalmente gerenciada** pelo daemon. Em todo boot ou
 1. Remover todos os arquivos de `server/keys/`, **exceto `dayz.bikey`**.
 2. Para cada mod habilitado com `copy_keys = 1`, copiar os `.bikey` indexados em `mod_versions.bikeys_json` (pastas `Keys/` ou `Key/`, *case-insensitive*) da `active_version`.
 3. Copiar todo o conteúdo de `<root>/keys_extra/`.
-4. **Colisão:** dois arquivos com o mesmo nome e hashes diferentes → abortar o boot com erro `bikey_conflict` listando os mods envolvidos.
+4. **Colisão:** dois arquivos com o mesmo nome e hashes diferentes -> abortar o boot com erro `bikey_conflict` listando os mods envolvidos.
 
 O `serverDZ.cfg` é gerado com `verifySignatures = 2` por padrão.
 
@@ -519,8 +525,11 @@ O `serverDZ.cfg` é gerado com `verifySignatures = 2` por padrão.
 
 **Histórico de configuração:**
 
-* Cada mudança de configuração de uma instância grava uma linha em `config_revisions` (§8.1) com um **snapshot JSON completo** da configuração da instância (campos de `instances` que afetam o boot, `instance_server_cfg` e `instance_mods`), o ator e o motivo. Segredos entram apenas na forma cifrada.
-* `ord instance config history <slug>` lista as revisões; `ord instance config diff <slug> <rev> [<rev2>]` mostra o diff linha a linha do `serverDZ.cfg` e da linha de comando **gerados** por cada revisão; `ord instance config restore <slug> <rev>` cria uma **nova** revisão igual à antiga (o histórico nunca é reescrito).
+* Cada mudança de configuração de uma instância grava uma linha em `config_revisions` (§8.1) com um **snapshot JSON completo** da configuração não-sensível da instância (campos de `instances` que afetam o boot, `instance_server_cfg` e `instance_mods`), o ator e o motivo.
+* **Segredos fora do histórico:** `config_revisions.snapshot_json` MUST NOT armazenar `rcon_password_enc`, `password_enc` ou `admin_password_enc` nem qualquer valor **derivado** das senhas (hash, hash truncado, HMAC): senhas de servidor DayZ costumam ser curtas e um derivado delas é quebrável por força bruta. O snapshot guarda apenas `has_password` e os **contadores de versão** `rcon_password_ver`, `password_ver` e `admin_password_ver` (§8.1), incrementados pelo daemon a cada troca da senha correspondente; o diff mostra "senha alterada" quando o contador muda. Assim, `ordd secrets rotate-master-key` não invalida revisões antigas e `config restore` preserva sempre as senhas atuais da instância.
+* **Limite do `config restore` com senhas:** como as senhas atuais são sempre preservadas, restaurar uma revisão em que o servidor não tinha senha de entrada **não** remove a senha atual. Para isso o operador usa `ord instance config set <slug> password=` explicitamente; o `config restore` avisa quando `has_password` da revisão difere do estado atual.
+* **Comandos:** `ord instance config history <slug>` lista as revisões; `ord instance config diff <slug> <rev> [<rev2>]` mostra o diff linha a linha do `serverDZ.cfg` (com senhas mascaradas) e da linha de comando **gerados** por cada revisão; `ord instance config restore <slug> <rev>` cria uma **nova** revisão igual à antiga (o histórico nunca é reescrito).
+* **Interação de `config restore` com o depósito (`depot gc`):** se a revisão restaurada referenciar um mod Steam removido ou uma `pinned_version` já coletada pelo `depot gc`, o daemon recria o vínculo com `active_version = NULL` e `pinned_version = NULL`, re-enfileira `download_mod` e emite aviso explícito. Se referenciar um mod `source = 'local'` que não exista mais no depósito, o `config restore` MUST falhar com exit `9` listando o mod ausente.
 * Retenção: últimas `ORD_CONFIG_HISTORY_MAX` (padrão `100`) revisões por instância.
 
 ---
@@ -530,13 +539,13 @@ O `serverDZ.cfg` é gerado com `verifySignatures = 2` por padrão.
 ### 5.1 Detecção de Atualizações
 
 * **Mods:** um *scheduler* (padrão a cada `15m`) envia uma única requisição `POST` em lote para `https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/` com todos os `workshop_id` de `source = 'steam'` vinculados a alguma instância. Não exige API key.
-  * `result != 1` ou item oculto/removido → `mods.remote_status = 'removed' | 'private' | 'error'` e alerta. A versão local continua utilizável.
-  * `time_updated` (segundos) é convertido para ms na borda (`× 1000`) e gravado em `mods.remote_updated_at`. Se for maior que a versão `ready` mais recente (também convertida para ms na comparação) → enfileira `download_mod`. A versão final é definida pelo `.acf` após o download (§4.3), nunca por este valor.
+  * `result != 1` ou item oculto/removido -> `mods.remote_status = 'removed' | 'private' | 'error'` e alerta. A versão local continua utilizável.
+  * `time_updated` (segundos) é convertido para ms na borda (`* 1000`) e gravado em `mods.remote_updated_at`. Se for maior que a versão `ready` mais recente (também convertida para ms na comparação) -> enfileira `download_mod`. A versão final é definida pelo `.acf` após o download (§4.3), nunca por este valor.
 * **Servidor:** cronjob (padrão `30m`) executa `steamcmd +login anonymous +app_info_update 1 +app_info_print <app_id> +quit` e lê o `buildid` do branch configurado.
   * **`+app_info_update 1` é obrigatório.** Sem ele o SteamCMD devolve dados em cache e a detecção nunca dispara.
   * Compara com `appmanifest_<app_id>.acf` de cada instância.
 * **Branches suportados:** `stable` (AppID `223350`) e `experimental` (AppID `1042420`), por instância. Não é possível manter uma instância `stable` em build antigo de forma útil: o cliente do jogo atualiza automaticamente e um servidor desatualizado recusa conexões.
-* **Retentativas do SteamCMD:** falhas transitórias (incluindo `Timeout downloading item`) são repetidas até `ORD_STEAMCMD_RETRIES` vezes com backoff exponencial (30 s, 60 s, 120 s…). Esgotadas → job `failed` + alerta + exit `7` na CLI.
+* **Retentativas do SteamCMD:** falhas transitórias (incluindo `Timeout downloading item`) são repetidas até `ORD_STEAMCMD_RETRIES` vezes com backoff exponencial (30 s, 60 s, 120 s...). Esgotadas -> job `failed` + alerta + exit `7` na CLI.
 * **Autenticação Workshop:** o download de `221100` exige conta Steam proprietária do DayZ. O daemon reutiliza a sessão em cache do SteamCMD. Se o token expirar, o job fica `failed` com `error_message = 'steam_guard_required'` até o operador executar `ord steam auth` (ou o fluxo equivalente no `ord-web` [F2]).
 
 ### 5.2 Política de Rollout
@@ -555,25 +564,26 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 
 1. **Pré-condições:** todas as versões de mods necessárias já baixadas e publicadas (`mod_versions.status = 'ready'`). O servidor continua online durante os downloads de mods. Updates do **servidor** não têm pré-download na F1: o delta é aplicado diretamente em `server/` no passo 6, com a instância parada (downtime curto, proporcional ao tamanho do patch).
    * *Evolução futura (fora da F1):* cache compartilhado `depot/server/<app_id>/` atualizado online e sincronizado para `instances/<slug>/server/` no passo 6. Compensa a partir de 3+ instâncias no mesmo branch.
-2. **Avisos progressivos (RCon):** `say -1 <mensagem>` em cada minuto de `shutdown_warn_mins` (ex.: `[10, 5, 1]`). Aos 60 s, envia `#lock`.
+2. **Avisos progressivos (RCon):** `say -1 <mensagem>` em cada minuto de `shutdown_warn_mins_json` (ex.: `[10, 5, 1]`). Aos 60 s, envia `#lock`.
 3. **Kick opcional:** se `kick_before_shutdown = 1`, nos últimos 10 s executa `#kick` nos jogadores restantes. Desligado por padrão: o `#shutdown` já serializa os jogadores.
 4. **Encerramento gracioso com watchdog:** envia `#shutdown`, monitora o PID e espera até `ORD_SHUTDOWN_TIMEOUT_SEC` (padrão `90s`).
-   * Processo encerrou → segue.
-   * Timeout → encerramento forçado **somente** se o RCon aceitou `#shutdown` ou se a instância já estava classificada `frozen` (§5.5). Emite alerta `anomalous_shutdown`.
-   * RCon indisponível com processo saudável → **abortar** o `apply_update`, manter a instância rodando e alertar (`rcon_unavailable`). Ver §5.6 para parada manual.
+   * Processo encerrou -> segue.
+   * Timeout -> encerramento forçado **somente** se o RCon aceitou `#shutdown` ou se a instância já estava classificada `frozen` (§5.5). Emite alerta `anomalous_shutdown`.
+   * RCon indisponível com processo saudável -> **abortar** o `apply_update`, manter a instância rodando e alertar (`rcon_unavailable`). Ver §5.6 para parada manual.
 5. **Snapshot:** se `backup_before_upd = 1`, cria backup `pre_update` consistente (§5.7).
 6. **Aplicação** (instância parada):
-   * Se houver update de servidor: `app_update <app_id> validate` em `server/`, na fila do SteamCMD. Depois, sincronizar `BEServer_x64.dll` pela regra de versão da §4.6 e verificar mudanças no template de missão (§4.4).
+   * Se houver update de servidor: `app_update <app_id> validate` em `server/`, na fila do SteamCMD com **prioridade urgente** (`priority = 1`, §3.3), já que a instância está parada esperando. Depois, sincronizar `BEServer_x64.dll` pela regra de versão da §4.6 e verificar mudanças no template de missão (§4.4).
    * Atualizar `instance_mods.active_version` e recriar as junctions.
    * Sincronizar `.bikey` (§4.7).
+   * Se houver rascunho de conteúdo em `pending_publish` [F3], aplicá-lo conforme a política da §13.3 antes de gerar configs.
    * Regerar `serverDZ.cfg`, `BEServer_x64.cfg` e `launch_params.txt`.
-7. **Boot + health check** (§5.5). Falha de boot após update → status `crashed`, alerta com o trecho relevante do `.RPT`. **Não há rollback automático de versão** na F1. O operador pode fixar a versão anterior com `ord mod pin`.
+7. **Boot + health check** (§5.5). Falha de boot após update -> status `crashed`, alerta com o trecho relevante do `.RPT`. **Não há rollback automático de versão** na F1. O operador pode fixar a versão anterior com `ord mod pin`.
 
 ### 5.4 Deploy de Nova Instância
 
 1. Validar slug (`^[a-z0-9_]{3,40}$`), nome, mapa/template e branch.
 2. Em transação SQLite: reservar o menor `port_slot` livre, derivar as portas e inserir `instances` + `instance_server_cfg`.
-3. Provisionar a árvore (`server/`, `profiles/`, `battleye/`, `configs/`, `keys_extra/`, `backups/`) e aplicar as ACLs (§3.6).
+3. Provisionar a árvore (`server/`, `profiles/`, `battleye/`, `configs/`, `keys_extra/`, `backups/`, `wipes/`) e aplicar as ACLs (§3.6).
 4. Enfileirar `deploy` na fila do SteamCMD (`app_update <app_id> validate` com `force_install_dir <root>/server`).
 5. Clonar a missão (§4.4) e copiar `BEServer_x64.dll` (§4.6).
 6. Gerar senha RCon aleatória (CSPRNG, 24 caracteres alfanuméricos), cifrar no banco e gerar `serverDZ.cfg`, `BEServer_x64.cfg` e `launch_params.txt`.
@@ -583,19 +593,19 @@ Mods com `pinned_version` ou `auto_update = 0` nunca entram no rollout automáti
 
 **Readiness (pós-boot):**
 
-* Durante os primeiros `ORD_RPT_INSPECT_SEC` (padrão `60`), inspecionar `.RPT`, `script_*.log` e `crash_*.log` buscando padrões fatais (`Missing addon`, erros de compilação de script, erro de sintaxe XML). Encontrou → boot falhou.
+* Durante os primeiros `ORD_RPT_INSPECT_SEC` (padrão `60`), inspecionar `.RPT`, `script_*.log` e `crash_*.log` buscando padrões fatais (`Missing addon`, erros de compilação de script, erro de sintaxe XML). Encontrou -> boot falhou.
 * A instância é considerada `running` quando **A2S responde e o handshake RCon é aceito** dentro de `ready_timeout_sec` (padrão `ORD_READY_TIMEOUT_SEC` = `300`; servidores modados com persistência grande podem levar minutos para carregar).
-* Processo encerrou ou timeout → boot falhou.
+* Processo encerrou ou timeout -> boot falhou.
 
 **Liveness (contínua, só em `running`):**
 
 * A2S a cada `ORD_LIVENESS_INTERVAL_SEC` (padrão `30`).
-* `ORD_LIVENESS_FAILURES` (padrão `4`) falhas consecutivas **e** RCon sem resposta → instância `frozen` → encerramento forçado permitido → reinício se `desired_state = 'running'`.
+* `ORD_LIVENESS_FAILURES` (padrão `4`) falhas consecutivas **e** RCon sem resposta -> instância `frozen` -> encerramento forçado permitido -> reinício se `desired_state = 'running'`.
 
 **Crash loop:**
 
 * Toda saída inesperada ou boot falho incrementa `crash_count`. Um período `running` estável de 10 min zera o contador.
-* `crash_count >= ORD_CRASH_LOOP_MAX` → `status = 'crash_loop'`, `restart_paused = 1`, alerta. Só sai do estado com `ord instance start <slug>` manual.
+* `crash_count >= ORD_CRASH_LOOP_MAX` -> `status = 'crash_loop'`, `restart_paused = 1`, alerta. Só sai do estado com `ord instance start <slug>` manual.
 
 #### 5.5.1 Diagnóstico de Falha de Boot
 
@@ -620,13 +630,13 @@ Todo boot falho (readiness não atingida, processo encerrado ou padrão fatal no
 Complementos ao `restart_cron` (por instância, todos desligados por padrão):
 
 * **Adiar com jogadores online** (`restart_when_empty = 1`): um restart **agendado** é adiado enquanto o A2S reportar jogadores, verificando a cada minuto, até `restart_max_defer_min` (padrão `60`). Esgotado o limite, o restart ocorre normalmente com avisos.
-* **Restart por memória** (`mem_restart_mb`): se o *working set* do processo passar do limite por 5 minutos seguidos, agenda um restart com o fluxo normal de avisos (§5.3, passos 2–4) e auditoria `instance.restart` com `reason = 'memory_threshold'`.
+* **Restart por memória** (`mem_restart_mb`): se o consumo privado de memória do processo (`PrivateUsage` via `PROCESS_MEMORY_COUNTERS_EX` no Windows; `RssAnon`/`VmRSS` no Linux [F4], evitando falsos positivos de cache compartilhado de `.pbo` presentes no *Working Set*) ultrapassar o limite por 5 minutos seguidos, agenda um restart com o fluxo normal de avisos (§5.3, passos 2–4) e auditoria `instance.restart` com `reason = 'memory_threshold'`.
 * **Nunca adiados:** rollouts de mods `mod` e de update do servidor (§5.2), que respeitam só `ORD_CLIENT_UPDATE_MAX_DELAY`, e restarts manuais.
 
 ### 5.6 Parada Manual (`instance stop`)
 
-* Caminho padrão: avisos → `#lock` → `#shutdown` → watchdog (igual à §5.3).
-* `--force-after <dur>`: aceito apenas se `dur >= ORD_SHUTDOWN_TIMEOUT_SEC`. Valor menor → exit `2`.
+* Caminho padrão: avisos -> `#lock` -> `#shutdown` -> watchdog (igual à §5.3).
+* `--force-after <dur>`: aceito apenas se `dur >= ORD_SHUTDOWN_TIMEOUT_SEC`. Valor menor -> exit `2`.
 * `--force` (RCon indisponível ou instância `frozen`): exige confirmação interativa (TTY) ou `--yes`, MFA em acesso remoto [F2], e gera auditoria `instance.force_kill`.
 
 ### 5.7 Backups
@@ -652,13 +662,13 @@ Um wipe **nunca apaga** a persistência: ele a **move** para `<root>/wipes/<time
 | Modo | O que é movido | O que fica |
 | :--- | :--- | :--- |
 | `full` | `storage_<instanceId>/` inteiro | Nada: mundo e personagens recomeçam. |
-| `world` | Conteúdo de `storage_<instanceId>/` **exceto** `players.db` | Personagens dos jogadores. |
+| `world` | Conteúdo de `storage_<instanceId>/` **exceto** `players.db*` (`players.db`, `players.db-wal`, `players.db-shm`, `players.db-journal`) | Personagens dos jogadores íntegros (incluindo arquivos auxiliares WAL/journal do SQLite). |
 
 Regras:
 
 * Exige instância parada (exit `9`), confirmação ou `--yes`, e MFA [F2]. Registra a auditoria `instance.wipe` com o modo e o caminho do snapshot.
-* Cria uma linha em `wipes` (§8.1) com o modo, o caminho, o tamanho e `boots_after = 0`. Cada boot bem-sucedido da instância incrementa `boots_after` do wipe mais recente.
-* **Desfazer** (`ord instance wipe-undo <slug>`) só é permitido se a instância estiver parada **e** `boots_after = 0`. Depois que o servidor gerou estado novo, restaurar o snapshot sobrescreveria esse estado, então o comando é recusado (exit `9`) com explicação. O operador ainda pode restaurar manualmente a partir de um backup.
+* Cria uma linha em `wipes` (§8.1) gravando `mode`, `storage_rel_path` (caminho relativo da pasta `storage_<instanceId>` naquele momento), `path`, `size_bytes`, `boots_after = 0` e `undone_at = NULL`. Cada boot bem-sucedido da instância incrementa `boots_after` do wipe mais recente.
+* **Desfazer** (`ord instance wipe-undo <slug>`) só é permitido se: (1) a instância estiver parada, (2) `boots_after = 0` e (3) `undone_at IS NULL`. Restaura o conteúdo exatamente para `storage_rel_path` (validando se `instance_id_cfg` não diverge do alvo) e marca `undone_at`. Depois que o servidor gerou estado novo ou o wipe já foi desfeito, o comando é recusado (exit `9`) com explicação. O operador ainda pode restaurar manualmente a partir de um backup.
 * Retenção: os snapshots de wipe mais antigos que `ORD_WIPE_RETENTION_DAYS` (padrão `30`) são removidos pela limpeza (§5.9), **mantendo sempre o mais recente**.
 
 ### 5.9 Limpeza de Disco
@@ -682,21 +692,21 @@ Padrão **POSIX/GNU (`<binário> <recurso> <ação> [argumentos] [flags]`)**.
 * **Flags globais:**
   * `-c, --config <path>`: caminho do `ord.toml`.
   * `--data-dir <path>`: sobrescreve `ORD_DATA_DIR`.
-  * `--api-url <url>`: endpoint do daemon. Padrão: Named Pipe/Unix Socket local; aceita `https://…` para acesso remoto [F2].
+  * `--api-url <url>`: endpoint do daemon. Padrão: Named Pipe/Unix Socket local; aceita `https://...` para acesso remoto [F2].
   * `--json`, `-q, --quiet`, `--log-level <debug|info|warn|error>`, `--version`, `-h, --help`.
 
 ### 6.2 Subcomandos do Daemon (`ordd`)
 
 ```bash
 ordd run                              # Daemon em primeiro plano (usado pelo SCM/systemd)
-ordd service install                  # Registra o serviço (conta virtual) e cria regras de firewall
+ordd service install                  # Registra o serviço (conta virtual, PRESHUTDOWN) e cria regras de firewall
 ordd service uninstall
 ordd service status
 ordd doctor [--fix]                   # Permissões, SteamCMD, portas (incl. portas reais por PID), WAL, disco, junctions, cadeia de auditoria, messages.xml
 ordd migrate up
 ordd secrets init                     # Gera a chave mestra (DPAPI / arquivo)
-ordd secrets rotate-master-key        # Recifra todos os campos *_enc (MFA em remoto)
-ordd firewall sync                    # Elevado: alinha as regras de firewall às portas do banco
+ordd secrets rotate-master-key        # Recifra todas as colunas *_enc (MFA em remoto)
+ordd firewall sync                    # Elevado: alinha as regras Allow (P, P+2, query) e Block Inbound (RCon) às portas do banco
 ordd auth init-owner                  # [F2] Primeiro Owner + segredo TOTP
 ordd auth create-key --name ci [--instance <slug>] [--scopes ...] [--expires 90d]  # [F2]
 ```
@@ -719,9 +729,9 @@ ord instance config get <slug> [<chave>]
 ord instance config set <slug> <chave>=<valor>    # Grava no banco; vale no próximo boot (§4.8)
 ord instance config history <slug>
 ord instance config diff <slug> <rev> [<rev2>]
-ord instance config restore <slug> <rev>           # Cria nova revisão igual à <rev>
-ord instance wipe <slug> --mode full|world --yes   # Move a persistência para wipes/ (§5.8)
-ord instance wipe-undo <slug> --yes                # Só se nenhum boot ocorreu após o wipe
+ord instance config restore <slug> <rev>          # Cria nova revisão igual à <rev> preservando senhas atuais
+ord instance wipe <slug> --mode full|world --yes  # Move a persistência para wipes/ (§5.8)
+ord instance wipe-undo <slug> --yes               # Só se boots_after = 0 e undone_at IS NULL
 ord instance cleanup <slug> [--logs] [--dumps] [--wipes] [--dry-run]
 
 # Mods
@@ -754,7 +764,7 @@ ord steam queue watch <job_id>
 ord steam queue cancel <job_id>                   # Só jobs 'queued'
 
 # Editor de Conteúdo [F3]: comandos na §13.7
-ord content status|validate|diff|publish|discard|history|revert <slug> …
+ord content status|validate|diff|publish|discard|history|revert <slug> ...
 ```
 
 ### 6.4 Códigos de Saída
@@ -764,13 +774,13 @@ ord content status|validate|diff|publish|discard|history|revert <slug> …
 | `0` | `EXIT_OK` | Sucesso. |
 | `1` | `EXIT_ERROR` | Erro interno ou falha inesperada. |
 | `2` | `EXIT_USAGE` | Flags inválidas, argumentos ausentes ou valor fora do permitido (ex.: `--force-after` abaixo do mínimo). |
-| `3` | `EXIT_CONFIG` | Falha ao carregar configuração, chave mestra ausente/inválida ou fórmulas de porta com sobreposição. |
+| `3` | `EXIT_CONFIG` | Falha ao carregar configuração, chave mestra ausente/inválida, timeouts fora da faixa ou fórmulas de porta com sobreposição. |
 | `4` | `EXIT_DAEMON_UNREACHABLE` | `ordd` offline ou falha de conexão. |
 | `5` | `EXIT_AUTH` | Token expirado, API Key inválida, MFA pendente ou RBAC negado. |
-| `6` | `EXIT_CONFLICT` | Slug duplicado, porta ocupada, instância já em execução, colisão de `.bikey`, linha de comando longa demais. |
+| `6` | `EXIT_CONFLICT` | Slug duplicado, porta ocupada, instância já em execução, colisão de `.bikey`, conflito de `base_sha256`/`draft_rev`, linha de comando longa demais. |
 | `7` | `EXIT_STEAMCMD` | Falha no SteamCMD após retentativas, Steam Guard requerido ou erro na Steam Web API. |
 | `8` | `EXIT_SHUTDOWN_TIMEOUT` | A instância não respondeu ao `#shutdown` dentro do timeout. |
-| `9` | `EXIT_PRECONDITION` | Pré-condição não atendida: instância precisa estar parada, RCon indisponível para parada graciosa, versão de mod inexistente. |
+| `9` | `EXIT_PRECONDITION` | Pré-condição não atendida: instância precisa estar parada, RCon indisponível para parada graciosa, versão/mod local inexistente, wipe já desfeito ou com boots posteriores. |
 
 ---
 
@@ -824,7 +834,7 @@ ord content status|validate|diff|publish|discard|history|revert <slug> …
 | `ORD_CLIENT_UPDATE_MAX_DELAY` | duration | `30m` | Não | Não | Atraso máximo de rollout para mods `mod` e updates do servidor em modo `scheduled`. |
 | `ORD_DEPOT_KEEP_VERSIONS` | int | `2` | Não | Não | Versões mais recentes mantidas por mod mesmo sem referência. |
 | **Watchdog, Saúde e Backups** | | | | | |
-| `ORD_SHUTDOWN_TIMEOUT_SEC` | int | `90` | Não | Não | Espera pelo `#shutdown` gracioso. Faixa válida `30–240`; fora dela → exit `3`, para não travar o desligamento do SO. |
+| `ORD_SHUTDOWN_TIMEOUT_SEC` | int | `90` | Não | Não | Espera pelo `#shutdown` gracioso. Faixa válida `30–240`; fora dela -> exit `3`, para não travar o desligamento do SO. |
 | `ORD_RPT_INSPECT_SEC` | int | `60` | Não | Não | Janela de inspeção de logs após o boot. |
 | `ORD_READY_TIMEOUT_SEC` | int | `300` | Não | Não | Prazo padrão para A2S + RCon responderem após o boot. |
 | `ORD_LIVENESS_INTERVAL_SEC` | int | `30` | Não | Não | Intervalo da probe A2S. |
@@ -834,14 +844,14 @@ ord content status|validate|diff|publish|discard|history|revert <slug> …
 | `ORD_WIPE_RETENTION_DAYS` | int | `30` | Não | Não | Idade máxima dos snapshots de wipe (o mais recente é sempre mantido). |
 | `ORD_LOG_RETENTION_DAYS` | int | `14` | Não | Não | Idade máxima de logs na limpeza (o mais recente de cada tipo é sempre mantido). |
 | `ORD_CONFIG_HISTORY_MAX` | int | `100` | Não | Não | Revisões de configuração mantidas por instância. |
-| `ORD_CONTENT_HISTORY_MAX` | int | `50` | Não | Não | [F3] Revisões de conteúdo mantidas por arquivo. |
+| `ORD_CONTENT_HISTORY_MAX` | int | `50` | Não | Não | [F3] Lotes de publicação (`applied`) mantidos por instância; removidos sempre inteiros (§13.3). |
 | `ORD_CONTENT_MAX_FILE_MB` | int | `50` | Não | Não | [F3] Tamanho máximo de um arquivo de conteúdo editável. |
 | **Observabilidade** | | | | | |
 | `ORD_DISCORD_WEBHOOK_URL` | url | *(vazio)* | Não | **Sim** | Alertas [F2]. |
 | `ORD_LOG_LEVEL` | string | `info` | Não | Não | `debug`, `info`, `warn`, `error`. |
 | `ORD_LOG_FORMAT` | string | `json` | Não | Não | `json` ou `console`. |
 
-> ¹ Em produção, a chave mestra MUST vir de DPAPI (Windows), `LoadCredential` (Linux) ou `ORD_MASTER_KEY_FILE`. Sem nenhuma fonte válida → exit `3`.
+> ¹ Em produção, a chave mestra MUST vir de DPAPI (Windows), `LoadCredential` (Linux) ou `ORD_MASTER_KEY_FILE`. Sem nenhuma fonte válida -> exit `3`.
 >
 > ² Obrigatória apenas quando há mods `source = 'steam'`. A senha da conta Steam **nunca** é armazenada; use `ord steam auth`.
 
@@ -900,127 +910,130 @@ ORD_BACKUP_RETENTION_DEFAULT=15
 -- Instâncias
 -- ============================================================
 CREATE TABLE instances (
-    id                    TEXT PRIMARY KEY,                     -- slug: ^[a-z0-9_]{3,40}$
-    name                  TEXT NOT NULL,
-    status                TEXT NOT NULL DEFAULT 'stopped'
-                          CHECK (status IN ('stopped','starting','running','stopping',
-                                            'updating','crashed','crash_loop','frozen')),
-    desired_state         TEXT NOT NULL DEFAULT 'stopped'
-                          CHECK (desired_state IN ('running','stopped')),
-    restart_paused        INTEGER NOT NULL DEFAULT 0,
-    crash_count           INTEGER NOT NULL DEFAULT 0,
-    config_pending_restart INTEGER NOT NULL DEFAULT 0,          -- §4.8
-    last_boot_failure_json TEXT,                                -- §5.5.1: {code, message, log_lines[], at}
+    id                      TEXT PRIMARY KEY,                     -- slug: ^[a-z0-9_]{3,40}$
+    name                    TEXT NOT NULL,
+    status                  TEXT NOT NULL DEFAULT 'stopped'
+                            CHECK (status IN ('stopped','starting','running','stopping',
+                                              'updating','crashed','crash_loop','frozen')),
+    desired_state           TEXT NOT NULL DEFAULT 'stopped'
+                            CHECK (desired_state IN ('running','stopped')),
+    restart_paused          INTEGER NOT NULL DEFAULT 0,
+    crash_count             INTEGER NOT NULL DEFAULT 0,
+    config_pending_restart  INTEGER NOT NULL DEFAULT 0,           -- §4.8
+    last_boot_failure_json  TEXT,                                 -- §5.5.1: {code, message, log_lines[], at}
 
     -- Identidade do processo (revalidada antes de qualquer sinal ao SO)
-    pid                   INTEGER,
-    pid_started_at        INTEGER,
-    pid_executable_path   TEXT,
+    pid                     INTEGER,
+    pid_started_at          INTEGER,
+    pid_executable_path     TEXT,
 
     -- Servidor
-    server_app_id         INTEGER NOT NULL DEFAULT 223350 CHECK (server_app_id IN (223350, 1042420)),
-    server_build_id       TEXT,
+    server_app_id           INTEGER NOT NULL DEFAULT 223350 CHECK (server_app_id IN (223350, 1042420)),
+    server_build_id         TEXT,
 
     -- Caminhos e missão
-    root_path             TEXT NOT NULL UNIQUE,
-    mission_template      TEXT NOT NULL DEFAULT 'dayzOffline.chernarusplus',
-    mission_folder        TEXT NOT NULL,                        -- ex: 'ord.chernarusplus'
-    mission_template_hash TEXT,
+    root_path               TEXT NOT NULL UNIQUE,
+    mission_template        TEXT NOT NULL DEFAULT 'dayzOffline.chernarusplus',
+    mission_folder          TEXT NOT NULL,                        -- ex: 'ord.chernarusplus'
+    mission_template_hash   TEXT,
 
     -- Rede (derivada de port_slot)
-    port_slot             INTEGER NOT NULL UNIQUE,
-    game_port             INTEGER NOT NULL UNIQUE,
-    query_port            INTEGER NOT NULL UNIQUE,
-    rcon_port             INTEGER NOT NULL UNIQUE,
-    rcon_password_enc     TEXT NOT NULL,
+    port_slot               INTEGER NOT NULL UNIQUE,
+    game_port               INTEGER NOT NULL UNIQUE,
+    query_port              INTEGER NOT NULL UNIQUE,
+    rcon_port               INTEGER NOT NULL UNIQUE,
+    rcon_password_enc       TEXT NOT NULL,
+    rcon_password_ver       INTEGER NOT NULL DEFAULT 1,           -- §4.8: incrementa a cada troca; nunca derivado da senha
 
     -- Recursos
-    cpu_count             INTEGER NOT NULL DEFAULT 4,
-    limit_fps             INTEGER NOT NULL DEFAULT 200,
-    cpu_affinity_mask     TEXT,                                 -- ex: '0x0F'
-    extra_cli_flags_json  TEXT NOT NULL DEFAULT '["-doLogs","-adminLog","-netLog","-freezeCheck"]',
+    cpu_count               INTEGER NOT NULL DEFAULT 4,
+    limit_fps               INTEGER NOT NULL DEFAULT 200,
+    cpu_affinity_mask       TEXT,                                 -- ex: '0x0F'
+    extra_cli_flags_json    TEXT NOT NULL DEFAULT '["-doLogs","-adminLog","-netLog","-freezeCheck"]',
 
     -- Automação
-    auto_update_server    INTEGER NOT NULL DEFAULT 0,
-    auto_update_mods      INTEGER NOT NULL DEFAULT 1,
-    update_mode           TEXT NOT NULL DEFAULT 'scheduled'
-                          CHECK (update_mode IN ('immediate','scheduled','manual')),
-    restart_cron          TEXT DEFAULT '0 */6 * * *',
+    auto_update_server      INTEGER NOT NULL DEFAULT 0,
+    auto_update_mods        INTEGER NOT NULL DEFAULT 1,
+    update_mode             TEXT NOT NULL DEFAULT 'scheduled'
+                            CHECK (update_mode IN ('immediate','scheduled','manual')),
+    restart_cron            TEXT DEFAULT '0 */6 * * *',
     shutdown_warn_mins_json TEXT NOT NULL DEFAULT '[10,5,1]',
-    kick_before_shutdown  INTEGER NOT NULL DEFAULT 0,
-    backup_before_upd     INTEGER NOT NULL DEFAULT 1,
-    backup_retention      INTEGER NOT NULL DEFAULT 15,
-    backup_cron           TEXT,                                 -- NULL = sem backup agendado
-    ready_timeout_sec     INTEGER,                              -- NULL = ORD_READY_TIMEOUT_SEC
-    restart_when_empty    INTEGER NOT NULL DEFAULT 0,           -- §5.5.2
-    restart_max_defer_min INTEGER NOT NULL DEFAULT 60,
-    mem_restart_mb        INTEGER,                              -- NULL = desligado
+    kick_before_shutdown    INTEGER NOT NULL DEFAULT 0,
+    backup_before_upd       INTEGER NOT NULL DEFAULT 1,
+    backup_retention        INTEGER NOT NULL DEFAULT 15,
+    backup_cron             TEXT,                                 -- NULL = sem backup agendado
+    ready_timeout_sec       INTEGER,                              -- NULL = ORD_READY_TIMEOUT_SEC
+    restart_when_empty      INTEGER NOT NULL DEFAULT 0,           -- §5.5.2
+    restart_max_defer_min   INTEGER NOT NULL DEFAULT 60,
+    mem_restart_mb          INTEGER,                              -- NULL = desligado (PrivateUsage / RssAnon)
 
-    created_at            INTEGER NOT NULL,
-    updated_at            INTEGER NOT NULL
+    created_at              INTEGER NOT NULL,
+    updated_at              INTEGER NOT NULL
 );
 
 -- Campos do serverDZ.cfg (gerado a partir desta tabela)
 CREATE TABLE instance_server_cfg (
-    instance_id           TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
-    hostname              TEXT NOT NULL,
-    password_enc          TEXT,                                 -- NULL = servidor sem senha
-    admin_password_enc    TEXT NOT NULL,
-    max_players           INTEGER NOT NULL DEFAULT 60,
-    instance_id_cfg       INTEGER NOT NULL DEFAULT 1,           -- instanceId → storage_<n>
-    verify_signatures     INTEGER NOT NULL DEFAULT 2,
-    disable_3rd_person    INTEGER NOT NULL DEFAULT 0,
-    disable_crosshair     INTEGER NOT NULL DEFAULT 0,
-    server_time           TEXT NOT NULL DEFAULT 'SystemTime',
-    server_time_accel     REAL NOT NULL DEFAULT 1,
-    server_night_accel    REAL NOT NULL DEFAULT 1,
-    extra_json            TEXT NOT NULL DEFAULT '{}'           -- Demais chaves, renderizadas literalmente
+    instance_id             TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
+    hostname                TEXT NOT NULL,
+    password_enc            TEXT,                                 -- NULL = servidor sem senha
+    admin_password_enc      TEXT NOT NULL,
+    password_ver            INTEGER NOT NULL DEFAULT 0,           -- §4.8: 0 = nunca definida
+    admin_password_ver      INTEGER NOT NULL DEFAULT 1,
+    max_players             INTEGER NOT NULL DEFAULT 60,
+    instance_id_cfg         INTEGER NOT NULL DEFAULT 1,           -- instanceId -> storage_<n>
+    verify_signatures       INTEGER NOT NULL DEFAULT 2,
+    disable_3rd_person      INTEGER NOT NULL DEFAULT 0,
+    disable_crosshair       INTEGER NOT NULL DEFAULT 0,
+    server_time             TEXT NOT NULL DEFAULT 'SystemTime',
+    server_time_accel       REAL NOT NULL DEFAULT 1,
+    server_night_accel      REAL NOT NULL DEFAULT 1,
+    extra_json              TEXT NOT NULL DEFAULT '{}'            -- Demais chaves, renderizadas literalmente
 );
 -- Chaves gerenciadas que NÃO podem aparecer em extra_json (comparação case-insensitive):
 --   steamQueryPort, instanceId, maxPlayers, hostname, password, passwordAdmin, verifySignatures,
 --   disable3rdPerson, disableCrosshair, serverTime, serverTimeAcceleration, serverNightTimeAcceleration
 -- Blocos proibidos: "class Missions" (o gerador internal/gamecfg emite o único bloco
 --   class Missions { class DayZ { template = "<mission_folder>"; }; };)
--- extra_json só aceita pares chave → escalar (string, número, booleano); nunca classes/blocos.
+-- extra_json só aceita pares chave -> escalar (string, número, booleano); nunca classes/blocos.
 
 -- ============================================================
 -- Mods e depósito versionado
 -- ============================================================
 CREATE TABLE mods (
-    workshop_id           TEXT PRIMARY KEY,                     -- '1559212036' ou 'local_<slug>'
-    name                  TEXT NOT NULL,
-    source                TEXT NOT NULL DEFAULT 'steam' CHECK (source IN ('steam','local')),
-    local_source_path     TEXT,                                 -- origem do último import (local)
-    remote_updated_at     INTEGER NOT NULL DEFAULT 0,           -- time_updated da Steam × 1000 (epoch ms)
-    remote_status         TEXT NOT NULL DEFAULT 'ok'
-                          CHECK (remote_status IN ('ok','removed','private','error')),
-    last_checked_at       INTEGER,
+    workshop_id             TEXT PRIMARY KEY,                     -- '1559212036' ou 'local_<slug>'
+    name                    TEXT NOT NULL,
+    source                  TEXT NOT NULL DEFAULT 'steam' CHECK (source IN ('steam','local')),
+    local_source_path       TEXT,                                 -- origem do último import (local)
+    remote_updated_at       INTEGER NOT NULL DEFAULT 0,           -- time_updated da Steam * 1000 (epoch ms)
+    remote_status           TEXT NOT NULL DEFAULT 'ok'
+                            CHECK (remote_status IN ('ok','removed','private','error')),
+    last_checked_at         INTEGER,
     CHECK (source = 'steam' OR local_source_path IS NOT NULL),
     CHECK ((source = 'local') = (workshop_id LIKE 'local\_%' ESCAPE '\'))
 );
 
 CREATE TABLE mod_versions (
-    workshop_id           TEXT NOT NULL REFERENCES mods(workshop_id) ON DELETE RESTRICT,
-    version               TEXT NOT NULL,                        -- time_updated (steam) | 'sha256-<hex>' (local)
-    path                  TEXT NOT NULL UNIQUE,
-    size_bytes            INTEGER NOT NULL,
-    content_hash          TEXT NOT NULL,
-    bikeys_json           TEXT NOT NULL DEFAULT '[]',           -- [{"file":"cf.bikey","sha256":"..."}]
-    status                TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready','gc_pending')),
-    installed_at          INTEGER NOT NULL,
+    workshop_id             TEXT NOT NULL REFERENCES mods(workshop_id) ON DELETE RESTRICT,
+    version                 TEXT NOT NULL,                        -- timeupdated do .acf (steam) | 'sha256-<hex>' (local)
+    path                    TEXT NOT NULL UNIQUE,
+    size_bytes              INTEGER NOT NULL,
+    content_hash            TEXT NOT NULL,
+    bikeys_json             TEXT NOT NULL DEFAULT '[]',           -- [{"file":"cf.bikey","sha256":"..."}]
+    status                  TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('ready','gc_pending')),
+    installed_at            INTEGER NOT NULL,
     PRIMARY KEY (workshop_id, version)
 );
 
 CREATE TABLE instance_mods (
-    instance_id           TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
-    workshop_id           TEXT NOT NULL REFERENCES mods(workshop_id) ON DELETE RESTRICT,
-    mod_type              TEXT NOT NULL CHECK (mod_type IN ('mod','servermod')),
-    load_order            INTEGER NOT NULL,
-    enabled               INTEGER NOT NULL DEFAULT 1,
-    copy_keys             INTEGER NOT NULL,                     -- padrão da aplicação: 1 p/ mod, 0 p/ servermod
-    auto_update           INTEGER NOT NULL DEFAULT 1,
-    active_version        TEXT,                                 -- NULL até o primeiro download concluir
-    pinned_version        TEXT,
+    instance_id             TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    workshop_id             TEXT NOT NULL REFERENCES mods(workshop_id) ON DELETE RESTRICT,
+    mod_type                TEXT NOT NULL CHECK (mod_type IN ('mod','servermod')),
+    load_order              INTEGER NOT NULL,
+    enabled                 INTEGER NOT NULL DEFAULT 1,
+    copy_keys               INTEGER NOT NULL,                     -- padrão da aplicação: 1 p/ mod, 0 p/ servermod
+    auto_update             INTEGER NOT NULL DEFAULT 1,
+    active_version          TEXT,                                 -- NULL até o primeiro download concluir
+    pinned_version          TEXT,
     PRIMARY KEY (instance_id, workshop_id),
     UNIQUE (instance_id, mod_type, load_order),
     FOREIGN KEY (workshop_id, active_version) REFERENCES mod_versions(workshop_id, version),
@@ -1031,78 +1044,81 @@ CREATE TABLE instance_mods (
 -- Jobs (fila do SteamCMD + operações por instância)
 -- ============================================================
 CREATE TABLE jobs (
-    seq                   INTEGER PRIMARY KEY AUTOINCREMENT,    -- ordem FIFO
-    id                    TEXT NOT NULL UNIQUE,                 -- ULID exposto na API/CLI
-    queue                 TEXT NOT NULL CHECK (queue IN ('steamcmd','instance')),
-    instance_id           TEXT REFERENCES instances(id) ON DELETE SET NULL,
-    job_type              TEXT NOT NULL CHECK (job_type IN (
-                              'deploy','update_server','download_mod',            -- steamcmd
-                              'apply_update','start','stop','restart',
-                              'backup','restore','wipe','wipe_undo','cleanup')),  -- instance
-    status                TEXT NOT NULL DEFAULT 'queued'
-                          CHECK (status IN ('queued','running','completed','failed','cancelled')),
-    attempt               INTEGER NOT NULL DEFAULT 0,
-    progress_pct          INTEGER,
-    payload_json          TEXT NOT NULL DEFAULT '{}',           -- inclui depends_on: [job_id]
-    error_message         TEXT,
-    requested_by          TEXT NOT NULL,                        -- actor_id ou 'system'
-    created_at            INTEGER NOT NULL,
-    started_at            INTEGER,
-    finished_at           INTEGER,
+    seq                     INTEGER PRIMARY KEY AUTOINCREMENT,    -- ordem FIFO
+    id                      TEXT NOT NULL UNIQUE,                 -- ULID exposto na API/CLI
+    queue                   TEXT NOT NULL CHECK (queue IN ('steamcmd','instance')),
+    instance_id             TEXT REFERENCES instances(id) ON DELETE SET NULL,
+    job_type                TEXT NOT NULL CHECK (job_type IN (
+                                'deploy','update_server','download_mod',             -- steamcmd
+                                'apply_update','start','stop','restart',
+                                'backup','restore','wipe','wipe_undo','cleanup',
+                                'content_publish')),                                 -- instance
+    status                  TEXT NOT NULL DEFAULT 'queued'
+                            CHECK (status IN ('queued','running','completed','failed','cancelled')),
+    priority                INTEGER NOT NULL DEFAULT 0 CHECK (priority IN (0, 1)),  -- 1 = bloqueia instância parada (§3.3)
+    attempt                 INTEGER NOT NULL DEFAULT 0,
+    progress_pct            INTEGER,
+    payload_json            TEXT NOT NULL DEFAULT '{}',           -- inclui depends_on: [job_id]
+    error_message           TEXT,
+    requested_by            TEXT NOT NULL,                        -- actor_id ou 'system'
+    created_at              INTEGER NOT NULL,
+    started_at              INTEGER,
+    finished_at             INTEGER,
     CHECK (
       (queue = 'steamcmd' AND job_type IN ('deploy','update_server','download_mod'))
       OR
-      (queue = 'instance' AND job_type IN ('apply_update','start','stop','restart','backup','restore','wipe','wipe_undo','cleanup')
+      (queue = 'instance' AND job_type IN ('apply_update','start','stop','restart','backup','restore','wipe','wipe_undo','cleanup','content_publish')
        -- instance_id só pode ser NULL em jobs terminais (instância excluída depois: ON DELETE SET NULL)
        AND (instance_id IS NOT NULL OR status IN ('completed','failed','cancelled')))
     )
 );
-CREATE INDEX idx_jobs_queue ON jobs (queue, status, seq);
+CREATE INDEX idx_jobs_queue ON jobs (queue, status, priority DESC, seq);
 CREATE INDEX idx_jobs_instance ON jobs (instance_id, status, seq);
 
 -- ============================================================
 -- Backups
 -- ============================================================
 CREATE TABLE backups (
-    id                    TEXT PRIMARY KEY,                     -- ULID
-    instance_id           TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
-    kind                  TEXT NOT NULL CHECK (kind IN ('pre_update','pre_restore','manual','scheduled')),
-    consistency           TEXT NOT NULL CHECK (consistency IN ('consistent','best_effort')),
-    label                 TEXT,
-    path                  TEXT NOT NULL UNIQUE,
-    size_bytes            INTEGER NOT NULL,
-    sha256                TEXT NOT NULL,
-    manifest_json         TEXT NOT NULL,                        -- build, versões de mods, arquivos
-    created_by            TEXT NOT NULL,
-    created_at            INTEGER NOT NULL
+    id                      TEXT PRIMARY KEY,                     -- ULID
+    instance_id             TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    kind                    TEXT NOT NULL CHECK (kind IN ('pre_update','pre_restore','manual','scheduled')),
+    consistency             TEXT NOT NULL CHECK (consistency IN ('consistent','best_effort')),
+    label                   TEXT,
+    path                    TEXT NOT NULL UNIQUE,
+    size_bytes              INTEGER NOT NULL,
+    sha256                  TEXT NOT NULL,
+    manifest_json           TEXT NOT NULL,                        -- build, versões de mods, arquivos
+    created_by              TEXT NOT NULL,
+    created_at              INTEGER NOT NULL
 );
 
 -- ============================================================
 -- Wipes reversíveis (§5.8)
 -- ============================================================
 CREATE TABLE wipes (
-    id                    TEXT PRIMARY KEY,                     -- ULID
-    instance_id           TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
-    mode                  TEXT NOT NULL CHECK (mode IN ('full','world')),
-    path                  TEXT NOT NULL UNIQUE,                 -- <root>/wipes/<timestamp>/
-    size_bytes            INTEGER NOT NULL,
-    boots_after           INTEGER NOT NULL DEFAULT 0,           -- > 0 bloqueia o wipe-undo
-    undone_at             INTEGER,
-    created_by            TEXT NOT NULL,
-    created_at            INTEGER NOT NULL
+    id                      TEXT PRIMARY KEY,                     -- ULID
+    instance_id             TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    mode                    TEXT NOT NULL CHECK (mode IN ('full','world')),
+    storage_rel_path        TEXT NOT NULL,                        -- ex: 'server/mpmissions/ord.chernarusplus/storage_1'
+    path                    TEXT NOT NULL UNIQUE,                 -- <root>/wipes/<timestamp>/
+    size_bytes              INTEGER NOT NULL,
+    boots_after             INTEGER NOT NULL DEFAULT 0,           -- > 0 bloqueia o wipe-undo
+    undone_at               INTEGER,                              -- NOT NULL bloqueia novo wipe-undo
+    created_by              TEXT NOT NULL,
+    created_at              INTEGER NOT NULL
 );
 
 -- ============================================================
 -- Histórico de configuração (§4.8)
 -- ============================================================
 CREATE TABLE config_revisions (
-    instance_id           TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
-    rev                   INTEGER NOT NULL,                     -- 1, 2, 3… por instância
-    snapshot_json         TEXT NOT NULL,                        -- instances (campos de boot) + instance_server_cfg + instance_mods; segredos só *_enc
-    reason                TEXT,
-    restored_from_rev     INTEGER,
-    created_by            TEXT NOT NULL,
-    created_at            INTEGER NOT NULL,
+    instance_id             TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    rev                     INTEGER NOT NULL,                     -- 1, 2, 3... por instância
+    snapshot_json           TEXT NOT NULL,                        -- instances (campos de boot) + instance_server_cfg + instance_mods; SEM campos *_enc
+    reason                  TEXT,
+    restored_from_rev       INTEGER,
+    created_by              TEXT NOT NULL,
+    created_at              INTEGER NOT NULL,
     PRIMARY KEY (instance_id, rev)
 );
 
@@ -1110,97 +1126,115 @@ CREATE TABLE config_revisions (
 -- Editor de Conteúdo [F3] (§13)
 -- ============================================================
 CREATE TABLE content_drafts (
-    instance_id           TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
-    draft_rev             INTEGER NOT NULL DEFAULT 0,           -- concorrência otimista
-    status                TEXT NOT NULL DEFAULT 'editing'
-                          CHECK (status IN ('editing','pending_publish','conflict')),
-    validation_json       TEXT,                                 -- último resultado do validador
-    updated_by            TEXT,
-    updated_at            INTEGER NOT NULL
+    instance_id             TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
+    draft_rev               INTEGER NOT NULL DEFAULT 0,           -- concorrência otimista
+    status                  TEXT NOT NULL DEFAULT 'editing'
+                            CHECK (status IN ('editing','pending_publish','conflict')),
+    validation_json         TEXT,                                 -- último resultado do validador
+    enable_gameplay_file    INTEGER NOT NULL DEFAULT 0,           -- 1 -> ativa enableCfgGameplayFile=1 na publicação
+    updated_by              TEXT,
+    updated_at              INTEGER NOT NULL
 );
 
 CREATE TABLE content_draft_files (
-    instance_id           TEXT NOT NULL REFERENCES content_drafts(instance_id) ON DELETE CASCADE,
-    rel_path              TEXT NOT NULL,                        -- relativo à pasta da missão; sem '..'
-    base_sha256           TEXT,                                 -- NULL = arquivo novo
-    new_content           BLOB,                                 -- NULL = remoção do arquivo
-    updated_by            TEXT NOT NULL,
-    updated_at            INTEGER NOT NULL,
+    instance_id             TEXT NOT NULL REFERENCES content_drafts(instance_id) ON DELETE CASCADE,
+    rel_path                TEXT NOT NULL,                        -- relativo à pasta da missão; validado (§13.3)
+    base_sha256             TEXT,                                 -- NULL = arquivo novo
+    new_content             BLOB,                                 -- NULL = remoção do arquivo
+    updated_by              TEXT NOT NULL,
+    updated_at              INTEGER NOT NULL,
     PRIMARY KEY (instance_id, rel_path)
 );
 
 CREATE TABLE content_revisions (
-    id                    TEXT PRIMARY KEY,                     -- ULID
-    instance_id           TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
-    rel_path              TEXT NOT NULL,
-    previous_content      BLOB,                                 -- conteúdo antes da publicação (NULL = não existia)
-    published_sha256      TEXT,                                 -- hash após a publicação
-    published_by          TEXT NOT NULL,
-    published_at          INTEGER NOT NULL
+    id                      TEXT PRIMARY KEY,                     -- ULID da revisão do arquivo
+    batch_id                TEXT NOT NULL,                        -- ULID compartilhado por todos os arquivos da mesma publicação
+    instance_id             TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    rel_path                TEXT NOT NULL,
+    content_encoding        TEXT NOT NULL DEFAULT 'gzip' CHECK (content_encoding IN ('gzip','identity')),
+    previous_content        BLOB,                                 -- conteúdo antes da publicação (comprimido gzip; NULL = não existia)
+    published_sha256        TEXT,                                 -- hash do conteúdo não-comprimido após a publicação (NULL = removido)
+    published_by            TEXT NOT NULL,
+    published_at            INTEGER NOT NULL
 );
 CREATE INDEX idx_content_revisions ON content_revisions (instance_id, rel_path, published_at);
+CREATE INDEX idx_content_revisions_batch ON content_revisions (instance_id, batch_id);
+
+-- Diário de publicação (§13.3): gravado ANTES de qualquer arquivo real mudar
+CREATE TABLE content_batches (
+    batch_id                TEXT PRIMARY KEY,                     -- ULID; content_revisions.batch_id aponta para cá
+    instance_id             TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+    status                  TEXT NOT NULL DEFAULT 'applying'
+                            CHECK (status IN ('applying','applied','rolled_back')),
+    trigger                 TEXT NOT NULL CHECK (trigger IN ('manual','restart','boot')),
+    file_count              INTEGER NOT NULL,
+    published_by            TEXT NOT NULL,
+    created_at              INTEGER NOT NULL,
+    finished_at             INTEGER
+);
+CREATE INDEX idx_content_batches_status ON content_batches (status);
 
 -- ============================================================
 -- Identidade e acesso [F2]
 -- ============================================================
 CREATE TABLE users (
-    id                    TEXT PRIMARY KEY,
-    username              TEXT NOT NULL UNIQUE,
-    password_hash         TEXT NOT NULL,                        -- Argon2id (PHC string)
-    totp_secret_enc       TEXT,
-    disabled              INTEGER NOT NULL DEFAULT 0,
-    created_at            INTEGER NOT NULL,
-    last_login_at         INTEGER
+    id                      TEXT PRIMARY KEY,
+    username                TEXT NOT NULL UNIQUE,
+    password_hash           TEXT NOT NULL,                        -- Argon2id (PHC string)
+    totp_secret_enc         TEXT,
+    disabled                INTEGER NOT NULL DEFAULT 0,
+    created_at              INTEGER NOT NULL,
+    last_login_at           INTEGER
 );
 
 CREATE TABLE role_bindings (
-    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id               TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    instance_id           TEXT REFERENCES instances(id) ON DELETE CASCADE,   -- NULL = global
-    role                  TEXT NOT NULL CHECK (role IN ('owner','admin','moderator','viewer'))
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id                 TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id             TEXT REFERENCES instances(id) ON DELETE CASCADE,   -- NULL = global
+    role                    TEXT NOT NULL CHECK (role IN ('owner','admin','moderator','viewer'))
 );
 CREATE UNIQUE INDEX idx_role_bindings_scope ON role_bindings (user_id, IFNULL(instance_id, '*'));
 
 CREATE TABLE api_keys (
-    id                    TEXT PRIMARY KEY,
-    name                  TEXT NOT NULL,
-    key_prefix            TEXT NOT NULL UNIQUE,                 -- parte visível de ord_sk_<prefix>_...
-    key_hash              TEXT NOT NULL,                        -- SHA-256 do segredo
-    role                  TEXT NOT NULL CHECK (role IN ('admin','moderator','viewer')),
-    instance_id           TEXT REFERENCES instances(id) ON DELETE CASCADE,   -- NULL = global
-    created_by            TEXT NOT NULL REFERENCES users(id),
-    created_at            INTEGER NOT NULL,
-    expires_at            INTEGER,
-    revoked_at            INTEGER,
-    last_used_at          INTEGER
+    id                      TEXT PRIMARY KEY,
+    name                    TEXT NOT NULL,
+    key_prefix              TEXT NOT NULL UNIQUE,                 -- parte visível de ord_sk_<prefix>_...
+    key_hash                TEXT NOT NULL,                        -- SHA-256 do segredo
+    role                    TEXT NOT NULL CHECK (role IN ('admin','moderator','viewer')),
+    instance_id             TEXT REFERENCES instances(id) ON DELETE CASCADE,   -- NULL = global
+    created_by              TEXT NOT NULL REFERENCES users(id),
+    created_at              INTEGER NOT NULL,
+    expires_at              INTEGER,
+    revoked_at              INTEGER,
+    last_used_at            INTEGER
 );
 
 CREATE TABLE refresh_tokens (
-    id                    TEXT PRIMARY KEY,
-    family_id             TEXT NOT NULL,                        -- reuso detectado → revoga a família
-    user_id               TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    token_hash            TEXT NOT NULL UNIQUE,
-    created_at            INTEGER NOT NULL,
-    expires_at            INTEGER NOT NULL,
-    revoked_at            INTEGER,
-    replaced_by           TEXT
+    id                      TEXT PRIMARY KEY,
+    family_id               TEXT NOT NULL,                        -- reuso detectado -> revoga a família
+    user_id                 TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash              TEXT NOT NULL UNIQUE,
+    created_at              INTEGER NOT NULL,
+    expires_at              INTEGER NOT NULL,
+    revoked_at              INTEGER,
+    replaced_by             TEXT
 );
 
 -- ============================================================
 -- Auditoria append-only com cadeia de hash
 -- ============================================================
 CREATE TABLE audit_logs (
-    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at            INTEGER NOT NULL,
-    actor_type            TEXT NOT NULL CHECK (actor_type IN ('user','api_key','local_cli','system')),
-    actor_id              TEXT NOT NULL,
-    actor_ip              TEXT NOT NULL,                        -- 'local' para pipe/socket
-    instance_id           TEXT,                                 -- sem FK: o log sobrevive à exclusão da instância
-    action                TEXT NOT NULL,                        -- ex: 'instance.restart', 'mod.reorder', 'rcon.send'
-    result                TEXT NOT NULL CHECK (result IN ('success','failure','denied')),
-    metadata_json         TEXT NOT NULL DEFAULT '{}',           -- NUNCA contém segredos
-    prev_hash             TEXT NOT NULL,                        -- hash da linha anterior ('0'*64 na primeira)
-    hash                  TEXT NOT NULL                         -- SHA-256(prev_hash || JSON canônico dos campos)
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at              INTEGER NOT NULL,
+    actor_type              TEXT NOT NULL CHECK (actor_type IN ('user','api_key','local_cli','system')),
+    actor_id                TEXT NOT NULL,
+    actor_ip                TEXT NOT NULL,                        -- 'local' para pipe/socket
+    instance_id             TEXT,                                 -- sem FK: o log sobrevive à exclusão da instância
+    action                  TEXT NOT NULL,                        -- ex: 'instance.restart', 'mod.reorder', 'rcon.send'
+    result                  TEXT NOT NULL CHECK (result IN ('success','failure','denied')),
+    metadata_json           TEXT NOT NULL DEFAULT '{}',           -- NUNCA contém segredos
+    prev_hash               TEXT NOT NULL,                        -- hash da linha anterior ('0'*64 na primeira)
+    hash                    TEXT NOT NULL                         -- SHA-256(prev_hash || JSON canônico dos campos)
 );
 
 CREATE TRIGGER audit_logs_no_update BEFORE UPDATE ON audit_logs
@@ -1223,6 +1257,8 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
     "desired_state": "running",
     "restart_paused": false,
     "crash_count": 0,
+    "config_pending_restart": false,
+    "last_boot_failure": null,
     "pid": 14820,
     "pid_started_at": 1795462100000,
     "server_app_id": 223350,
@@ -1267,7 +1303,10 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
     "kick_before_shutdown": false,
     "backup_before_update": true,
     "backup_retention_count": 15,
-    "ready_timeout_sec": 300
+    "ready_timeout_sec": 300,
+    "restart_when_empty": false,
+    "restart_max_defer_min": 60,
+    "mem_restart_mb": null
   },
   "mods": [
     {
@@ -1308,16 +1347,16 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
       "enabled": true,
       "copy_keys": false,
       "auto_update": false,
-      "active_version": "sha256-3f9a0c…",
+      "active_version": "sha256-3f9a0c...",
       "pinned_version": null,
-      "latest_version": "sha256-3f9a0c…",
+      "latest_version": "sha256-3f9a0c...",
       "sync_status": "local_managed"
     }
   ]
 }
 ```
 
-**Campos derivados (não persistidos):** `server_branch` (`223350` → `stable`, `1042420` → `experimental`), `paths.storage`, `latest_version`, `sync_status`, `rollout_deadline` e `has_password`.
+**Campos derivados (não persistidos):** `server_branch` (`223350` -> `stable`, `1042420` -> `experimental`), `paths.storage`, `latest_version`, `sync_status`, `rollout_deadline` e `has_password`.
 
 **Valores de `sync_status`:** `up_to_date` · `downloading` · `update_pending` (versão nova pronta, aguardando janela) · `update_available` (modo `manual`, `servermod`) · `client_mismatch_risk` (modo `manual`, `mod`) · `pinned` · `remote_removed` · `local_managed`.
 
@@ -1330,15 +1369,15 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 ### MUST
 
 * Lançar `DayZServer_x64.exe` de forma destacada (§3.1), sem pipes de `stdout`/`stderr` ligados ao daemon, e revalidar a tupla `(pid, pid_started_at, pid_executable_path)` antes de qualquer sinal ao SO.
-* Registrar o serviço Windows com `golang.org/x/sys/windows/svc` e tratar `PRESHUTDOWN` com desligamento gracioso de todas as instâncias.
-* Serializar todas as chamadas ao SteamCMD em uma única fila FIFO (`jobs.seq`) com mutex, e serializar operações de ciclo de vida por instância.
+* Registrar o serviço Windows com `golang.org/x/sys/windows/svc`, configurar `SERVICE_CONFIG_PRESHUTDOWN_INFO` no `service install` e tratar `PRESHUTDOWN` reportando `svc.StopPending` com `CheckPoint`/`WaitHint` enquanto encerra todas as instâncias graciosamente.
+* Serializar todas as chamadas ao SteamCMD em uma única fila FIFO (`jobs.seq`) com mutex, e serializar operações de ciclo de vida por instância (incluindo `content_publish`).
 * Usar `+app_info_update 1` antes de `+app_info_print` em toda checagem de build.
 * Baixar mods apenas em `depot/cache/` e publicá-los em `depot/mods/<id>/<versão>/` por cópia + `rename` atômico. Versões publicadas são imutáveis.
 * Clonar a missão vanilla para `mpmissions/ord.<mapa>/` e apontar o `template` do `serverDZ.cfg` para ela.
 * Sincronizar `BEServer_x64.dll` em `<root>/battleye/` antes de cada boot e após cada `app_update` pela regra de versão da §4.6 (nunca fazer downgrade de uma DLL autoatualizada), gravando sempre `RConIP 127.0.0.1` e um `RConPort` explícito (nunca omitido, nunca igual à porta do jogo).
 * Derivar as portas do `port_slot` e validar a ausência de sobreposição na inicialização do daemon.
 * Passar os parâmetros estruturais (`-config`, `-port`, `-profiles`, `-BEpath`, `-mod`, `-serverMod`, `-cpuCount`, `-limitFPS`) diretamente na linha de comando, usar `-par=` só para flags auxiliares e validar o limite de 32 767 caracteres.
-* Executar `#lock` e `#shutdown` via RCon antes de qualquer backup consistente ou atualização, respeitando `ORD_SHUTDOWN_TIMEOUT_SEC`.
+* Executar `#lock` e `#shutdown` via RCon antes de qualquer backup consistente ou atualização, respeitando `ORD_SHUTDOWN_TIMEOUT_SEC` (`30–240` s).
 * Ignorar mods `source = 'local'` nas consultas à Steam Web API e nos jobs do SteamCMD.
 * Seguir a precedência `CLI > ORD_* > ord.toml > defaults` e mascarar valores sensíveis em logs e no `ordd doctor`.
 * Retornar os exit codes `0`–`9` e separar dados (`stdout`) de logs (`stderr`).
@@ -1348,13 +1387,18 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * Definir a versão de um mod Steam pelo `timeupdated` gravado no `appworkshop_221100.acf` após o download, nunca pelo valor consultado antes na Steam Web API.
 * Reordenar mods em duas fases dentro da transação (`-load_order`, depois `1..N`).
 * Reconciliar o estado de todas as instâncias no boot do daemon conforme a §3.2.1 antes de aceitar comandos.
-* Gravar mudanças de configuração só no banco enquanto a instância roda (`config_pending_restart`) e registrar cada mudança em `config_revisions` (§4.8).
+* Gravar mudanças de configuração só no banco enquanto a instância roda (`config_pending_restart`) e registrar cada mudança em `config_revisions` **sem campos `*_enc` nem valores derivados de senhas**, usando apenas os contadores `*_password_ver` (§4.8).
+* Dar prioridade urgente na fila do SteamCMD aos jobs que bloqueiam uma instância parada (§3.3).
 * Produzir um diagnóstico classificado, com as linhas brutas do log, para todo boot falho (§5.5.1).
-* Executar wipes movendo a persistência para `wipes/` e permitir o desfazer só se nenhum boot ocorreu depois (§5.8).
+* Usar `PrivateUsage` (Windows) / `RssAnon` (Linux) na métrica de `mem_restart_mb` (§5.5.2).
+* Executar wipes movendo a persistência para `wipes/` (preservando `players.db*` no modo `world`), gravar `storage_rel_path` e permitir o desfazer apenas quando `boots_after = 0` e `undone_at IS NULL` (§5.8).
 * [F2] Abrir o `ord-web` em Infra & Operações › Visão geral e oferecer as duas áreas pelo menu hambúrguer abaixo da identidade visual (§12).
-* [F3] Fazer toda edição de conteúdo passar por rascunho → validação → publicação, com checagem de `base_sha256` e revisão antes de cada escrita (§13.3).
-* [F3] Preservar formato (comentários, ordem, espaços) nos arquivos editados e manter o teste de *round-trip* byte a byte (§13.4).
-* Usar apenas as dependências aprovadas na §2.4, seguir o layout do repositório definido lá e carregar a skill de Go correspondente antes de implementar cada módulo.
+* [F3] Fazer toda edição de conteúdo passar por rascunho -> validação -> publicação via fila `instance` (`content_publish`), com `batch_id`, compressão `gzip` em `content_revisions`, checagem de `base_sha256` e escrita com **diário gravado antes** de qualquer arquivo real mudar (`content_batches` em `applying`), rollback em erro e recuperação de lotes `applying` no boot do daemon (§13.3).
+* [F3] Reter revisões de conteúdo **por lote inteiro**, nunca por arquivo (§13.3).
+* [F3] Em conflito de `pending_publish` durante boot automático (`restart_cron`, `apply_update`, crash recovery), marcar o rascunho como `conflict`, emitir alerta e **prosseguir o boot** com os arquivos atuais do disco (§13.3).
+* [F3] Preservar formato (comentários, ordem, espaços) nos arquivos XML (`xmlpatch`) e JSON (`jsonpatch`) editados e manter o teste de *round-trip* byte a byte (§13.4).
+* [F3] Validar `rel_path` proibindo `..`, `\`, caminhos absolutos, letra de drive (`C:`), *Alternate Data Streams* (`:`), nomes de dispositivo reservados, segmentos terminados em ponto/espaço e nomes curtos 8.3; normalizar para minúsculas em hosts Windows; e verificar que o caminho resolvido (`filepath.EvalSymlinks`) permanece estritamente dentro da pasta da missão.
+* Usar apenas as dependências Go aprovadas na §2.4, seguir o layout do repositório definido lá e carregar a skill de Go correspondente antes de implementar cada módulo.
 
 ### MUST NOT
 
@@ -1366,19 +1410,20 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * Nunca remover `dayz.bikey` durante a higienização de `server/keys/`.
 * Nunca incluir mods `servermod` em `-mod=` nem copiar suas `.bikey` sem `copy_keys = 1` explícito.
 * Nunca armazenar ou registrar em log a senha da conta Steam ou o código Steam Guard.
+* Nunca guardar senhas (`*_enc` ou texto puro) dentro de `config_revisions.snapshot_json`.
 * Nunca gravar `RConIP 0.0.0.0` nem retornar segredos (cifrados ou não) na API REST.
 * Nunca aceitar `ORD_MASTER_KEY` via variável de ambiente com `ORD_ENV=production`.
 * Nunca rodar o daemon como `LocalSystem`/`root` nem usar wrappers de serviço de terceiros.
 * Nunca usar `mattn/go-sqlite3` ou qualquer dependência que exija cgo.
 * Nunca escrever em arquivos de uma instância em execução (cfg, missão, persistência, junctions, `keys/`) fora do boot.
-* [F3] Nunca escrever arquivos de conteúdo direto de um editor ou da correção automática; nunca reescrever XML com `encoding/xml`; nunca aceitar `rel_path` com `..`, `\` ou caminho absoluto.
+* [F3] Nunca escrever arquivos de conteúdo direto de um editor ou da correção automática; nunca reescrever XML com `encoding/xml` nem JSON com `encoding/json` sobre mapas; nunca desempacotar `.pbo` ou desbinarizar `config.bin` no Catálogo de Itens; nunca ativar `enableCfgGameplayFile = 1` antes da publicação.
 * Nunca apagar persistência em um wipe; nunca instalar dependências da Oficina sem confirmação do operador.
 * Nunca copiar código, textos ou assets de projetos com licença proprietária usados como referência (Apêndice B).
-* Nunca adicionar dependência fora da lista da §2.4 (em especial ORMs, frameworks web, frameworks de DI, `logrus`/`zap`) sem antes atualizar a spec.
+* Nunca adicionar dependência Go fora da lista da §2.4 (em especial ORMs, frameworks web, frameworks de DI, `logrus`/`zap`) sem antes atualizar a spec.
 
 ---
 
-## 10. Testes de Aceitação Mínimos (F1)
+## 10. Testes de Aceitação Mínimos
 
 | # | Cenário | Resultado esperado |
 | :--- | :--- | :--- |
@@ -1401,16 +1446,23 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 | T-17 | Matar o `ordd` com uma instância em `stopping` e outra em `updating` | No boot, as duas são reconciliadas conforme a §3.2.1, sem estados presos. |
 | T-18 | Reboot do Windows com 3 instâncias e `ORD_SHUTDOWN_TIMEOUT_SEC=120` | SCM aguarda (StopPending com CheckPoint crescente); as 3 saem graciosamente. |
 | T-19 | Remover um mod exigido (`@CF`) e iniciar | Boot falha com diagnóstico `missing_addon` nomeando o addon e as linhas do `.RPT`. |
-| T-20 | `config set` com a instância rodando | Arquivos da instância inalterados; `config_pending_restart = 1`; nova revisão; aplicado no restart seguinte. |
-| T-21 | Wipe `world`, depois `wipe-undo` sem boot | `players.db` preservado no wipe; undo restaura o mundo exatamente. |
+| T-20 | `config set` com a instância rodando | Arquivos da instância inalterados; `config_pending_restart = 1`; nova revisão sem segredos; aplicado no restart seguinte. |
+| T-21 | Wipe `world` com `players.db` e `players.db-wal` presentes, depois `wipe-undo` sem boot | `players.db*` preservados no wipe; undo restaura o mundo exatamente para `storage_rel_path` e marca `undone_at`; um segundo `wipe-undo` é recusado (exit `9`). |
 | T-22 | Wipe, um boot, depois `wipe-undo` | Undo recusado (exit `9`) com explicação. |
 | T-23 | Restart agendado com `restart_when_empty = 1` e 5 jogadores online | Adiado até esvaziar ou até `restart_max_defer_min`; rollout de mod `mod` não é adiado. |
 | T-24 | Porta da instância ocupada por outro programa | Boot recusado com `port_in_use` nomeando PID e executável do dono. |
 | T-25 | [F2] Login no `ord-web` | Abre em Infra & Operações › Visão geral; o menu hambúrguer lista as duas áreas e respeita o papel do usuário. |
-| T-26 | [F3] Abrir e salvar `types.xml` vanilla sem edições | Arquivo publicado byte a byte idêntico ao original. |
-| T-27 | [F3] Editar `nominal` de um item e publicar com a instância rodando | Disco inalterado até o próximo boot; status `pending_publish`; aplicado no boot com nova revisão. |
-| T-28 | [F3] Arquivo alterado em disco por fora depois de iniciado o rascunho | Publicação abortada com conflito e diff de três vias; nenhum arquivo alterado. |
+| T-26 | [F3] Abrir e salvar `types.xml` e `cfggameplay.json` vanilla sem edições | Arquivos publicados byte a byte idênticos aos originais (`xmlpatch` e `jsonpatch`). |
+| T-27 | [F3] Editar `nominal` de um item e publicar com a instância rodando | Disco inalterado até o próximo boot; status `pending_publish`; aplicado no boot com nova revisão (`batch_id` + gzip). |
+| T-28 | [F3] Arquivo alterado em disco por fora depois de iniciado o rascunho | Em publicação manual: abortada com conflito e diff de três vias; em boot automático (`restart_cron`/`apply_update`): rascunho vira `conflict`, emite alerta e a instância sobe normalmente com os arquivos do disco. |
 | T-29 | [F3] Validador encontra `min > nominal` e `usage` desconhecido | Publicação bloqueada; correção automática gera alterações no rascunho, sem escrever em disco. |
+| T-30 | Rotacionar chave mestra (`rotate-master-key`) e executar `config restore` para revisão anterior | Restauração concluída sem erro de descriptografia; senhas RCon e `serverDZ.cfg` atuais permanecem preservadas. |
+| T-31 | [F3] Publicar alteração simultânea em `cfgeconomycore.xml` + `custom_types.xml` e reverter via `--batch <batch_id>` | Ambos os arquivos retornam ao estado anterior no rascunho de forma atômica, sem referências órfãs. |
+| T-32 | [F3] Matar o `ordd` entre o primeiro e o segundo `rename` de um lote de 3 arquivos | No boot do daemon, o lote em `applying` é revertido a partir de `previous_content` (ou concluído, se todos os destinos já batem com `published_sha256`); nenhum `.ord.tmp` sobra; nenhum falso conflito no rascunho. |
+| T-33 | Trocar a senha de entrada duas vezes e listar `config history` | Snapshots contêm só `has_password` e `password_ver` (1 → 2 → 3); nenhum hash ou derivado da senha no `ord.db`. |
+| T-34 | [F3] Editar 60 vezes `types.xml` e 1 vez `cfgeconomycore.xml` no mesmo lote inicial, com `ORD_CONTENT_HISTORY_MAX = 50` | O lote inicial é removido inteiro ou mantido inteiro; `revert --batch` de qualquer lote retido restaura todos os seus arquivos. |
+| T-35 | [F3] Rascunho com `rel_path` `db/CON.xml`, `db/types.xml.` e `db/TYPES~1.XML`; depois `db/Types.xml` e `db/types.xml` | Os três primeiros são recusados; os dois últimos resultam em uma única linha no rascunho (Windows). |
+| T-36 | `apply_update` com update de servidor enquanto dois `download_mod` estão na fila | O `update_server` urgente roda logo após o job em execução, antes dos downloads enfileirados. |
 
 ---
 
@@ -1421,14 +1473,14 @@ Itens que MUST ser validados empiricamente no build atual do DayZ antes de serem
 | ID | Pergunta | Impacto se falhar |
 | :--- | :--- | :--- |
 | ~~**S-1**~~ | ✅ **Resolvido (v2.1):** parâmetros estruturais não são reconhecidos de forma confiável via `-par=`; o arquivo serve só para flags auxiliares. | Estratégia híbrida adotada (§4.5). Pendente apenas confirmar se `-cpuCount`/`-limitFPS` funcionariam no `-par=`; por segurança ficam na argv. |
-| ~~**S-2**~~ | ✅ **Resolvido (v2.4):** o motor abre `P` e `P+2` em `0.0.0.0`; a 2306 da medição era o RCon (`RConPort 2306`). | Faixa `P…P+4` mantida como margem; firewall abre só `P` e `P+2`. |
+| ~~**S-2**~~ | ✅ **Resolvido (v2.4):** o motor abre `P` e `P+2` em `0.0.0.0`; a 2306 da medição era o RCon (`RConPort 2306`). | Faixa `P...P+4` mantida como margem; firewall abre só `P` e `P+2`. |
 | ~~**S-2b**~~ | ✅ **Resolvido (v2.3):** `8766/UDP` não é aberta. | Nenhuma ação. |
 | ~~**S-2c**~~ | ✅ **Resolvido (v2.5):** o `serverDZ.cfg` do teste tinha `steamQueryPort = 27017`. O servidor abre exatamente a porta configurada, sem deslocamento. | Uma porta de query por slot; nenhuma mudança na alocação. |
 | ~~**S-2d**~~ | ✅ **Resolvido (v2.4):** o RCon apareceu sim, como 2306, sob o PID do próprio DayZ. Sem `RConPort` o BattlEye pode escolher porta aleatória; a porta do jogo não é aceita. | `RConPort` sempre explícito (§4.6) e alerta `rcon_exposed` quando o bind não é `127.0.0.1` (§4.2). |
-| **S-8** | O BattlEye do DayZ atual respeita `RConIP 127.0.0.1` (bind só em loopback)? Na medição o RCon estava em `0.0.0.0`, provavelmente porque o teste não tinha `RConIP`. | Se não respeitar, o RCon fica exposto e o firewall MUST bloquear explicitamente `rcon_port` na entrada. |
+| **S-8** | O BattlEye do DayZ atual respeita `RConIP 127.0.0.1` (bind só em loopback)? Na medição o RCon estava em `0.0.0.0`, provavelmente porque o teste não tinha `RConIP`. | Como mitigação preventiva (§4.2), `firewall sync` já aplica Block Inbound em `rcon_port` (todos os perfis) sem afetar loopback. |
 | **S-3** | 🟡 **Parcialmente resolvido (v2.9):** referência externa (Apêndice B) confirma que o servidor Linux exige nomes de pastas e arquivos de mods em minúsculas; normalização especificada na §4.3. Falta confirmar se `keys/`, `profiles/` e a missão também são afetados. | Estender a normalização a outras pastas se necessário [F4]. |
-| **S-4** | O `app_update` atualiza `server/battleye/BEServer_x64.dll` e o BattlEye se autoatualiza em `-BEpath` customizado? | Ajustar a rotina de sincronização da DLL (§4.6). |
-| **S-5** | O SteamCMD reescreve arquivos do Workshop no lugar ou via arquivo temporário + rename? | Confirma (ou relaxa) a proibição de hardlinks cache → depot. |
+| **S-4** | O `app_update` atualiza `server/battleye/BEServer_x64.dll` e o BattlEye se autoatualiza em `-BEpath` customizado? | A regra de `FileVersion` (§4.6) já impede downgrade; o spike confirma o comportamento exato do BattlEye. |
+| **S-5** | O SteamCMD reescreve arquivos do Workshop no lugar ou via arquivo temporário + rename? | Confirma (ou relaxa) a proibição de hardlinks cache -> depot. |
 | **S-6** | Tempo real de readiness (A2S + RCon) em servidores com 15–30 mods e persistência grande | Calibrar `ORD_READY_TIMEOUT_SEC`. |
 
 ---
@@ -1438,18 +1490,18 @@ Itens que MUST ser validados empiricamente no build atual do DayZ antes de serem
 ### 12.1 Estrutura da Tela
 
 ```text
-┌──────────────────────┬──────────────────────────────────────────────┐
-│  [logo DIE]          │  Título da tela          [busca] [ação]      │
-│  TOXICLOOPZ          │                                              │
-│  DIE · DIVISÃO ADM   │  Conteúdo da tela                            │
-│ ──────────────────── │                                              │
-│  [☰] INFRA & OPERAÇÕES ▾                                            │
-│ ──────────────────── │                                              │
-│  itens da área atual │                                              │
-│  …                   │                                              │
-│ ──────────────────── │                                              │
-│  status do ordd      │                                              │
-└──────────────────────┴──────────────────────────────────────────────┘
++----------------------+----------------------------------------------+
+|  [logo DIE]          |  Título da tela          [busca] [ação]      |
+|  TOXICLOOPZ          |                                              |
+|  DIE · DIVISÃO ADM   |  Conteúdo da tela                            |
+| -------------------- |                                              |
+|  [=] INFRA & OPERAÇÕES v                                            |
+| -------------------- |                                              |
+|  itens da área atual |                                              |
+|  ...                 |                                              |
+| -------------------- |                                              |
+|  status do ordd      |                                              |
++----------------------+----------------------------------------------+
 ```
 
 * **Identidade visual** no canto superior esquerdo: logo do DIE, "TOXICLOOPZ" e "DIE · DIVISÃO ADM".
@@ -1481,7 +1533,7 @@ Comportamento:
 
 ### 12.4 Rotas e Estado
 
-* Rotas estáveis para links diretos: `/ops/overview`, `/ops/instances/:slug`, `/ops/mods`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/events`, …, `/content/:slug/publish`.
+* Rotas estáveis para links diretos: `/ops/overview`, `/ops/instances/:slug`, `/ops/mods`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/events`, ..., `/content/:slug/publish`.
 * A preferência de interface (última instância usada no Editor) fica no `localStorage` do navegador; nada de autorização depende dela.
 * Abaixo de 768 px a coluna lateral vira uma barra superior com a identidade e o botão do menu; tabelas largas rolam na horizontal.
 
@@ -1492,10 +1544,10 @@ Comportamento:
 ### 13.1 Princípios
 
 1. **Escopo por instância:** o conteúdo editado é o da missão da instância (`server/mpmissions/<mission_folder>/`, §4.4) e os arquivos que ela registra em `cfgeconomycore.xml`.
-2. **Nunca editar arquivos ao vivo:** toda edição vai para um **rascunho** no banco. Os arquivos só mudam na **publicação**, com a mesma regra da §4.8: instância rodando → publicação adiada para o próximo boot.
+2. **Nunca editar arquivos ao vivo:** toda edição vai para um **rascunho** no banco. Os arquivos só mudam na **publicação**, com a mesma regra da §4.8: instância rodando -> publicação adiada para o próximo boot.
 3. **Preservar o arquivo do autor:** comentários, ordem de elementos e atributos, indentação, codificação e quebras de linha fora dos nós alterados ficam intactos. Uma edição produz o **menor diff possível**.
 4. **Validar antes de publicar:** erros de validação bloqueiam a publicação; avisos não.
-5. **Tudo reversível e auditado:** cada publicação gera uma revisão restaurável e uma entrada `content.publish` na auditoria.
+5. **Tudo reversível e auditado:** cada publicação gera revisões restauráveis (agrupadas por `batch_id`) e uma entrada `content.publish` na auditoria.
 
 ### 13.2 Arquivos Cobertos
 
@@ -1503,10 +1555,10 @@ Comportamento:
 | :--- | :--- | :--- |
 | Loot | `db/types.xml` e todo arquivo de tipo registrado em `cfgeconomycore.xml` | Origem de cada item visível (vanilla, arquivo de mod, arquivo próprio). |
 | Eventos | `db/events.xml`, `cfgeventspawns.xml` | Cruzamento: evento sem ponto de spawn, ponto órfão. |
-| Anexos e cargas | `cfgspawnabletypes.xml` | Mostra a chance real de cada item (chance do slot × peso ÷ soma dos pesos). |
+| Anexos e cargas | `cfgspawnabletypes.xml` | Mostra a chance real de cada item (`chance_slot * peso / soma_pesos`). |
 | Presets | `cfgrandompresets.xml` | Referenciáveis a partir de Anexos. |
 | Globais | `db/globals.xml` | Formulário com descrição de cada variável conhecida. |
-| Gameplay | `cfggameplay.json` | Formulário gerado a partir do arquivo + modo JSON bruto. Ativa `enableCfgGameplayFile = 1` via `instance_server_cfg.extra_json`. |
+| Gameplay | `cfggameplay.json` | Formulário gerado a partir do arquivo + modo JSON bruto. Marca `content_drafts.enable_gameplay_file = 1`; a chave `enableCfgGameplayFile = 1` só é gravada em `instance_server_cfg.extra_json` (com revisão em `config_revisions`) **no momento da publicação**, nunca durante a edição do rascunho. |
 | Loadout de spawn | Presets de spawn gear (JSON) registrados no `cfggameplay.json` | Detecta missões que ainda equipam o jogador pelo `init.c` e avisa. |
 | Clima | `cfgweather.xml` | Presets e edição manual por canal. |
 | Spawns no mapa | `cfgeventspawns.xml`, `cfgplayerspawnpoints.xml` | Sobre uma **imagem de mapa enviada pelo operador**, com o tamanho do mundo configurado por mapa. O ToxicLoopZ não distribui imagens de mapas de terceiros. |
@@ -1516,20 +1568,31 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
 
 ### 13.3 Rascunho, Validação e Publicação
 
-* Cada instância tem **um rascunho compartilhado**. Cada arquivo alterado vira uma linha em `content_draft_files` (§8.1) com o conteúdo novo completo e o **hash do arquivo em disco no momento em que a edição começou** (`base_sha256`). Concorrência otimista: duas pessoas editando o mesmo arquivo do rascunho → a segunda gravação com `draft_rev` desatualizado é recusada (`409`) e a tela recarrega.
-* **Publicar** (`content.publish`, papéis Owner/Admin):
-  1. Validação completa (§13.5). Algum erro → publicação recusada.
-  2. Instância rodando → o rascunho fica `pending_publish` e é aplicado no próximo boot, antes de gerar as configs (§4.5). O operador pode escolher **"Publicar e reiniciar com aviso"**, que agenda um restart pelo fluxo da §5.3.
-  3. Instância parada (ou no boot): para cada arquivo, compara `base_sha256` com o arquivo atual em disco. Diferente → **conflito**: aplicação abortada sem alterar nada, com diff de três vias (base, disco, rascunho) para o operador resolver.
-  4. Sem conflito: grava uma revisão em `content_revisions` com o conteúdo anterior, escreve cada arquivo de forma atômica (temporário + rename) e limpa o rascunho.
-* **Descartar rascunho** e **reverter publicação** (a reversão cria um novo rascunho com o conteúdo da revisão escolhida, que passa pelo mesmo ciclo).
-* Retenção: últimas `ORD_CONTENT_HISTORY_MAX` (padrão `50`) revisões por arquivo.
+* **Validação estrita de `rel_path`:** todo `rel_path` em `content_draft_files` MUST usar `/` como separador, proibir `..`, `\`, caminhos absolutos, letra de drive (`C:`) e *Alternate Data Streams* (`:`). No Windows também MUST recusar: nomes de dispositivo reservados em qualquer segmento, com ou sem extensão (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`); segmentos terminados em ponto ou espaço; segmentos com `~` seguido de dígito (nomes curtos 8.3, ex.: `TYPES~1.XML`); e caracteres de controle ou `<>"|?*`. Em hosts Windows, o `rel_path` é **normalizado para minúsculas** antes de virar chave em `content_draft_files`, de modo que `db/Types.xml` e `db/types.xml` (o mesmo arquivo no NTFS) não gerem duas linhas; a grafia original do arquivo em disco é preservada na escrita. Antes de ler ou escrever, o daemon resolve o caminho final (`filepath.EvalSymlinks` no destino ou no diretório pai existente) e confirma que ele permanece estritamente dentro de `<root>/server/mpmissions/<mission_folder>/`.
+* **Rascunho compartilhado:** cada instância tem **um rascunho compartilhado**. Cada arquivo alterado vira uma linha em `content_draft_files` (§8.1) com o conteúdo novo completo (limitado a `ORD_CONTENT_MAX_FILE_MB`) e o **hash do arquivo em disco no momento em que a edição começou** (`base_sha256`). Concorrência otimista: duas pessoas editando o mesmo arquivo do rascunho -> a segunda gravação com `draft_rev` desatualizado é recusada (`409` / exit `6`) e a tela recarrega.
+* **Publicar** (`content.publish`, papéis Owner/Admin, serializado pela fila `instance` via job `content_publish`):
+  1. Validação completa (§13.5). Algum erro -> publicação recusada.
+  2. Se a instância estiver rodando:
+     * Sem `--restart`: o rascunho fica `pending_publish` e é aplicado no próximo boot, antes de gerar as configs (§4.5).
+     * Com `--restart` ("Publicar e reiniciar com aviso"): o daemon pré-verifica `base_sha256` em todos os arquivos **antes** de parar a instância (falhando rápido com conflito sem causar downtime) e só então agenda o restart pelo fluxo da §5.3, revalidando `base_sha256` após a parada.
+  3. **Tratamento de conflito (`base_sha256` divergente do disco) com a instância parada:**
+     * Em publicação manual (`ord content publish` / UI): aborta sem alterar nada, marca o rascunho como `status = 'conflict'` e apresenta diff de três vias (base, disco, rascunho).
+     * Em boot automático (`restart_cron`, `apply_update`, crash recovery) com rascunho `pending_publish`: marca o rascunho como `status = 'conflict'`, emite o alerta `content_publish_conflict` e **prossegue o boot normalmente** com os arquivos válidos já presentes no disco, evitando derrubar um servidor em produção por conflito de rascunho.
+  4. **Escrita em lote com diário (sem conflito).** O banco registra a intenção **antes** de qualquer arquivo real mudar, para que uma queda do daemon ou do host em qualquer ponto seja recuperável:
+     1. **Diário (transação SQLite 1):** gera um `batch_id` (ULID), insere a linha em `content_batches` com `status = 'applying'` e grava todas as linhas de `content_revisions` do lote, com o `previous_content` lido do disco (gzip) e o `published_sha256` esperado.
+     2. **Preparo:** escreve **todos** os arquivos novos como `<nome>.ord.tmp` no mesmo diretório do destino, com `fsync`, validando I/O e espaço em disco antes de tocar qualquer arquivo real.
+     3. **Troca:** executa os `rename` (`MoveFileExW` com `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` no Windows). Erro no meio → restaura os arquivos já trocados a partir de `previous_content`, remove os `.ord.tmp`, marca o lote `rolled_back` e aborta.
+     4. **Conclusão (transação SQLite 2):** marca o lote `applied`, aplica `enableCfgGameplayFile = 1` em `instance_server_cfg` + `config_revisions` se `enable_gameplay_file = 1`, e limpa o rascunho.
+  5. **Recuperação após queda:** na reconciliação de boot do daemon (§3.2.1), antes de qualquer `start`, cada lote em `applying` é resolvido arquivo a arquivo: se **todos** os destinos já têm o `published_sha256` esperado, o lote é concluído (passo 4.4); caso contrário, os arquivos já trocados são restaurados de `previous_content` e o lote vira `rolled_back`, com alerta `content_publish_recovered`. Em seguida, `.ord.tmp` órfãos na pasta da missão são removidos (o `doctor` também os detecta).
+  6. **Revalidação após a parada (`--restart`):** se o `base_sha256` divergir depois que a instância parou, aplica-se a mesma regra do boot automático: rascunho `conflict`, alerta `content_publish_conflict` e boot com os arquivos atuais do disco.
+* **Descartar rascunho** e **reverter publicação:** a reversão aceita tanto um `revision_id` isolado quanto um `--batch <batch_id>` inteiro, criando um novo rascunho com os conteúdos anteriores restaurados (descomprimidos do `gzip`) que passa pelo mesmo ciclo de validação e publicação.
+* **Retenção por lote:** mantém os últimos `ORD_CONTENT_HISTORY_MAX` (padrão `50`) **lotes** `applied` por instância; a limpeza remove sempre **lotes inteiros** (linha de `content_batches` + todas as suas `content_revisions`), para que um `revert --batch` nunca fique parcial. Lotes `rolled_back` são removidos após 7 dias.
 
 ### 13.4 Preservação de Formato
 
 * XML é editado por um modelo que **preserva os tokens originais** (`internal/content/xmlpatch`): comentários, atributos desconhecidos, ordem, espaços e entidades. `encoding/xml` da stdlib não é usado para reescrever arquivos, porque não preserva o original.
-* JSON preserva a ordem das chaves e chaves desconhecidas.
-* **Teste obrigatório:** abrir e salvar sem edições produz arquivo **byte a byte idêntico**, verificado sobre as missões vanilla de todos os mapas oficiais e sobre arquivos de mods populares.
+* JSON é editado por um patcher de tokens próprio (`internal/content/jsonpatch`) que preserva a ordem das chaves, chaves desconhecidas, indentação e quebras de linha. `encoding/json` sobre mapas não é usado para reescrever arquivos.
+* **Teste obrigatório:** abrir e salvar sem edições produz arquivo **byte a byte idêntico** (XML e JSON), verificado sobre as missões vanilla de todos os mapas oficiais e sobre arquivos de mods populares.
 
 ### 13.5 Validador
 
@@ -1551,37 +1614,23 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
 
 ### 13.6 Catálogo de Itens
 
-* Montado a partir de todos os arquivos de tipos da missão e dos arquivos `*types*.xml` presentes nas **versões ativas** dos mods da instância (depósito, §4.3).
+* Montado a partir de todos os arquivos de tipos da missão e dos arquivos XML planos (`*types*.xml`) presentes na árvore das **versões ativas** dos mods da instância no depósito (ex.: pastas `CE/`, `Info/`, `Extras/`, §4.3).
+* **Limite de escopo:** o catálogo **não** desempacota arquivos `.pbo` nem desbinariza `config.bin`.
 * Alimenta autocompletar, a busca "onde encontrar" (categoria, usos, tier, tags) e a importação de tipos de um mod para a missão (cópia do arquivo para uma pasta própria da missão + registro em `cfgeconomycore.xml`, como rascunho).
 
 ### 13.7 CLI do Editor
 
 ```bash
-ord content status <slug>                  # Arquivos no rascunho, conflitos, pending_publish
-ord content validate <slug> [--json]       # Validação completa do rascunho sobre o disco
-ord content diff <slug> [<arquivo>]        # Diff rascunho × disco
-ord content publish <slug> [--restart]     # Publica (ou agenda para o próximo boot)
+ord content status <slug>                             # Arquivos no rascunho, conflitos, pending_publish
+ord content validate <slug> [--json]                  # Validação completa do rascunho sobre o disco
+ord content diff <slug> [<arquivo>]                   # Diff rascunho x disco
+ord content publish <slug> [--restart]                # Publica (ou agenda para o próximo boot)
 ord content discard <slug> --yes
-ord content history <slug> [<arquivo>]
-ord content revert <slug> <revision_id>    # Cria rascunho com o conteúdo da revisão
+ord content history <slug> [<arquivo>]                # Exibe revision_id e batch_id
+ord content revert <slug> (<revision_id> | --batch <batch_id>)  # Cria rascunho com o conteúdo anterior
 ```
 
 As telas ricas (tabelas, formulários, mapa) são exclusivas do `ord-web`. A CLI cobre o ciclo de publicação e a validação, úteis para automação e CI.
-
----
-
-## Apêndice B — Referências Externas
-
-| Projeto | Licença | Uso permitido nesta spec |
-| :--- | :--- | :--- |
-| [AristarhUcolov/DayZ-Server-Manager](https://github.com/AristarhUcolov/DayZ-Server-Manager) (Go, painel de servidor único com "fleet" de até 16) | **Proprietária, todos os direitos reservados** (uso pessoal e leitura do código) | **Apenas como referência de ideias e de comportamento do DayZ.** Nenhum código, texto, tradução ou asset pode ser copiado. |
-
-Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 2026-11-25):
-
-* **Confirmações:** argumentos estruturais passados direto na linha de comando (§4.5); `GetPublishedFileDetails` sem API key (§5.1); keep-alive, multi-pacote e ACK do RCon (§2.4); nomes em minúsculas no servidor Linux (§4.3, S-3).
-* **Ideias incorporadas na v2.9:** diagnóstico classificado de falha de boot (§5.5.1), restart inteligente (§5.5.2), bloqueio de escrita com a instância rodando e histórico de configuração (§4.8), wipe reversível (§5.8), limpeza de disco (§5.9), coleções e itens obrigatórios da Oficina (§4.3), dono da porta ocupada (§4.2).
-* **Ideias incorporadas na v3.0:** o conjunto de editores de conteúdo (§13), incluindo a exibição da chance real de spawn em anexos e o validador com correção automática. No ToxicLoopZ eles passam obrigatoriamente pelo ciclo rascunho → validação → publicação, que a referência não tem.
-* **Diferenças deliberadas:** o ToxicLoopZ roda como serviço separado das instâncias (a referência vive na pasta do servidor e usa NSSM), revalida o processo por PID + hora de início + executável (a referência usa só o executável), nunca mata uma instância saudável por falta de RCon (a referência força o encerramento), usa depósito de mods deduplicado (a referência copia por servidor) e mantém auditoria/RBAC (a referência tem um único login).
 
 ---
 
@@ -1589,13 +1638,34 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 
 > As entradas anteriores à v2.8 usam o nome antigo do projeto (**OrdeoZ**, prefixo `ORDEOZ_`) e foram mantidas como registro histórico.
 
+### v3.2
+
+| Área | Mudança | Motivo |
+| :--- | :--- | :--- |
+| Publicação de Conteúdo (§13.3, §3.2.1, §8.1) | Escrita com **diário primeiro**: `content_batches` em `applying` + `content_revisions` gravados antes de qualquer `rename`; conclusão em segunda transação; recuperação de lotes `applying` e limpeza de `.ord.tmp` na reconciliação de boot; `--restart` com revalidação falha segue a regra do boot automático. | Na v3.1 os arquivos eram trocados antes de gravar as revisões: uma queda nesse intervalo perdia o conteúdo anterior e gerava falso conflito. |
+| Segredos no histórico (§4.8, §8.1) | Hash truncado das senhas substituído por contadores `rcon_password_ver`, `password_ver` e `admin_password_ver`; `config restore` documenta que não remove a senha atual e avisa quando `has_password` difere. | Senhas de servidor DayZ são curtas; qualquer derivado delas é quebrável por força bruta. |
+| Retenção de conteúdo (§13.3, §7.2) | `ORD_CONTENT_HISTORY_MAX` passa a contar **lotes** por instância, removidos sempre inteiros. | Retenção por arquivo deixava `revert --batch` parcial. |
+| `rel_path` no Windows (§13.3, §9) | Recusa nomes de dispositivo reservados, segmentos terminados em ponto/espaço, nomes curtos 8.3 e caracteres inválidos; normalização para minúsculas como chave. | Fechar caminhos que escapam da validação ou duplicam o mesmo arquivo no NTFS. |
+| Fila do SteamCMD (§3.3, §5.3, §8.1) | Coluna `jobs.priority`; `update_server` do `apply_update` roda como urgente, à frente dos jobs enfileirados. | Evitar instância parada esperando downloads de mods na fila. |
+| Testes (§10) | T-32 a T-36. | Cobrir as correções acima. |
+
+### v3.1
+
+| Área | Mudança | Motivo |
+| :--- | :--- | :--- |
+| Segredos e Histórico (§3.6, §4.8, §8.1, §9) | Removidos campos `*_enc` de `config_revisions.snapshot_json`; `config restore` preserva senhas atuais e trata mods ausentes/coletados pelo `depot gc`. | `rotate-master-key` invalidava senhas cifradas em snapshots antigos, e reverter config não deve restaurar senhas antigas. |
+| Publicação de Conteúdo (§3.3, §8.1, §13.3, §13.7) | `content_publish` adicionado à fila `instance`; `batch_id` + compressão `gzip` em `content_revisions`; pré-checagem de `base_sha256` em `--restart`; conflito em boot automático marca `conflict` e prossegue boot com arquivos do disco; escrita em duas fases com rollback em memória; `enableCfgGameplayFile = 1` aplicado só na publicação. | Serialização contra backups/starts, reversão atômica multi-arquivo, evitar inflar `ord.db`, proteger produção contra boot travado por rascunho e evitar estado parcial em disco. |
+| JSON e Catálogo (§2.4, §13.4, §13.6) | Adicionado `internal/content/jsonpatch` na tabela de implementações próprias; escopo da lista fechada de dependências esclarecido (Go vs. `web/`); Catálogo de Itens explicitamente restrito a XML planos (sem desempacotar `.pbo`). | Evitar quebra de preservação de formato JSON e evitar escopo oculto de parser PBO/RAP. |
+| Wipe e Memória (§5.5.2, §5.8, §8.1) | Wipe `world` preserva `players.db*` (incluindo `-wal`/`-shm`/`-journal`); tabela `wipes` ganha `storage_rel_path` e `wipe-undo` exige `undone_at IS NULL`; `mem_restart_mb` usa `PrivateUsage` (Windows) / `RssAnon` (Linux). | Evitar corrupção do SQLite de jogadores no wipe `world`, impedir undo duplicado/desalinhado e reduzir falsos positivos de memória. |
+| Alinhamento e Testes (§4.1, §8.2, §9, §10, §13.3) | Pasta `wipes/` adicionada na §4.1; campos v2.9 adicionados no JSON da §8.2; validação estrita de `rel_path` no Windows (drive/ADS/`EvalSymlinks`); título da §10 corrigido e testes T-30 e T-31 adicionados. | Coerência interna completa para freeze da F1. |
+
 ### v3.0
 
 | Área | Mudança | Motivo |
 | :--- | :--- | :--- |
-| Escopo e fases (§2.3) | Editor de Conteúdo entra no escopo como **F3**. Linux passa para **F4** (marcações `[F3]` → `[F4]`) e multi-host para **F5**. Duas áreas de produto: Infra & Operações e Editor de Conteúdo. | Decisão do produto: incluir os editores. |
+| Escopo e fases (§2.3) | Editor de Conteúdo entra no escopo como **F3**. Linux passa para **F4** (marcações `[F3]` -> `[F4]`) e multi-host para **F5**. Duas áreas de produto: Infra & Operações e Editor de Conteúdo. | Decisão do produto: incluir os editores. |
 | Interface (§12, nova) | Tela inicial em Infra & Operações › Visão geral; identidade no canto superior esquerdo; **menu hambúrguer logo abaixo**, com as telas das duas áreas; rotas, acessibilidade e responsividade. | Conceito de navegação definido pelo produto. |
-| Editor de Conteúdo (§13, nova) | Arquivos cobertos, ciclo rascunho → validação → publicação com conflito por hash, preservação de formato, validador com correção automática só em rascunho, catálogo de itens, CLI `ord content`. | Editar conteúdo sem arriscar a instância nem perder o arquivo do autor. |
+| Editor de Conteúdo (§13, nova) | Arquivos cobertos, ciclo rascunho -> validação -> publicação com conflito por hash, preservação de formato, validador com correção automática só em rascunho, catálogo de itens, CLI `ord content`. | Editar conteúdo sem arriscar a instância nem perder o arquivo do autor. |
 | Stack e layout (§2.4) | `internal/content` e `xmlpatch` como implementação própria. | `encoding/xml` não preserva o arquivo. |
 | RBAC (§3.5), dados (§8.1), variáveis (§7.2) | Permissões de conteúdo; tabelas `content_drafts`, `content_draft_files`, `content_revisions`; `ORD_CONTENT_HISTORY_MAX`, `ORD_CONTENT_MAX_FILE_MB`. | Suporte ao §13. |
 | Guardrails (§9), testes (§10) | Regras de navegação e de conteúdo; T-25 a T-29. | — |
@@ -1619,7 +1689,7 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 | Área | Mudança | Motivo |
 | :--- | :--- | :--- |
 | Identidade (§1) | Projeto renomeado de **OrdeoZ** para **ToxicLoopZ**, ferramenta da Divisão ADM do DIE (Deer Isle Explorers). Nova seção de identidade (nome, logo ouroboros + biohazard). | Alinhamento com a identidade visual do DIE. |
-| Identificadores | `ordeozd` → `ordd`; `ordeoz` → `ord`; `ordeoz-web` → `ord-web`; `ordeoz.db`/`.toml` → `ord.db`/`ord.toml`; `OrdeoZDaemon` → `ToxicLoopZDaemon`; `ORDEOZ_*` → `ORD_*`; `ordeoz_sk_` → `ord_sk_`; pipe/socket `ordd`; missão `ord.<mapa>`; usuário/grupo `ord`; dados em `C:\ToxicLoopZ` / `/var/lib/toxicloopz`; repositório `toxicloopz`. | Prefixo técnico curto `ORD`. |
+| Identificadores | `ordeozd` -> `ordd`; `ordeoz` -> `ord`; `ordeoz-web` -> `ord-web`; `ordeoz.db`/`.toml` -> `ord.db`/`ord.toml`; `OrdeoZDaemon` -> `ToxicLoopZDaemon`; `ORDEOZ_*` -> `ORD_*`; `ordeoz_sk_` -> `ord_sk_`; pipe/socket `ordd`; missão `ord.<mapa>`; usuário/grupo `ord`; dados em `C:\ToxicLoopZ` / `/var/lib/toxicloopz`; repositório `toxicloopz`. | Prefixo técnico curto `ORD`. |
 
 ### v2.7
 
@@ -1633,7 +1703,7 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 | `mod reorder` (§4.5) | Atualização em duas fases. | SQLite verifica `UNIQUE` linha a linha, sem constraints adiáveis. |
 | `extra_json` (§8.1) | Lista de chaves proibidas completa; bloco `class Missions` proibido; só escalares. | Colunas da própria tabela podiam ser duplicadas; `template` não é chave de topo. |
 | Backups (§5.7) | Exclusão de `*.mdmp` e `*.bidmp`. | Minidumps podem passar de 1 GB. |
-| `jobs` (§8.1) | `CHECK` composto fila × tipo × `instance_id`, permitindo NULL só em jobs terminais. | Integridade no banco. A versão sugerida (`instance_id IS NOT NULL` sempre) quebraria o `ON DELETE SET NULL` ao excluir uma instância. |
+| `jobs` (§8.1) | `CHECK` composto fila x tipo x `instance_id`, permitindo NULL só em jobs terminais. | Integridade no banco. |
 | PRESHUTDOWN (§3.2) | `ChangeServiceConfig2W` no install, `StopPending` com `CheckPoint`; `ORD_SHUTDOWN_TIMEOUT_SEC` limitado a `30–240`. | Sem isso o Windows encerra o serviço antes do fim do gracioso. |
 | Firewall (§4.2) | Allow por porta + executável; Block Inbound explícito na `rcon_port`; `doctor` alerta sobre regras genéricas. | Regras genéricas para `DayZServer_x64.exe` exporiam o RCon. |
 | RCon (§2.4) | Keep-alive, reconexão, remontagem multi-pacote e ACK de mensagens do servidor. | Detalhes do protocolo BattlEye fáceis de esquecer. |
@@ -1645,7 +1715,7 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 
 | Área | Mudança | Motivo |
 | :--- | :--- | :--- |
-| Stack (§2.4) | Nova seção com dependências aprovadas e proibidas, implementações próprias (RCon, A2S), layout do repositório, ferramentas e mapeamento módulo → skill de Go. | Sem bibliotecas fixadas, cada agente escolheria as suas. As skills `cc-skills-golang` passam a orientar a implementação. |
+| Stack (§2.4) | Nova seção com dependências aprovadas e proibidas, implementações próprias (RCon, A2S), layout do repositório, ferramentas e mapeamento módulo -> skill de Go. | Sem bibliotecas fixadas, cada agente escolheria as suas. As skills `cc-skills-golang` passam a orientar a implementação. |
 | Guardrails (§9) | Regras sobre a lista fechada de dependências e o uso das skills. | — |
 
 ### v2.5
@@ -1673,7 +1743,7 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 
 | Área | Mudança | Motivo |
 | :--- | :--- | :--- |
-| Portas (§4.2) | Faixa reservada ampliada de `P…P+3` para `P…P+4`; política sobre `8766/UDP`; registro das portas reais por PID com alerta `unexpected_port`. | Informação de hospedagem (S-2): DayZ usa 2302 e adjacentes até 2305/2306, além de 27016 e, em alguns casos, 8766. |
+| Portas (§4.2) | Faixa reservada ampliada de `P...P+3` para `P...P+4`; política sobre `8766/UDP`; registro das portas reais por PID com alerta `unexpected_port`. | Informação de hospedagem (S-2): DayZ usa 2302 e adjacentes até 2305/2306, além de 27016 e, em alguns casos, 8766. |
 | Testes / Spikes | T-11 adicionado; S-2 parcialmente resolvido; S-2b criado para a porta 8766. | Fontes de hospedagem não são autoritativas: o próprio daemon confirma em produção. |
 
 ### v2.1
@@ -1681,7 +1751,7 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 | Área | Mudança | Motivo |
 | :--- | :--- | :--- |
 | Inicialização (§4.5) | `-par=` deixa de concentrar todos os argumentos. Parâmetros estruturais vão para a linha de comando; o arquivo guarda só flags auxiliares. Validação de `extra_cli_flags_json` e do limite de 32 767 caracteres. | Validação prática (S-1): `-config`, `-port`, `-profiles` e `-mod` falham ou não são reconhecidos quando passados dentro do arquivo `-par=`. |
-| Guardrails (§9) | Novas regras MUST/MUST NOT sobre a separação argv × `-par=`. | Impedir que agentes voltem a colocar parâmetros estruturais no arquivo. |
+| Guardrails (§9) | Novas regras MUST/MUST NOT sobre a separação argv x `-par=`. | Impedir que agentes voltem a colocar parâmetros estruturais no arquivo. |
 
 ### v2 (revisão sobre a v1)
 
@@ -1695,13 +1765,28 @@ Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 
 | Missão | Clone para `mpmissions/ord.<mapa>/`; `storage_<instanceId>`. | `app_update validate` sobrescrevia customizações da missão vanilla. |
 | BattlEye | Cópia obrigatória de `BEServer_x64.dll` para o `-BEpath`. | Sem a DLL não há BattlEye nem RCon, e todo shutdown viraria kill forçado. |
 | Portas | `port_slot` + strides separados + offset de RCon + validação de sobreposição. | A tabela da v1 usava stride 10 na query port, incompatível com `ORD_PORT_STRIDE` único de 100. |
-| Mods | `mod_type`: `client`/`both` → `mod`; `server` → `servermod`. `load_order` único por tipo. Mods locais importados como versões. | `client` e `both` tinham comportamento idêntico; ordem relativa ambígua. |
+| Mods | `mod_type`: `client`/`both` -> `mod`; `server` -> `servermod`. `load_order` único por tipo. Mods locais importados como versões. | `client` e `both` tinham comportamento idêntico; ordem relativa ambígua. |
 | `.bikey` | `keys_extra/` e detecção de colisão. | Higienização apagava chaves manuais; colisões passavam despercebidas. |
 | SteamCMD | `+app_info_update 1`, retentativas com backoff, branch experimental (`1042420`). | Sem `app_info_update` a detecção usa cache; timeouts de Workshop são comuns. |
 | Saúde | Readiness separada (RPT 60 s / ready 300 s), liveness A2S, estados `frozen` e `crash_loop`. | 60 s era pouco para servidores modados; travamentos sem crash não eram detectados. |
-| Shutdown | Sem RCon → aborta update; `--force-after` com mínimo; `--force` explícito; kick opcional. | Coerência com a regra de nunca matar antes do gracioso. |
+| Shutdown | Sem RCon -> aborta update; `--force-after` com mínimo; `--force` explícito; kick opcional. | Coerência com a regra de nunca matar antes do gracioso. |
 | Backups | Missão completa + configs de `profiles/`, tabela `backups`, tipos, consistência, `pre_restore`. | A v1 salvava só `storage_1`, perdendo economia e configs de mods. |
 | Segurança | Chave mestra via DPAPI/LoadCredential, rotação, conta de serviço, ACLs, firewall elevado, matriz RBAC, refresh rotativo, MFA no restore. | Lacunas de operação e modelo de ameaça. |
 | Dados | Tabelas `instance_server_cfg`, `mod_versions`, `backups`, `users`, `role_bindings`, `api_keys`, `refresh_tokens`; `jobs.seq`; `pid_executable_path`; auditoria com triggers + cadeia de hash; timestamps unificados. | Itens citados na v1 sem schema correspondente. |
 | CLI | Novos comandos (`relink`, `config`, `pin`, `import-local`, `depot gc`, `secrets`, `firewall sync`, `queue cancel`); exit code `9`. | Cobrir os novos fluxos. |
 | Qualidade | Seções de testes de aceitação (§10) e spikes (§11). | Tornar a spec verificável. |
+
+---
+
+## Apêndice B — Referências Externas
+
+| Projeto | Licença | Uso permitido nesta spec |
+| :--- | :--- | :--- |
+| [AristarhUcolov/DayZ-Server-Manager](https://github.com/AristarhUcolov/DayZ-Server-Manager) (Go, painel de servidor único com "fleet" de até 16) | **Proprietária, todos os direitos reservados** (uso pessoal e leitura do código) | **Apenas como referência de ideias e de comportamento do DayZ.** Nenhum código, texto, tradução ou asset pode ser copiado. |
+
+Conhecimento confirmado ou ideias inspiradas por essa referência (analisada em 2026-11-25):
+
+* **Confirmações:** argumentos estruturais passados direto na linha de comando (§4.5); `GetPublishedFileDetails` sem API key (§5.1); keep-alive, multi-pacote e ACK do RCon (§2.4); nomes em minúsculas no servidor Linux (§4.3, S-3).
+* **Ideias incorporadas na v2.9:** diagnóstico classificado de falha de boot (§5.5.1), restart inteligente (§5.5.2), bloqueio de escrita com a instância rodando e histórico de configuração (§4.8), wipe reversível (§5.8), limpeza de disco (§5.9), coleções e itens obrigatórios da Oficina (§4.3), dono da porta ocupada (§4.2).
+* **Ideias incorporadas na v3.0:** o conjunto de editores de conteúdo (§13), incluindo a exibição da chance real de spawn em anexos e o validador com correção automática. No ToxicLoopZ eles passam obrigatoriamente pelo ciclo rascunho -> validação -> publicação, que a referência não tem.
+* **Diferenças deliberadas:** o ToxicLoopZ roda como serviço separado das instâncias (a referência vive na pasta do servidor e usa NSSM), revalida o processo por PID + hora de início + executável (a referência usa só o executável), nunca mata uma instância saudável por falta de RCon (a referência força o encerramento), usa depósito de mods deduplicado (a referência copia por servidor) e mantém auditoria/RBAC (a referência tem um único login).
