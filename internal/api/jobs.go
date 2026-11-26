@@ -86,6 +86,7 @@ func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.revision(r, res.ID, "criacao")
 	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: res.ID, JobID: res.JobID})
 }
 

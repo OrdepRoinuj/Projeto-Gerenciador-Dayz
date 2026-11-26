@@ -28,19 +28,21 @@ type Lifecycle interface {
 	Stop(ctx context.Context, id string, opt supervisor.StopOptions) error
 	Relink(ctx context.Context, id string) ([]depot.Change, error)
 	Restart(ctx context.Context, id string, opt supervisor.RestartOptions) error
+	RCon(ctx context.Context, id, command string) (string, error)
 }
 
 // Server atende a API local.
 type Server struct {
-	Store   *store.Store
-	Sup     Lifecycle
-	Prov    Provisioning // opcional nos testes
-	Jobs    JobControl
-	Mods    ModControl
-	Backups BackupControl
-	Audit   *audit.Logger
-	Log     *slog.Logger
-	Version string
+	Store    *store.Store
+	Sup      Lifecycle
+	Prov     Provisioning // opcional nos testes
+	Jobs     JobControl
+	Mods     ModControl
+	Backups  BackupControl
+	Settings SettingsControl
+	Audit    *audit.Logger
+	Log      *slog.Logger
+	Version  string
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -63,6 +65,7 @@ func (s *Server) Handler() http.Handler {
 	s.routesJobs(mux)
 	s.routesMods(mux)
 	s.routesBackups(mux)
+	s.routesSettings(mux)
 	return mux
 }
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 )
 
 // Client fala com o daemon pelo pipe local.
@@ -323,4 +324,58 @@ func (c *Client) WipeUndo(ctx context.Context, id string) (WipeResult, error) {
 func (c *Client) Cleanup(ctx context.Context, id string, req CleanupRequest) (CleanupResult, error) {
 	var out CleanupResult
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/cleanup", req, &out)
+}
+
+func (c *Client) GetConfig(ctx context.Context, id string) (ConfigView, error) {
+	var out ConfigView
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/config", nil, &out)
+}
+
+func (c *Client) SetConfig(ctx context.Context, id string, req ConfigSet) (settings.Result, error) {
+	var out settings.Result
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/config", req, &out)
+}
+
+func (c *Client) ConfigHistory(ctx context.Context, id string) ([]Revision, error) {
+	var out []Revision
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/config/history", nil, &out)
+}
+
+func (c *Client) ConfigRestore(ctx context.Context, id string, rev int64) (settings.Result, error) {
+	var out settings.Result
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/config/restore", ConfigRestore{Rev: rev}, &out)
+}
+
+func (c *Client) RCon(ctx context.Context, id, command string) (string, error) {
+	var out RConResponse
+	return out.Output, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/rcon", RConRequest{Command: command}, &out)
+}
+
+// Text faz um GET que devolve texto (diff) ou um fluxo (logs -f) e copia para w.
+func (c *Client) Text(ctx context.Context, path string, w io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ordd"+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(ActorHeader, c.actor)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return cli.WithCode(cli.ExitDaemonUnreachable, fmt.Errorf("ordd inacessivel (o daemon esta rodando?): %w", err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		var e Error
+		if json.NewDecoder(resp.Body).Decode(&e) == nil && e.Message != "" {
+			return cli.Codef(max(e.ExitCode, 1), "%s", e.Message)
+		}
+		return cli.Codef(cli.ExitError, "ordd respondeu %s", resp.Status)
+	}
+	_, err = io.Copy(w, resp.Body)
+	if ctx.Err() != nil {
+		return nil // Ctrl+C no logs -f
+	}
+	return err
 }

@@ -311,7 +311,7 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
   3. `ORD_MASTER_KEY_FILE` (arquivo com ACL restrita a `0600` ou equivalente).
   4. `ORD_MASTER_KEY` (hex). **Permitido apenas com `ORD_ENV=development`.** Em produção o daemon recusa a inicialização (exit `3`).
 * **Rotação:** `ordd secrets rotate-master-key` recifra todas as colunas `*_enc` das tabelas principais (`instances`, `instance_server_cfg`, `users`) em uma única transação. `config_revisions` não armazena segredos (§4.8), evitando falhas de descriptografia após rotação.
-* **Limite honesto do modelo:** a senha RCon e as senhas do `serverDZ.cfg` precisam existir em **texto puro** nos arquivos lidos pelo DayZ/BattlEye. A cifra no banco protege backups e exportações do `ord.db`, não o host. Por isso o daemon MUST aplicar ACL restrita (conta de serviço + Administrators) nas pastas `battleye/` e `configs/` de cada instância.
+* **Limite honesto do modelo:** a senha RCon e as senhas do `serverDZ.cfg` precisam existir em **texto puro** nos arquivos lidos pelo DayZ/BattlEye. A cifra no banco protege backups e exportações do `ord.db`, não o host. Por isso o daemon MUST aplicar ACL restrita (conta de serviço + Administrators) nas pastas `battleye/` e `configs/` de cada instância. Implementação: SDDL `D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)`, com a herança cortada e acesso só para Administrators, SYSTEM e o dono (a conta do daemon, que também roda a instância). Ela é aplicada na criação da instância e a cada boot; no Linux [F4], `chmod 700`.
 * **Conta de serviço:** o daemon roda como conta virtual `NT SERVICE\ToxicLoopZDaemon` (Windows) ou usuário `ord` sem shell (Linux). MUST NOT rodar como `LocalSystem`/`root`.
 * **Firewall:** regras do Windows Firewall / `nftables` exigem privilégio elevado. São criadas por `ordd firewall sync`, executado de forma elevada pelo operador (ou durante `service install`). O daemon em execução só **verifica** e alerta sobre divergências.
 * **Conta Steam:** SHOULD ser uma conta dedicada que possua o DayZ. A senha e o código Steam Guard transitam apenas em memória durante `ord steam auth` e MUST NOT aparecer em logs, auditoria (`metadata_json` registra só `{"user": "<steam_user>"}`) ou payloads de jobs.
@@ -403,7 +403,8 @@ rcon_port  = game_port + ORD_PORT_RCON_OFFSET                      (padrão +8)
 * **Regras criadas por `ordd firewall sync` (Windows), por instância:**
   1. **Allow Inbound UDP** restrito a **porta + executável** (`<root>\server\DayZServer_x64.exe`) para `P`, `P+2` e `query_port`. Nunca regras de "programa inteiro" sem porta.
   2. **Block Inbound UDP** explícito em `rcon_port` (perfil todos). No Windows Firewall um Block explícito vence qualquer Allow, então isso neutraliza regras genéricas para `DayZServer_x64.exe` criadas pelo prompt do Windows ou por outros painéis, como defesa em profundidade caso um `BEServer_x64.cfg` seja editado à mão ou uma versão futura do BattlEye ignore o `RConIP` (o S-8 confirmou que hoje ele é respeitado). O tráfego de loopback não é afetado.
-  3. O `doctor` alerta sobre regras Allow genéricas (sem porta) para qualquer `DayZServer_x64.exe` gerenciado.
+  3. O `doctor` alerta sobre regras Allow genéricas (sem porta) para qualquer `DayZServer_x64.exe` gerenciado. **Pendente:** ler as regras existentes depende da saída localizada do `netsh` (ou de outra API), então essa verificação ainda não foi implementada.
+* `ordd firewall sync` aplica as regras com `netsh advfirewall` (os argumentos não dependem do idioma do Windows): apaga e recria as regras `ToxicLoopZ <slug> jogo` e `ToxicLoopZ <slug> RCon bloqueio`. Ele confere o token elevado antes de começar (sem elevação: exit `9`, nada alterado) e aceita `--dry-run`. Remover as regras de instâncias excluídas ainda não está implementado.
 
 ### 4.3 Depósito Versionado de Mods
 
@@ -544,6 +545,12 @@ O `serverDZ.cfg` é gerado com `verifySignatures = 2` por padrão.
 * **Comandos:** `ord instance config history <slug>` lista as revisões; `ord instance config diff <slug> <rev> [<rev2>]` mostra o diff linha a linha do `serverDZ.cfg` (com senhas mascaradas) e da linha de comando **gerados** por cada revisão; `ord instance config restore <slug> <rev>` cria uma **nova** revisão igual à antiga (o histórico nunca é reescrito).
 * **Interação de `config restore` com o depósito (`depot gc`):** se a revisão restaurada referenciar um mod Steam removido ou uma `pinned_version` já coletada pelo `depot gc`, o daemon recria o vínculo com `active_version = NULL` e `pinned_version = NULL`, re-enfileira `download_mod` e emite aviso explícito. Se referenciar um mod `source = 'local'` que não exista mais no depósito, o `config restore` MUST falhar com exit `9` listando o mod ausente.
 * Retenção: últimas `ORD_CONFIG_HISTORY_MAX` (padrão `100`) revisões por instância.
+
+Implementação F1 (`internal/settings`):
+
+* `config set` aceita várias `chave=valor` de uma vez, aplicadas atomicamente. As chaves usam os nomes do snapshot (`max_players`, `restart_cron`, `shutdown_warn_mins=10,5,1`, `extra_flags=-doLogs,-adminLog`...), mais `extra.<chave>` (vazio remove; números e booleanos viram literais) e as senhas `password` (vazio remove), `admin_password` e `rcon_password` (`random` gera 24 caracteres). Antes de gravar, o daemon gera o `serverDZ.cfg` e a linha de comando com senhas fictícias para validar tudo.
+* Geram revisão: `config set`, `config restore`, a criação da instância e toda mudança de mods (`add`, `remove`, `reorder`, `pin`, `unpin`). A auditoria de `config.set` registra só as chaves, nunca os valores.
+* `config diff` compara as seções geradas (`serverDZ.cfg`, linha de comando com um argumento por linha, `launch_params.txt`, automação e mods) e mostra "senha ... alterada" pelos contadores de versão. Sem `<rev2>`, compara com a configuração atual.
 
 ---
 

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/acl"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
@@ -200,7 +201,12 @@ func (p *Provisioner) Create(ctx context.Context, req CreateRequest) (Created, e
 			return Created{}, fmt.Errorf("provision: criando %s: %w", d, err)
 		}
 	}
-	// TODO(F1, §3.6): ACL restrita em configs/ e battleye/.
+	// §3.6: configs/ e battleye/ vao guardar senhas em texto puro.
+	for _, d := range []string{"configs", "battleye"} {
+		if err := acl.Restrict(filepath.Join(root, d)); err != nil {
+			return Created{}, err
+		}
+	}
 	jobID, err := p.Queue.Add(ctx, jobs.Enqueue{JobType: "deploy", InstanceID: req.ID, Payload: deployPayload{AppID: appID}, RequestedBy: req.RequestedBy})
 	if err != nil {
 		return Created{}, err

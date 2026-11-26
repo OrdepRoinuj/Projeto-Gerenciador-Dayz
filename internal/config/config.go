@@ -79,6 +79,7 @@ type Config struct {
 	DepotKeepVersions    int           // versoes recentes mantidas por mod mesmo sem uso (GC)
 	LogRetentionDays     int           // limpeza de logs (spec §5.9)
 	WipeRetentionDays    int           // snapshots de wipe (spec §5.8)
+	ConfigHistoryMax     int           // revisoes de configuracao por instancia (spec §4.8)
 
 	MasterKeyFile string
 	MasterKey     string // hex; so aceito com Env=development
@@ -142,6 +143,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("depot_keep_versions", 2)
 	v.SetDefault("log_retention_days", 14)
 	v.SetDefault("wipe_retention_days", 30)
+	v.SetDefault("config_history_max", 100)
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "json")
 }
@@ -154,7 +156,7 @@ var knownKeys = []string{
 	"shutdown_timeout_sec", "rpt_inspect_sec", "ready_timeout_sec", "liveness_interval_sec", "liveness_failures", "crash_loop_max",
 	"log_level", "log_format", "steamcmd_retries", "steam_user",
 	"mod_check_interval", "server_check_interval", "client_update_max_delay", "depot_keep_versions",
-	"log_retention_days", "wipe_retention_days",
+	"log_retention_days", "wipe_retention_days", "config_history_max",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -236,6 +238,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		DepotKeepVersions:    v.GetInt("depot_keep_versions"),
 		LogRetentionDays:     v.GetInt("log_retention_days"),
 		WipeRetentionDays:    v.GetInt("wipe_retention_days"),
+		ConfigHistoryMax:     v.GetInt("config_history_max"),
 		LogLevel:             strings.ToLower(v.GetString("log_level")),
 		LogFormat:            strings.ToLower(v.GetString("log_format")),
 	}

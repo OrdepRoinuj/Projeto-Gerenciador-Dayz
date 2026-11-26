@@ -111,6 +111,7 @@ func (s *Server) addMod(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.revision(r, req.Instance, "mod add "+res.WorkshopID)
 	status := http.StatusOK
 	if res.JobID != "" {
 		status = http.StatusAccepted
@@ -129,6 +130,7 @@ func (s *Server) removeMod(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.revision(r, id, "mod remove "+mod)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -140,6 +142,9 @@ func (s *Server) reorderMods(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	err := s.Mods.Reorder(s.opCtx(), id, req.Type, req.IDs)
 	s.record(r, id, "mod.reorder", err, map[string]any{"type": req.Type, "ids": req.IDs})
+	if err == nil {
+		s.revision(r, id, "mod reorder "+req.Type)
+	}
 	s.respondInstance(w, r, id, err)
 }
 
@@ -155,6 +160,7 @@ func (s *Server) pinMod(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.revision(r, id, "mod pin "+mod+" "+v)
 	writeJSON(w, http.StatusOK, PinRequest{Version: v})
 }
 
@@ -169,6 +175,7 @@ func (s *Server) unpinMod(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	s.revision(r, id, "mod unpin "+mod)
 	w.WriteHeader(http.StatusNoContent)
 }
 

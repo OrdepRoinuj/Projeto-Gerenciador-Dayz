@@ -26,6 +26,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
@@ -100,7 +101,7 @@ func newHarness(t *testing.T) *harness {
 	sctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{}, 2)
 	go func() { q.Run(sctx); done <- struct{}{} }()
-	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Backups: bk, Audit: audit.New(st), Version: "teste"}
+	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Backups: bk, Settings: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm}, Audit: audit.New(st), Version: "teste"}
 	go func() { _ = srv.Serve(sctx, ln); done <- struct{}{} }()
 	t.Cleanup(func() { cancel(); <-done; <-done; sup.Close() })
 	return &harness{pipe: pipe, st: st, box: box}
@@ -357,4 +358,60 @@ func TestModAddCollection(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &list))
 	require.Len(t, list, 2)
 	assert.Equal(t, "71", list[0].WorkshopID, "ordem da colecao")
+}
+
+func TestConfigHistoryLogsAndRCon(t *testing.T) {
+	h := newHarness(t)
+	_, errOut, code := h.ord(t, "", "instance", "create", "cfg_1", "--name", "Cfg", "--map", "chernarusplus", "--wait")
+	require.Zero(t, code, errOut)
+
+	_, errOut, code = h.ord(t, "", "instance", "config", "set", "cfg_1", "max_players=12", "password=Segredo1", "--reason", "evento")
+	require.Zero(t, code, errOut)
+	assert.Contains(t, errOut, "revisao 2 gravada", "a criacao gerou a revisao 1")
+	_, _, code = h.ord(t, "", "instance", "config", "set", "cfg_1", "max_players=999")
+	assert.Equal(t, cli.ExitUsage, code)
+
+	out, _, code := h.ord(t, "", "instance", "config", "get", "cfg_1", "max_players")
+	require.Zero(t, code)
+	assert.JSONEq(t, `{"max_players":12}`, out)
+
+	_, _, code = h.ord(t, "", "mod", "add", "cfg_1", "1559212036", "--type", "mod")
+	require.Zero(t, code)
+	out, _, code = h.ord(t, "", "instance", "config", "history", "cfg_1")
+	require.Zero(t, code)
+	var revs []api.Revision
+	require.NoError(t, json.Unmarshal([]byte(out), &revs))
+	require.Len(t, revs, 3, "criacao, config set e mod add")
+	assert.Contains(t, *revs[0].Reason, "mod add 1559212036")
+
+	out, _, code = h.ord(t, "", "instance", "config", "diff", "cfg_1", "1", "2")
+	require.Zero(t, code)
+	assert.Contains(t, out, "+ maxPlayers = 12;")
+	assert.Contains(t, out, "senha de entrada alterada")
+	assert.NotContains(t, out, "Segredo1")
+
+	_, errOut, code = h.ord(t, "", "instance", "config", "restore", "cfg_1", "1")
+	require.Zero(t, code, errOut)
+	assert.Contains(t, errOut, "senhas atuais foram mantidas")
+	cfgRow, _ := h.st.R.GetServerCfg(context.Background(), "cfg_1")
+	assert.EqualValues(t, 60, cfgRow.MaxPlayers)
+	mods, _ := h.st.R.ListInstanceMods(context.Background(), "cfg_1")
+	assert.Empty(t, mods, "a revisao 1 nao tinha mods")
+
+	rows, _ := h.st.R.ListAuditChain(context.Background())
+	for _, r := range rows {
+		assert.NotContains(t, r.MetadataJson, "Segredo1", "config.set audita so as chaves")
+	}
+
+	inst, _ := h.st.R.GetInstance(context.Background(), "cfg_1")
+	rpt := filepath.Join(inst.RootPath, "profiles", "DayZServer_x64_1.RPT")
+	require.NoError(t, os.WriteFile(rpt, []byte("linha 1\nlinha 2\nlinha 3\n"), 0o640))
+	out, _, code = h.ord(t, "", "instance", "logs", "cfg_1", "--lines", "2")
+	require.Zero(t, code)
+	assert.Equal(t, "linha 2\nlinha 3\n", out)
+	_, _, code = h.ord(t, "", "instance", "logs", "cfg_1", "--type", "crash")
+	assert.Equal(t, cli.ExitUsage, code, "sem crash log")
+
+	_, errOut, code = h.ord(t, "", "rcon", "send", "cfg_1", "players")
+	assert.Equal(t, cli.ExitPrecondition, code, "instancia parada: %s", errOut)
 }

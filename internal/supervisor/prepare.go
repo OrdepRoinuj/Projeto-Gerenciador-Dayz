@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/acl"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/gamecfg"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/keys"
@@ -175,7 +176,12 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	}
 	// §4.6 passo 2: o BattlEye renomeia o cfg para *_active_<hex>.cfg (com a senha) e so o apaga na parada limpa.
 	removeActiveCfgs(beDir)
-	// TODO(F1, §3.6): aplicar ACL restrita (conta de servico + Administrators) em configs/ e battleye/.
+	// §3.6: as senhas ficam em texto puro nesses arquivos; so Administrators, SYSTEM e o dono leem.
+	for _, d := range []string{filepath.Join(root, "configs"), beDir} {
+		if err := acl.Restrict(d); err != nil {
+			return prepared{}, nil, err
+		}
+	}
 	files := map[string][]byte{
 		filepath.Join(root, "configs", "serverDZ.cfg"): cfgText,
 		filepath.Join(beDir, "BEServer_x64.cfg"):       beText,

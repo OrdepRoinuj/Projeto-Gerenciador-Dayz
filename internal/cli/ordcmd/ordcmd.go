@@ -84,8 +84,8 @@ func New(version string, stdio IO) *cobra.Command {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return cli.WithCode(cli.ExitUsage, err) })
 
 	inst := &cobra.Command{Use: "instance", Short: "Ciclo de vida de instancias"}
-	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g), restartCmd(g), wipeCmd(g), wipeUndoCmd(g), cleanupCmd(g))
-	root.AddCommand(inst, steamCmd(g), modCmd(g), depotCmd(g), backupCmd(g))
+	inst.AddCommand(listCmd(g), inspectCmd(g), startCmd(g), stopCmd(g), relinkCmd(g), createCmd(g), deployCmd(g), restartCmd(g), wipeCmd(g), wipeUndoCmd(g), cleanupCmd(g), configCmd(g), logsCmd(g))
+	root.AddCommand(inst, steamCmd(g), modCmd(g), depotCmd(g), backupCmd(g), rconCmd(g))
 	return root
 }
 
@@ -182,6 +182,9 @@ func printInstance(w io.Writer, i api.Instance) {
 	row("Missao", fmt.Sprintf("%s (de %s)", i.Paths.MissionFolder, i.Paths.MissionTemplate))
 	row("Recursos", fmt.Sprintf("-cpuCount=%d -limitFPS=%d %s", i.Resources.CPUCount, i.Resources.LimitFPS, strings.Join(i.Resources.ExtraFlags, " ")))
 	row("Mods", len(i.Mods))
+	if i.Runtime.ConfigPendingRestart {
+		row("Alteracoes", "PENDENTES DE RESTART (veja 'ord instance config diff')")
+	}
 	_ = tw.Flush()
 
 	if len(i.Runtime.LastBootFailure) > 0 && string(i.Runtime.LastBootFailure) != "null" {

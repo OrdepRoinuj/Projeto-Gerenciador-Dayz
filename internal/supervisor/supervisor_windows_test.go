@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/acl"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
@@ -511,4 +512,21 @@ func TestStopWithWarnMins(t *testing.T) {
 	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{WarnMins: []int{2}}))
 	assert.GreaterOrEqual(t, time.Since(start), 400*time.Millisecond, "esperou os avisos")
 	assert.Contains(t, rptText(t, e.inst().RootPath), "RCON> say -1 O servidor sera reiniciado em 2 minuto(s).")
+}
+
+func TestRConSendAndACL(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	_, err := e.sup.RCon(ctxT(t, 5*time.Second), e.id, "players")
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err), "parada")
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	out, err := e.sup.RCon(ctxT(t, 10*time.Second), e.id, "players")
+	require.NoError(t, err)
+	assert.Contains(t, out, "Players on server")
+
+	// §3.6: configs/ e battleye/ com ACL restrita depois do boot
+	sddl, err := acl.Describe(filepath.Join(e.inst().RootPath, "battleye"))
+	require.NoError(t, err)
+	assert.Contains(t, sddl, "D:P")
+	assert.NotContains(t, sddl, ";;;BU)")
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
 }

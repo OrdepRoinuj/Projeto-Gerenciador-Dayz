@@ -23,6 +23,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
@@ -41,6 +42,7 @@ type daemon struct {
 	mods *mods.Manager
 	upd  *updates.Service
 	bk   *backup.Service
+	set  *settings.Service
 	pipe string
 }
 
@@ -127,7 +129,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
-	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, pipe: pipe}, closeLog, nil
+	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe}, closeLog, nil
 }
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
@@ -173,7 +175,7 @@ func (d *daemon) body(ctx context.Context) error {
 	if err != nil {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
-	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Audit: audit.New(d.st), Log: d.log, Version: version}
+	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st), Log: d.log, Version: version}
 	d.log.Info("API local pronta", "pipe", d.pipe)
 	err = srv.Serve(ctx, ln)
 	d.log.Info("ordd encerrado; as instancias continuam rodando")

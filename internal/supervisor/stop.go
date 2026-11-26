@@ -292,3 +292,21 @@ func (s *Supervisor) Relink(ctx context.Context, id string) ([]depot.Change, err
 	}
 	return ch, nil
 }
+
+// RCon envia um comando a instancia em execucao e devolve a resposta (ord rcon send).
+// Um #shutdown enviado por aqui nao e iniciado pelo supervisor: a saida e tratada como external_shutdown.
+func (s *Supervisor) RCon(ctx context.Context, id, command string) (string, error) {
+	inst, err := s.load(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if inst.Status != StatusRunning {
+		return "", precondition("instancia %s nao esta rodando (status %s)", id, inst.Status)
+	}
+	client, err := s.dialRCon(ctx, inst)
+	if err != nil {
+		return "", cli.WithCode(cli.ExitPrecondition, fmt.Errorf("RCon de %s indisponivel: %w", id, err))
+	}
+	defer func() { _ = client.Close() }()
+	return client.Command(ctx, command)
+}
