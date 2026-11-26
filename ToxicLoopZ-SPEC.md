@@ -403,8 +403,8 @@ rcon_port  = game_port + ORD_PORT_RCON_OFFSET                      (padrão +8)
 * **Regras criadas por `ordd firewall sync` (Windows), por instância:**
   1. **Allow Inbound UDP** restrito a **porta + executável** (`<root>\server\DayZServer_x64.exe`) para `P`, `P+2` e `query_port`. Nunca regras de "programa inteiro" sem porta.
   2. **Block Inbound UDP** explícito em `rcon_port` (perfil todos). No Windows Firewall um Block explícito vence qualquer Allow, então isso neutraliza regras genéricas para `DayZServer_x64.exe` criadas pelo prompt do Windows ou por outros painéis, como defesa em profundidade caso um `BEServer_x64.cfg` seja editado à mão ou uma versão futura do BattlEye ignore o `RConIP` (o S-8 confirmou que hoje ele é respeitado). O tráfego de loopback não é afetado.
-  3. O `doctor` alerta sobre regras Allow genéricas (sem porta) para qualquer `DayZServer_x64.exe` gerenciado. **Pendente:** ler as regras existentes depende da saída localizada do `netsh` (ou de outra API), então essa verificação ainda não foi implementada.
-* `ordd firewall sync` aplica as regras com `netsh advfirewall` (os argumentos não dependem do idioma do Windows): apaga e recria as regras `ToxicLoopZ <slug> jogo` e `ToxicLoopZ <slug> RCon bloqueio`. Ele confere o token elevado antes de começar (sem elevação: exit `9`, nada alterado) e aceita `--dry-run`. Remover as regras de instâncias excluídas ainda não está implementado.
+  3. O `doctor` (check `firewall_generic`) alerta sobre regras Allow de entrada, habilitadas e sem porta para o `DayZServer_x64.exe` de uma instância gerenciada. Se a regra `ToxicLoopZ <slug> RCon bloqueio` existir e estiver ativa, o resultado é `ok` (regra neutralizada); se não, é `warn`, com a porta RCon exposta. A leitura não exige elevação e usa o objeto COM `HNetCfg.FwPolicy2`, que devolve valores numéricos independentes do idioma. Leva cerca de 0,5 s; os cmdlets `Get-NetFirewall*` levaram ~90 s numa máquina com 236 regras para `DayZServer_x64.exe`.
+* `ordd firewall sync` aplica as regras com `netsh advfirewall` (os argumentos não dependem do idioma do Windows): apaga e recria as regras `ToxicLoopZ <slug> jogo` e `ToxicLoopZ <slug> RCon bloqueio`. Ele confere o token elevado antes de começar (sem elevação: exit `9`, nada alterado) e aceita `--dry-run`. Também apaga, pelo nome, as regras de instâncias excluídas. Os slugs vêm da auditoria (`instance.delete` com sucesso; `audit_logs.instance_id` não tem FK). Um slug reaproveitado por uma instância nova não é tratado como órfão.
 
 ### 4.3 Depósito Versionado de Mods
 
@@ -774,7 +774,7 @@ ord instance start <slug>                         # Também tira a instância de
 ord instance stop <slug> [--warn-mins 10,5,1] [--force-after 120s] [--force --yes]
 ord instance restart <slug> [--reason "Manutenção programada"]
 ord instance relink <slug>                        # Recria junctions a partir do banco
-ord instance delete <slug> [--purge-files] --yes
+ord instance delete <slug> [--purge-files] --yes   # Parada e sem job rodando (exit 9); fila cancelada; depósito intocado
 ord instance logs <slug> [--type rpt|script|crash|adm] [-f|--follow] [--lines 200]
 ord instance config get <slug> [<chave>]
 ord instance config set <slug> <chave>=<valor>    # Grava no banco; vale no próximo boot (§4.8)

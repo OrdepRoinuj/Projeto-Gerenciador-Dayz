@@ -94,6 +94,7 @@ func newHarness(t *testing.T) *harness {
 	bk := &backup.Service{Cfg: cfg, Store: st}
 	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, AfterBoot: bk.CountBoot})
 	bk.Lock = sup
+	prov.Lock = sup
 
 	pipe := fmt.Sprintf(`\\.\pipe\ordcmd-test-%d`, time.Now().UnixNano())
 	ln, err := api.Listen(pipe)
@@ -290,6 +291,44 @@ func TestDepotAndRestartFlags(t *testing.T) {
 	assert.Equal(t, cli.ExitUsage, code)
 	_, _, code = h.ord(t, "", "instance", "stop", "dep_1", "--warn-mins", "5,-1")
 	assert.Equal(t, cli.ExitUsage, code)
+}
+
+func TestDeleteCommand(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	for _, id := range []string{"del_1", "del_2"} {
+		_, errOut, code := h.ord(t, "", "instance", "create", id, "--name", id, "--map", "chernarusplus", "--wait")
+		require.Zero(t, code, errOut)
+	}
+	keep, _ := h.st.R.GetInstance(ctx, "del_1")
+	gone, _ := h.st.R.GetInstance(ctx, "del_2")
+
+	_, _, code := h.ord(t, "", "instance", "delete", "del_1")
+	assert.Equal(t, cli.ExitUsage, code, "delete sem --yes fora de TTY")
+	_, _, code = h.ord(t, "outro\n", "instance", "delete", "del_1")
+	assert.Equal(t, cli.ExitUsage, code)
+
+	out, errOut, code := h.ord(t, "", "instance", "delete", "del_1", "--yes")
+	require.Zero(t, code, errOut)
+	var d provision.Deleted
+	require.NoError(t, json.Unmarshal([]byte(out), &d))
+	assert.False(t, d.Purged)
+	assert.DirExists(t, keep.RootPath, "sem --purge-files os arquivos ficam")
+
+	_, errOut, code = h.ord(t, "", "instance", "delete", "del_2", "--purge-files", "--yes")
+	require.Zero(t, code, errOut)
+	assert.NoDirExists(t, gone.RootPath)
+
+	_, _, code = h.ord(t, "", "instance", "delete", "del_2", "--yes")
+	assert.NotZero(t, code, "instancia ja excluida")
+
+	ids, err := h.st.R.ListDeletedInstanceIDs(ctx)
+	require.NoError(t, err)
+	var got []string
+	for _, id := range ids {
+		got = append(got, *id)
+	}
+	assert.ElementsMatch(t, []string{"del_1", "del_2"}, got, "auditoria guarda os ids para o firewall sync")
 }
 
 func TestBackupWipeAndCleanupCommands(t *testing.T) {

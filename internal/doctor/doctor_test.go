@@ -13,6 +13,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/doctor"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -81,4 +82,18 @@ func TestDoctor(t *testing.T) {
 	fs = doctor.Run(ctx, cfg, st, doctor.Options{})
 	f, _ = find(fs, "junctions")
 	assert.Equal(t, doctor.OK, f.Level)
+
+	// regra Allow generica do executavel: aviso ate existir o Block do RCon
+	exe := filepath.Join(server, "DayZServer_x64.exe")
+	rules := []firewall.AppRule{{Name: "DayZ dedicated server", Program: exe, Action: "Allow", Direction: "Inbound", Enabled: "True", LocalPort: "Any"}}
+	list := func(context.Context) ([]firewall.AppRule, error) { return rules, nil }
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{ListRules: list})
+	f, ok := find(fs, "firewall_generic")
+	require.True(t, ok)
+	assert.Equal(t, doctor.Warn, f.Level, f.Message)
+	assert.Contains(t, f.Message, "32310")
+	rules = append(rules, firewall.AppRule{Name: "ToxicLoopZ i1 RCon bloqueio", Program: exe, Action: "Block", Direction: "Inbound", Enabled: "True", LocalPort: "32310"})
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{ListRules: list})
+	f, _ = find(fs, "firewall_generic")
+	assert.Equal(t, doctor.OK, f.Level, f.Message)
 }

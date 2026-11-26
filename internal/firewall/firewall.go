@@ -76,9 +76,37 @@ func Netsh(ctx context.Context, args []string) (string, error) {
 // ErrNotElevated indica falta de privilegio administrativo.
 var ErrNotElevated = errors.New("firewall: precisa de console elevado (Executar como administrador)")
 
-// Sync aplica as regras de todas as instancias. Com dryRun so devolve os comandos.
-func Sync(ctx context.Context, insts []dbq.Instance, run Runner, dryRun bool) ([]string, error) {
+// OrphanCommands apaga as regras de instancias ja excluidas (pelo nome, independente do idioma).
+func OrphanCommands(deleted []string) [][]string {
+	var out [][]string
+	for _, id := range deleted {
+		for _, suffix := range []string{"jogo", "RCon bloqueio"} {
+			out = append(out, []string{"advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s %s %s", Prefix, id, suffix)})
+		}
+	}
+	return out
+}
+
+// Sync aplica as regras de todas as instancias e remove as de instancias excluidas (deleted).
+// Com dryRun so devolve os comandos.
+func Sync(ctx context.Context, insts []dbq.Instance, deleted []string, run Runner, dryRun bool) ([]string, error) {
 	var applied []string
+	live := map[string]bool{}
+	for _, i := range insts {
+		live[i.ID] = true
+	}
+	var orphans []string
+	for _, id := range deleted {
+		if !live[id] { // slug reaproveitado por uma instancia nova: as regras dela sao recriadas abaixo
+			orphans = append(orphans, id)
+		}
+	}
+	for _, args := range OrphanCommands(orphans) {
+		applied = append(applied, "netsh "+quoteArgs(args))
+		if !dryRun {
+			_, _ = run(ctx, args) // regra inexistente nao e erro
+		}
+	}
 	for _, inst := range insts {
 		for i, args := range Commands(RulesFor(inst)) {
 			line := "netsh " + quoteArgs(args)

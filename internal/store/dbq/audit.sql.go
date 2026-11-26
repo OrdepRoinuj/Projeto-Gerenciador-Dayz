@@ -95,3 +95,31 @@ func (q *Queries) ListAuditChain(ctx context.Context) ([]AuditLog, error) {
 	}
 	return items, nil
 }
+
+const listDeletedInstanceIDs = `-- name: ListDeletedInstanceIDs :many
+SELECT DISTINCT instance_id FROM audit_logs
+WHERE action = 'instance.delete' AND result = 'success' AND instance_id IS NOT NULL
+`
+
+func (q *Queries) ListDeletedInstanceIDs(ctx context.Context) ([]*string, error) {
+	rows, err := q.db.QueryContext(ctx, listDeletedInstanceIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []*string{}
+	for rows.Next() {
+		var instance_id *string
+		if err := rows.Scan(&instance_id); err != nil {
+			return nil, err
+		}
+		items = append(items, instance_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

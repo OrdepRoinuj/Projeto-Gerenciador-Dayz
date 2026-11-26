@@ -124,7 +124,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	bk.Lock = sup
 	q := jobs.New(st, log)
 	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, Log: log.With("component", "steamcmd")}
-	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Log: log}
+	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Lock: sup, Log: log}
 	q.Register("deploy", prov.Deploy)
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)

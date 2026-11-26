@@ -15,6 +15,7 @@ import (
 type Provisioning interface {
 	Create(ctx context.Context, req provision.CreateRequest) (provision.Created, error)
 	Redeploy(ctx context.Context, id, requestedBy string) (string, error)
+	Delete(ctx context.Context, id string, purge bool) (provision.Deleted, error)
 }
 
 // JobControl cancela jobs da fila.
@@ -55,6 +56,7 @@ func toJob(j dbq.Job) Job {
 func (s *Server) routesJobs(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances", s.createInstance)
 	mux.HandleFunc("POST /v1/instances/{id}/deploy", s.deployInstance)
+	mux.HandleFunc("DELETE /v1/instances/{id}", s.deleteInstance)
 	mux.HandleFunc("GET /v1/jobs", s.listJobs)
 	mux.HandleFunc("GET /v1/jobs/{id}", s.getJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancelJob)
@@ -103,6 +105,24 @@ func (s *Server) deployInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: id, JobID: jobID})
+}
+
+// deleteInstance exclui a instancia (parada). O registro de auditoria guarda o instance_id: e por
+// ele que "ordd firewall sync" encontra e remove as regras da instancia excluida.
+func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.Prov == nil {
+		writeErr(w, cli.Codef(cli.ExitError, "provisionamento indisponivel"))
+		return
+	}
+	purge := r.URL.Query().Get("purge") == "1"
+	res, err := s.Prov.Delete(s.opCtx(), id, purge)
+	s.record(r, id, "instance.delete", err, map[string]any{"purge": purge, "root": res.Root, "cancelled_jobs": res.Cancelled})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {

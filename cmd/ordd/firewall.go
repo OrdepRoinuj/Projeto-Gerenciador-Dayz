@@ -16,7 +16,7 @@ func newFirewall(load loader) *cobra.Command {
 	var dryRun bool
 	sync := &cobra.Command{
 		Use:   "sync",
-		Short: "Alinha as regras Allow (P, P+2, query) e Block (RCon) as portas do banco. Requer console elevado",
+		Short: "Alinha as regras Allow (P, P+2, query) e Block (RCon) as portas do banco e remove as de instancias excluidas. Requer console elevado",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := load(cmd)
@@ -35,7 +35,17 @@ func newFirewall(load loader) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			lines, err := firewall.Sync(cmd.Context(), insts, firewall.Netsh, dryRun)
+			ids, err := st.R.ListDeletedInstanceIDs(cmd.Context())
+			if err != nil {
+				return err
+			}
+			var deleted []string
+			for _, id := range ids {
+				if id != nil {
+					deleted = append(deleted, *id)
+				}
+			}
+			lines, err := firewall.Sync(cmd.Context(), insts, deleted, firewall.Netsh, dryRun)
 			for _, l := range lines {
 				fmt.Fprintln(cmd.OutOrStdout(), l)
 			}

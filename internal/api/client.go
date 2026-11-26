@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 )
 
@@ -314,6 +315,16 @@ func (c *Client) RestoreBackup(ctx context.Context, id, backupID string) (Backup
 func (c *Client) Wipe(ctx context.Context, id, mode string) (WipeResult, error) {
 	var out WipeResult
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/wipe", WipeRequest{Mode: mode}, &out)
+}
+
+// DeleteInstance exclui a instancia; com purge apaga tambem a pasta dela.
+func (c *Client) DeleteInstance(ctx context.Context, id string, purge bool) (provision.Deleted, error) {
+	var out provision.Deleted
+	path := "/v1/instances/" + id
+	if purge {
+		path += "?purge=1"
+	}
+	return out, c.do(ctx, http.MethodDelete, path, nil, &out)
 }
 
 func (c *Client) WipeUndo(ctx context.Context, id string) (WipeResult, error) {

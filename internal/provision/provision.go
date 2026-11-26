@@ -48,6 +48,7 @@ type Provisioner struct {
 	Box    *secrets.Box
 	Queue  *jobs.Queue
 	Runner *steamcmd.Runner
+	Lock   Locker // necessario para Delete
 	Log    *slog.Logger
 	Now    func() time.Time
 }

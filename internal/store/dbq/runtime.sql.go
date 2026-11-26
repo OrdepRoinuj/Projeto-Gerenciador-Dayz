@@ -26,6 +26,34 @@ func (q *Queries) BeginRedeploy(ctx context.Context, arg BeginRedeployParams) (i
 	return result.RowsAffected()
 }
 
+const cancelInstanceQueuedJobs = `-- name: CancelInstanceQueuedJobs :execrows
+UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE instance_id = ? AND status = 'queued'
+`
+
+type CancelInstanceQueuedJobsParams struct {
+	FinishedAt *int64
+	InstanceID *string
+}
+
+func (q *Queries) CancelInstanceQueuedJobs(ctx context.Context, arg CancelInstanceQueuedJobsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, cancelInstanceQueuedJobs, arg.FinishedAt, arg.InstanceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const countRunningInstanceJobs = `-- name: CountRunningInstanceJobs :one
+SELECT COUNT(*) FROM jobs WHERE instance_id = ? AND status = 'running'
+`
+
+func (q *Queries) CountRunningInstanceJobs(ctx context.Context, instanceID *string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRunningInstanceJobs, instanceID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createInstance = `-- name: CreateInstance :exec
 INSERT INTO instances (id, name, root_path, mission_template, mission_folder, port_slot, game_port, query_port, rcon_port,
                        rcon_password_enc, cpu_count, limit_fps, created_at, updated_at)
@@ -93,6 +121,18 @@ func (q *Queries) CreateServerCfg(ctx context.Context, arg CreateServerCfgParams
 		arg.MaxPlayers,
 	)
 	return err
+}
+
+const deleteInstance = `-- name: DeleteInstance :execrows
+DELETE FROM instances WHERE id = ?
+`
+
+func (q *Queries) DeleteInstance(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteInstance, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const failRunningJobs = `-- name: FailRunningJobs :execrows

@@ -172,6 +172,46 @@ func wipeUndoCmd(g *globals) *cobra.Command {
 	return c
 }
 
+func deleteCmd(g *globals) *cobra.Command {
+	var purge, yes bool
+	c := &cobra.Command{
+		Use:   "delete <slug>",
+		Short: "Exclui a instancia (parada). --purge-files apaga a pasta; o deposito de mods nunca e tocado",
+		Args:  exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			what := "excluir a instancia (configs, mods vinculados, backups e historico no banco)"
+			if purge {
+				what = "excluir a instancia e APAGAR a pasta dela (missao, persistencia, backups)"
+			}
+			if err := confirmDestructive(g, yes, args[0], what); err != nil {
+				return err
+			}
+			cl, err := g.client()
+			if err != nil {
+				return err
+			}
+			res, err := cl.DeleteInstance(cmd.Context(), args[0], purge)
+			if err != nil {
+				return err
+			}
+			return g.emit(res, func(w io.Writer) {
+				if res.Purged {
+					fmt.Fprintf(w, "instancia %s excluida; pasta %s apagada\n", res.ID, res.Root)
+				} else {
+					fmt.Fprintf(w, "instancia %s excluida; os arquivos continuam em %s\n", res.ID, res.Root)
+				}
+				if res.Cancelled > 0 {
+					fmt.Fprintf(w, "%d job(s) na fila cancelado(s)\n", res.Cancelled)
+				}
+				fmt.Fprintln(w, "rode 'ordd firewall sync' (console elevado) para remover as regras de firewall dela")
+			})
+		},
+	}
+	c.Flags().BoolVar(&purge, "purge-files", false, "apaga tambem a pasta da instancia (dentro de ORD_INSTANCES_DIR)")
+	c.Flags().BoolVar(&yes, "yes", false, "confirma sem perguntar")
+	return c
+}
+
 func cleanupCmd(g *globals) *cobra.Command {
 	var req api.CleanupRequest
 	c := &cobra.Command{

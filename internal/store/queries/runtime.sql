@@ -41,3 +41,12 @@ UPDATE instances SET status = ?, server_build_id = ?, mission_template_hash = ?,
 
 -- name: BeginRedeploy :execrows
 UPDATE instances SET status = 'updating', updated_at = ? WHERE id = ? AND status IN ('stopped', 'crashed', 'crash_loop');
+
+-- name: DeleteInstance :execrows
+DELETE FROM instances WHERE id = ?;
+
+-- name: CancelInstanceQueuedJobs :execrows
+UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE instance_id = ? AND status = 'queued';
+
+-- name: CountRunningInstanceJobs :one
+SELECT COUNT(*) FROM jobs WHERE instance_id = ? AND status = 'running';

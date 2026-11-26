@@ -8,3 +8,7 @@ RETURNING id;
 
 -- name: ListAuditChain :many
 SELECT * FROM audit_logs ORDER BY id;
+
+-- name: ListDeletedInstanceIDs :many
+SELECT DISTINCT instance_id FROM audit_logs
+WHERE action = 'instance.delete' AND result = 'success' AND instance_id IS NOT NULL;

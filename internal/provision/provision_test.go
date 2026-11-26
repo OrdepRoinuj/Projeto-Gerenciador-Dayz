@@ -15,6 +15,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
@@ -208,4 +209,60 @@ func TestTreeHash(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "db", "types.xml"), []byte("b"), 0o640))
 	h3, _ := provision.TreeHash(dir)
 	assert.NotEqual(t, h1, h3)
+}
+
+type locker struct{ st *store.Store }
+
+func (l locker) WithStopped(ctx context.Context, id string, fn func(dbq.Instance) error) error {
+	inst, err := l.st.R.GetInstance(ctx, id)
+	if err != nil {
+		return err
+	}
+	if inst.Status != "stopped" {
+		return cli.Codef(cli.ExitPrecondition, "precisa estar parada")
+	}
+	return fn(inst)
+}
+
+func TestDeleteWithSafePurge(t *testing.T) {
+	e := setup(t, "ok")
+	e.prov.Lock = locker{e.st}
+	ctx := context.Background()
+	c, err := e.prov.Create(ctx, provision.CreateRequest{ID: "del_1", Name: "D", Map: "chernarusplus"})
+	require.NoError(t, err)
+	require.Equal(t, jobs.StatusCompleted, e.waitJob(t, c.JobID).Status)
+	i, _ := e.st.R.GetInstance(ctx, "del_1")
+
+	// mod no deposito ligado por junction: o purge nao pode apagar o conteudo do deposito
+	modDir := filepath.Join(e.dir, "depot", "mods", "111", "1")
+	require.NoError(t, os.MkdirAll(modDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(modDir, "x.pbo"), []byte("pbo"), 0o640))
+	require.NoError(t, depot.CreateJunction(filepath.Join(i.RootPath, "server", "@111"), modDir))
+
+	_, _ = e.st.Write.Exec("UPDATE instances SET status='running' WHERE id='del_1'")
+	_, err = e.prov.Delete(ctx, "del_1", true)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err), "instancia rodando")
+	_, _ = e.st.Write.Exec("UPDATE instances SET status='stopped' WHERE id='del_1'")
+
+	d, err := e.prov.Delete(ctx, "del_1", true)
+	require.NoError(t, err)
+	assert.True(t, d.Purged)
+	assert.NoDirExists(t, i.RootPath)
+	assert.FileExists(t, filepath.Join(modDir, "x.pbo"), "o deposito continua intacto")
+	_, err = e.st.R.GetInstance(ctx, "del_1")
+	require.Error(t, err)
+	hist, _ := e.st.R.ListRevisions(ctx, "del_1")
+	assert.Empty(t, hist, "cascata no historico")
+
+	// o slot foi liberado
+	c2, err := e.prov.Create(ctx, provision.CreateRequest{ID: "del_2", Name: "D2", Map: "chernarusplus"})
+	require.NoError(t, err)
+	e.waitJob(t, c2.JobID)
+	i2, _ := e.st.R.GetInstance(ctx, "del_2")
+	assert.EqualValues(t, 0, i2.PortSlot)
+
+	// sem purge, os arquivos ficam
+	d, err = e.prov.Delete(ctx, "del_2", false)
+	require.NoError(t, err)
+	assert.DirExists(t, d.Root)
 }

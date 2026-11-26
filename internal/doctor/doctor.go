@@ -14,6 +14,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/netcheck"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -39,6 +40,8 @@ type Finding struct {
 // Options controla a execucao.
 type Options struct {
 	Fix bool // recria junctions quebradas de instancias paradas
+	// ListRules le as regras do Windows Firewall; nil usa firewall.ListAppRules (so leitura).
+	ListRules func(ctx context.Context) ([]firewall.AppRule, error)
 }
 
 // Run executa todas as verificacoes.
@@ -101,6 +104,51 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opt Options) 
 	}
 	for _, inst := range insts {
 		out = append(out, checkInstance(ctx, cfg, st, inst, opt)...)
+	}
+	out = append(out, checkFirewall(ctx, insts, opt)...)
+	return out
+}
+
+// checkFirewall avisa sobre regras Allow genericas (sem porta) para o executavel de uma instancia,
+// como as que o Windows cria no primeiro "Permitir acesso". Elas liberam tambem a porta RCon; o
+// Block de "ordd firewall sync" tem precedencia e as neutraliza (spec §4.2).
+func checkFirewall(ctx context.Context, insts []dbq.Instance, opt Options) []Finding {
+	if len(insts) == 0 {
+		return nil
+	}
+	list := opt.ListRules
+	if list == nil {
+		list = firewall.ListAppRules
+	}
+	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rules, err := list(lctx)
+	if err != nil {
+		return []Finding{{Level: Warn, Check: "firewall", Message: fmt.Sprintf("nao foi possivel ler as regras do Windows Firewall: %v", err)}}
+	}
+	var out []Finding
+	for _, inst := range insts {
+		exe, _ := filepath.Abs(filepath.Join(inst.RootPath, "server", "DayZServer_x64.exe"))
+		generic := firewall.Generic(rules, []string{exe})
+		if len(generic) == 0 {
+			continue
+		}
+		blockName := fmt.Sprintf("%s %s RCon bloqueio", firewall.Prefix, inst.ID)
+		blocked := false
+		for _, r := range rules {
+			if r.Name == blockName && strings.EqualFold(r.Action, "Block") && strings.EqualFold(r.Enabled, "True") {
+				blocked = true
+			}
+		}
+		f := Finding{Check: "firewall_generic", Instance: inst.ID}
+		if blocked {
+			f.Level = OK
+			f.Message = fmt.Sprintf("%d regra(s) Allow generica(s) (ex.: %q), neutralizadas pelo Block do RCon", len(generic), generic[0].Name)
+		} else {
+			f.Level = Warn
+			f.Message = fmt.Sprintf("%d regra(s) Allow generica(s) para o executavel (ex.: %q) liberam tambem a porta RCon %d: rode 'ordd firewall sync' (console elevado) ou remova-as", len(generic), generic[0].Name, inst.RconPort)
+		}
+		out = append(out, f)
 	}
 	return out
 }
