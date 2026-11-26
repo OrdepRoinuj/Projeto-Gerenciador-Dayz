@@ -279,8 +279,9 @@ func (c *Client) ImportLocal(ctx context.Context, req LocalImport) (LocalImporte
 
 // AuthResult espelha mods.AuthResult.
 type AuthResult struct {
-	OK        bool `json:"ok"`
-	NeedGuard bool `json:"need_guard"`
+	OK        bool   `json:"ok"`
+	NeedGuard bool   `json:"need_guard"`
+	User      string `json:"user"` // conta usada (ORD_STEAM_USER quando a CLI nao informa)
 }
 
 func (c *Client) SteamAuth(ctx context.Context, req SteamAuth) (AuthResult, error) {

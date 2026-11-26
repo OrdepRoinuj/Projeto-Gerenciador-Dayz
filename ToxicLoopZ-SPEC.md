@@ -2076,6 +2076,29 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * Apaga o `master.key.dpapi`, simulando o servidor perdido: o banco não abre.
   * Restaura pela cópia: o segredo TOTP volta a abrir, com a mesma chave, e a auditoria tem `secrets.export`.
 
+### 15.6 Validações reais (W4)
+
+**W4.1, serviço instalado (2026-11-26, máquina do operador, binários `0.1.0-w4` do commit `99470b3`, sem nenhuma instalação anterior):**
+
+* No console elevado do operador, seguindo o guia: `migrate up` (00001–00004), `secrets init` (chave nova na DPAPI), `secrets export` (cópia na Área de Trabalho, a mover para fora do servidor), `service install` e `Start-Service`. O `doctor` deu tudo `ok`, com o único aviso esperado do SteamCMD ainda não instalado.
+* **Conferido de fora, sem elevação:**
+  * Serviço `Running` e `AUTO_START`, na conta `NT SERVICE\ToxicLoopZDaemon`.
+  * O `ordd.log` mostra `ordd iniciando` (produção) e `API local pronta`: o serviço abriu o banco e a chave DPAPI como a conta virtual.
+  * O `ord.db`, criado pelo `migrate up` elevado antes da instalação, recebeu por herança o controle total do serviço (o `GrantService` propaga aos filhos). O `ordd.log` também.
+  * Um console sem elevação recebe acesso negado no pipe `\\.\pipe\ordd` e no `master.key.dpapi`, como pedem as ACLs.
+**W4.2, SteamCMD e login Steam (2026-11-26):**
+
+* SteamCMD oficial instalado em `C:\ToxicLoopZ\steamcmd` (assinatura válida da Valve Corp.). Ele se atualizou sozinho, rodando como a conta do serviço, e `steam_user` foi gravado no `ord.toml`. A sessão da conta do operador ficou no cache do SteamCMD.
+* **Bug real 1, Steam Guard:**
+  * A regra `steam guard` também casava com `Steam Guard code provided.`, linha que o SteamCMD imprime quando **aceita** o código. O runner tratava a linha como um novo pedido de código e matava o SteamCMD no meio do login (depois de `Waiting for user info...`), e a CLI dizia "o Steam recusou o codigo".
+  * A regra agora só casa com pedidos reais: `Steam Guard code:`, "enter the Steam Guard" (código por e-mail), `Two-factor code:`, `need two-factor`, `Invalid Login Auth Code` e `Account Logon Denied`.
+  * O teste usa as linhas reais do `console_log.txt`, e o SteamCMD falso passou a imprimir a confirmação. Com a regra antiga o `TestAuth` falha, o que prova que ele pega o bug.
+* **Bug real 2, conta errada chegando à Steam:**
+  * O operador copiou o usuário de exemplo do guia (`sua_conta`). O `ord steam auth` aceitou e tentou na Steam duas vezes (`Invalid Password`), gastando tentativas que contam para o bloqueio da conta.
+  * Agora o daemon só aceita a conta de `ORD_STEAM_USER`, que é a que os downloads usam. Outra conta é recusada **sem chegar à Steam** (exit 2), e sem `--user` vale a conta configurada.
+* As duas correções ficaram para a próxima versão instalada; os binários `0.1.0-w4` do serviço ainda têm os bugs. A sessão já está em cache, então isso não bloqueia o W4.
+* **Falta no W4:** primeira instância real (que também confirma se o DayZ Server baixa com `+login anonymous`, como diz o §5.1), `firewall sync` com instância, reboot com instância rodando (T-9 e T-18), Discord e HTTPS.
+
 ---
 
 ## Apêndice A — Histórico de Revisões

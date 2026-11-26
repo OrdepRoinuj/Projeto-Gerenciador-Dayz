@@ -276,6 +276,15 @@ func TestSteamAuthWithGuard(t *testing.T) {
 	_, _, code = h.ord(t, "", "steam", "auth", "--user", "dono_dayz")
 	assert.Equal(t, cli.ExitUsage, code, "sem terminal exige --password-stdin")
 
+	// sem --user vale ORD_STEAM_USER; outra conta e recusada sem tentar na Steam (spec 15.6)
+	t.Setenv("ORD_FAKE_STEAM_MODE", "")
+	_, errOut, code = h.ord(t, "certa\n", "steam", "auth", "--password-stdin")
+	require.Zero(t, code, errOut)
+	assert.Contains(t, errOut, "sessao Steam de dono_dayz")
+	_, errOut, code = h.ord(t, "certa\n", "steam", "auth", "--user", "sua_conta", "--password-stdin")
+	assert.Equal(t, cli.ExitUsage, code, errOut)
+	assert.Contains(t, errOut, "nada foi enviado a Steam")
+
 	rows, _ := h.st.R.ListAuditChain(context.Background())
 	for _, r := range rows {
 		assert.NotContains(t, r.MetadataJson, "certa", "a senha nunca vai para a auditoria")

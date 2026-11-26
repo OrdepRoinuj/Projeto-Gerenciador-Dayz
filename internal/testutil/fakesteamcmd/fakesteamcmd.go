@@ -145,6 +145,11 @@ func fakeLogin(l []string) {
 		time.Sleep(time.Minute)
 		os.Exit(5)
 	}
+	if len(l) >= 3 {
+		// como o SteamCMD real: confirma o codigo antes de logar (spec 15.6: a deteccao do Steam
+		// Guard nao pode confundir esta linha com um pedido de codigo)
+		fmt.Println("Steam Guard code provided.")
+	}
 	fmt.Printf("Logging in user '%s' to Steam Public...OK\nWaiting for user info...OK\n", user)
 }
 

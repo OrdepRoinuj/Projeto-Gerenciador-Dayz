@@ -50,7 +50,10 @@ var (
 		re        *regexp.Regexp
 		transient bool
 	}{
-		{FailSteamGuard, regexp.MustCompile(`(?i)steam guard|two-factor|Invalid Login Auth Code|need two-factor`), false},
+		// So o que e de fato um pedido de codigo: "Steam Guard code provided." (o SteamCMD aceitou o
+		// codigo) NAO pode casar, senao o login e morto no meio e o operador ouve "codigo recusado"
+		// (achado na validacao real, spec 15.6).
+		{FailSteamGuard, regexp.MustCompile(`(?i)steam guard code:|enter the steam guard|two-factor code:|need two-factor|invalid login auth code|account logon denied`), false},
 		{FailAuthRequired, regexp.MustCompile(`(?i)^password:|cached credentials not found|No cached credentials`), false},
 		{FailLogin, regexp.MustCompile(`(?i)login failure|invalid password|FAILED login|rate limit exceeded`), false},
 		{FailNoSubscribe, regexp.MustCompile(`(?i)no subscription|not owned`), false},

@@ -265,3 +265,25 @@ func TestAuth(t *testing.T) {
 	_, err = e.m.Auth(ctx, "dono_dayz", "errada", "")
 	assert.Equal(t, cli.ExitAuth, cli.Code(err))
 }
+
+// Validacao real (spec 15.6): um usuario de exemplo ("sua_conta") chegou a Steam e gastou tentativas.
+func TestAuthOnlyConfiguredAccount(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	// modo que faria o SteamCMD falso travar: se ele fosse chamado, o teste demoraria um minuto
+	t.Setenv("ORD_FAKE_STEAM_MODE", "needguard")
+	start := time.Now()
+	_, err := e.m.Auth(ctx, "sua_conta", "certa", "")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	assert.Contains(t, err.Error(), "dono_dayz")
+	assert.Less(t, time.Since(start), 5*time.Second, "recusado antes de chamar o SteamCMD")
+
+	t.Setenv("ORD_FAKE_STEAM_MODE", "")
+	r, err := e.m.Auth(ctx, "", "certa", "")
+	require.NoError(t, err)
+	assert.Equal(t, "dono_dayz", r.User, "sem usuario vale ORD_STEAM_USER")
+	r, err = e.m.Auth(ctx, "DONO_DAYZ", "certa", "")
+	require.NoError(t, err, "nome de conta Steam nao diferencia maiusculas")
+	assert.True(t, r.OK)
+}

@@ -274,9 +274,6 @@ func steamAuthCmd(g *globals) *cobra.Command {
 		Short: "Login no SteamCMD com Steam Guard; grava a sessao em cache (a senha nunca e guardada)",
 		Args:  exactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if user == "" {
-				return cli.Codef(cli.ExitUsage, "--user e obrigatorio")
-			}
 			reader := bufio.NewReader(g.io.In)
 			readLine := func(prompt string, secret bool) (string, error) {
 				if g.io.Interactive {
@@ -296,7 +293,11 @@ func steamAuthCmd(g *globals) *cobra.Command {
 			if !g.io.Interactive && !pwStdin {
 				return cli.Codef(cli.ExitUsage, "sem terminal: use --password-stdin")
 			}
-			pw, err := readLine("Senha Steam de "+user+": ", true)
+			label := user
+			if label == "" {
+				label = "da conta de ORD_STEAM_USER"
+			}
+			pw, err := readLine("Senha Steam de "+label+": ", true)
 			if err != nil || pw == "" {
 				return cli.Codef(cli.ExitUsage, "senha nao informada")
 			}
@@ -322,11 +323,11 @@ func steamAuthCmd(g *globals) *cobra.Command {
 					return cli.Codef(cli.ExitAuth, "o Steam recusou o codigo")
 				}
 			}
-			g.info("sessao Steam de %s gravada no cache do SteamCMD", user)
+			g.info("sessao Steam de %s gravada no cache do SteamCMD", res.User)
 			return g.emit(res, func(io.Writer) {})
 		},
 	}
-	c.Flags().StringVar(&user, "user", "", "conta Steam dona do DayZ (a mesma de ORD_STEAM_USER)")
+	c.Flags().StringVar(&user, "user", "", "conta Steam (opcional: padrao ORD_STEAM_USER; outra conta e recusada sem tentar na Steam)")
 	c.Flags().BoolVar(&pwStdin, "password-stdin", false, "le a senha (e, se pedido, o codigo) da entrada padrao")
 	return c
 }

@@ -383,23 +383,37 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 
 // AuthResult e o resultado de um login interativo.
 type AuthResult struct {
-	OK        bool `json:"ok"`
-	NeedGuard bool `json:"need_guard"`
+	OK        bool   `json:"ok"`
+	NeedGuard bool   `json:"need_guard"`
+	User      string `json:"user"` // conta usada (a de ORD_STEAM_USER quando a CLI nao informa)
 }
 
 // Auth faz login no SteamCMD para gravar a sessao em cache. A senha e o codigo nao sao guardados.
+//
+// So aceita a conta de ORD_STEAM_USER: e a que os downloads usam, e cada tentativa recusada conta
+// para o bloqueio da Steam. Um usuario diferente (ex.: um texto de exemplo copiado de um guia) e
+// recusado aqui, sem chegar a Steam (achado na validacao real, spec 15.6).
 func (m *Manager) Auth(ctx context.Context, user, password, guardCode string) (AuthResult, error) {
-	if user == "" || password == "" {
-		return AuthResult{}, usage("usuario e senha sao obrigatorios")
+	if m.Cfg.SteamUser == "" {
+		return AuthResult{}, usage("%v", ErrNoSteamUser)
+	}
+	if user == "" {
+		user = m.Cfg.SteamUser
+	}
+	if !strings.EqualFold(user, m.Cfg.SteamUser) {
+		return AuthResult{}, usage("a conta configurada em ORD_STEAM_USER e %q; o login com %q nao seria usado pelos downloads (nada foi enviado a Steam)", m.Cfg.SteamUser, user)
+	}
+	if password == "" {
+		return AuthResult{}, usage("a senha e obrigatoria")
 	}
 	// Sem retentativas: repetir login pode bloquear a conta. Usa a mesma trava da fila do SteamCMD.
 	_, err := m.Runner.RunOnce(ctx, steamcmd.LoginArgs(user, password, guardCode), nil)
 	var se *steamcmd.Error
 	switch {
 	case err == nil:
-		return AuthResult{OK: true}, nil
+		return AuthResult{OK: true, User: user}, nil
 	case errors.As(err, &se) && se.Code == steamcmd.FailSteamGuard:
-		return AuthResult{NeedGuard: true}, nil
+		return AuthResult{NeedGuard: true, User: user}, nil
 	case errors.As(err, &se) && (se.Code == steamcmd.FailLogin || se.Code == steamcmd.FailAuthRequired):
 		return AuthResult{}, cli.Codef(cli.ExitAuth, "login Steam recusado (%s)", se.Code)
 	default:
