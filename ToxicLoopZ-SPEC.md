@@ -2114,7 +2114,18 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O processo `DayZServer_x64` abriu **só** 2302, 2304 e 27016 em `0.0.0.0`, e o RCon 2310 **só em `127.0.0.1`** (essência do T-11 e do T-12).
   * As duas regras de firewall existem como pedido.
   * Uma consulta A2S local respondeu com o nome "DIE Chernarus #1".
-* **Falta no W4:** reboot com a instância rodando (T-9 e T-18), Discord e HTTPS.
+**W4.4, reboot do Windows com a instância rodando (2026-11-26, T-9):**
+
+* Antes: `chernarus_1` rodando (PID 25792), serviço com `ACCEPTS_PRESHUTDOWN` e `PreshutdownTimeout = 120000` ms no registro, `storage_1` com 60 arquivos.
+* **No desligamento:**
+  * O RPT mostra `16:13:41.868 [LOCK] Server was locked.`, o `#lock` mandado pelo serviço no PRESHUTDOWN.
+  * O servidor terminou sozinho às 16:13:56 com `--- Termination successfully completed ---`, uns 15 s depois. O `ordd.log` registra `instancia parada` e então `ordd encerrado`. O Windows só reiniciou depois disso.
+* **Na volta:**
+  * Boot do Windows às 16:14:17, serviço de pé sozinho às 16:14:31.
+  * A reconciliação viu `instancia parada com desired_state=running: iniciando` e relançou a instância (PID 11852). Ela ficou **pronta às 16:16:00 (84 s)**, com as mesmas portas (RCon só em `127.0.0.1`).
+* **Persistência:** `storage_1` foi de 60 para 61 arquivos (+11 KB, o save final), e o servidor subiu sobre ela normalmente. O `desired_state` foi preservado, como pede o §3.2.
+* **T-18:** a espera do SCM foi validada com 1 instância. O cenário de 3 instâncias simultâneas fica para quando houver mais de uma.
+* **Falta no W4:** Discord e HTTPS.
 
 ---
 
