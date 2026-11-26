@@ -1,0 +1,247 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams } from "react-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
+import { api, apiBlob, ApiError, apiUpload } from "../api";
+import { useAuth } from "../auth";
+import { atLeast, roleFor } from "../roles";
+import { useXmlFile } from "../xml";
+import { eventGroups, playerGroups, posXML, toLatLng, type SpawnGroup, type SpawnPoint } from "../spawns";
+import { FileHead } from "../components/FileHead";
+
+interface MapInfo {
+  map: string;
+  world_size: number;
+  source: "configured" | "builtin" | "unknown";
+  has_image: boolean;
+}
+
+const sections = [
+  { id: "fresh", label: "Personagem novo (fresh)" },
+  { id: "hop", label: "Troca de servidor (hop)" },
+  { id: "travel", label: "Viagem (travel)" },
+];
+
+const errText = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
+
+export function ContentMap() {
+  const { slug = "" } = useParams();
+  const { me } = useAuth();
+  const canEdit = atLeast(roleFor(me, slug), "admin");
+  const canConfigure = atLeast(me?.global_role ?? "none", "admin");
+  const qc = useQueryClient();
+  const info = useQuery({ queryKey: ["content", slug, "map"], queryFn: () => api<MapInfo>(`/v1/instances/${slug}/content/map`), enabled: !!slug, retry: false });
+  const map = info.data?.map ?? "";
+  const size = info.data?.world_size || 0;
+
+  const [layer, setLayer] = useState<"player" | "event">("player");
+  const [section, setSection] = useState("fresh");
+  const players = useXmlFile(slug, "cfgplayerspawnpoints.xml");
+  const events = useXmlFile(slug, "cfgeventspawns.xml");
+  const file = layer === "player" ? players : events;
+  const groups: SpawnGroup[] = useMemo(() => (layer === "player" ? playerGroups(players.view?.root, section) : eventGroups(events.view?.root)), [layer, section, players.view, events.view]);
+  const [groupLabel, setGroupLabel] = useState("");
+  const group = groups.find((g) => g.label === groupLabel) ?? (layer === "player" ? undefined : groups.find((g) => g.points.length > 0));
+  const [selected, setSelected] = useState<SpawnPoint | null>(null);
+  const [adding, setAdding] = useState(false);
+
+  // pontos mostrados: grupos de jogador todos (o escolhido em destaque); eventos so o escolhido
+  const shown = layer === "player" ? groups.flatMap((g) => g.points) : (group?.points ?? []);
+
+  const add = (x: number, z: number) => {
+    if (!group || !canEdit) return;
+    file.edit.mutate([{ op: "append", path: group.path, xml: posXML(x, z, layer === "event") }]);
+  };
+  const remove = () => {
+    if (!selected) return;
+    file.edit.mutate([{ op: "remove", path: selected.path }], { onSuccess: () => setSelected(null) });
+  };
+
+  return (
+    <>
+      <FileHead title="Spawns no mapa" slug={slug} view={file.view} extra={map && <span className="mono"> · {map}</span>} />
+      {(info.error || file.loadError || file.view?.error) && <div className="card alert">{errText(info.error) ?? file.loadError ?? file.view?.error}</div>}
+      {info.data && <MapSettings info={info.data} canConfigure={canConfigure} onSaved={() => void qc.invalidateQueries({ queryKey: ["content", slug, "map"] })} />}
+      <div className="card inline-form">
+        <div className="tabs compact" role="tablist" aria-label="Camada">
+          <button type="button" role="tab" aria-selected={layer === "player"} className={layer === "player" ? "tab active" : "tab"} onClick={() => (setLayer("player"), setGroupLabel(""), setSelected(null), setAdding(false))}>
+            Jogadores
+          </button>
+          <button type="button" role="tab" aria-selected={layer === "event"} className={layer === "event" ? "tab active" : "tab"} onClick={() => (setLayer("event"), setGroupLabel(""), setSelected(null), setAdding(false))}>
+            Eventos
+          </button>
+        </div>
+        {layer === "player" && (
+          <select aria-label="Seção" value={section} onChange={(e) => (setSection(e.target.value), setGroupLabel(""), setSelected(null))}>
+            {sections.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        )}
+        <select aria-label={layer === "player" ? "Grupo" : "Evento"} value={group?.label ?? ""} onChange={(e) => (setGroupLabel(e.target.value), setSelected(null))}>
+          {layer === "player" && <option value="">todos os grupos</option>}
+          {groups.map((g) => (
+            <option key={g.label} value={g.label}>
+              {g.label} ({g.points.length})
+            </option>
+          ))}
+        </select>
+        {canEdit && (
+          <label className="check">
+            <input type="checkbox" checked={adding} disabled={!group || size <= 0} onChange={(e) => setAdding(e.target.checked)} /> clique no mapa adiciona ponto{group ? ` em ${group.label}` : " (escolha um grupo)"}
+          </label>
+        )}
+        <span className="grow" />
+        <span className="small muted">{shown.length} ponto(s)</span>
+      </div>
+      {file.view && !file.view.exists && <div className="card notice">Esta missão não tem {file.view.path}.</div>}
+      {size > 0 ? (
+        <SpawnMap
+          map={map}
+          size={size}
+          hasImage={!!info.data?.has_image}
+          points={shown}
+          highlight={layer === "player" ? group?.label : undefined}
+          selected={selected}
+          onSelect={setSelected}
+          onAdd={adding ? add : undefined}
+        />
+      ) : (
+        info.data && <div className="card notice">Configure o tamanho do mundo deste mapa para posicionar os pontos.</div>
+      )}
+      {selected && (
+        <div className="card inline-form">
+          <span className="strong">{selected.owner}</span>
+          <span className="mono small">
+            x {selected.x.toFixed(2)} · z {selected.z.toFixed(2)}
+          </span>
+          {canEdit && (
+            <button type="button" className="btn danger" disabled={file.edit.isPending} onClick={remove}>
+              Remover ponto
+            </button>
+          )}
+          <button type="button" className="btn" onClick={() => setSelected(null)}>
+            Fechar
+          </button>
+        </div>
+      )}
+      {file.editError && <div className="form-error">{file.editError}</div>}
+      <p className="small muted">As mudanças vão para o rascunho; o arquivo só muda no disco ao publicar. A imagem do mapa é enviada por você e fica só neste servidor.</p>
+    </>
+  );
+}
+
+function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfigure: boolean; onSaved: () => void }) {
+  const [sizeText, setSizeText] = useState(info.world_size ? String(info.world_size) : "");
+  const save = useMutation({ mutationFn: () => api(`/v1/maps/${info.map}`, { method: "PUT", body: { world_size: Number(sizeText) } }), onSuccess: onSaved });
+  const upload = useMutation({ mutationFn: (f: File) => apiUpload(`/v1/maps/${info.map}/image`, f), onSuccess: onSaved });
+  const source = { configured: "configurado", builtin: "padrão do ToxicLoopZ", unknown: "desconhecido" }[info.source];
+  return (
+    <div className="card inline-form">
+      <span className="small">
+        Mapa <span className="mono strong">{info.map}</span> · mundo {info.world_size ? `${info.world_size} m` : "?"} ({source}) · {info.has_image ? "com imagem" : "sem imagem"}
+      </span>
+      {canConfigure && (
+        <>
+          <label className="inline-label">
+            lado do mundo (m)
+            <input aria-label="Tamanho do mundo" className="num-input" value={sizeText} onChange={(e) => setSizeText(e.target.value)} />
+          </label>
+          <button type="button" className="btn" disabled={!/^\d+(\.\d+)?$/.test(sizeText) || Number(sizeText) === info.world_size || save.isPending} onClick={() => save.mutate()}>
+            Salvar tamanho
+          </button>
+          <label className="btn file-btn">
+            {info.has_image ? "Trocar imagem" : "Enviar imagem"}
+            <input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => e.target.files?.[0] && upload.mutate(e.target.files[0])} />
+          </label>
+        </>
+      )}
+      {(errText(save.error) || errText(upload.error)) && <span className="form-error">{errText(save.error) ?? errText(upload.error)}</span>}
+      {!info.has_image && <span className="small muted">Envie uma imagem quadrada do mapa inteiro (PNG, JPEG ou WebP, até 32 MB), com o norte para cima.</span>}
+    </div>
+  );
+}
+
+interface MapProps {
+  map: string;
+  size: number;
+  hasImage: boolean;
+  points: SpawnPoint[];
+  highlight?: string;
+  selected: SpawnPoint | null;
+  onSelect: (p: SpawnPoint) => void;
+  onAdd?: (x: number, z: number) => void;
+}
+
+/** Leaflet com CRS.Simple: 1 unidade = 1 metro; lat = z, lng = x. */
+function SpawnMap({ map, size, hasImage, points, highlight, selected, onSelect, onAdd }: MapProps) {
+  const div = useRef<HTMLDivElement>(null);
+  const lmap = useRef<L.Map | null>(null);
+  const layer = useRef<L.LayerGroup | null>(null);
+  const overlay = useRef<L.Layer | null>(null);
+  const renderer = useRef(L.canvas({ padding: 0.5 }));
+  const handlers = useRef({ onSelect, onAdd });
+  handlers.current = { onSelect, onAdd };
+  const [cursor, setCursor] = useState<[number, number] | null>(null);
+
+  const img = useQuery({
+    queryKey: ["map-image", map, hasImage],
+    queryFn: async () => URL.createObjectURL(await apiBlob(`/v1/maps/${map}/image`)),
+    enabled: hasImage && !!map,
+    staleTime: Infinity,
+  });
+
+  useEffect(() => {
+    if (!div.current) return;
+    const m = L.map(div.current, { crs: L.CRS.Simple, minZoom: -6, maxZoom: 3, zoomSnap: 0.25, attributionControl: false });
+    m.on("click", (e: L.LeafletMouseEvent) => handlers.current.onAdd?.(e.latlng.lng, e.latlng.lat));
+    m.on("mousemove", (e: L.LeafletMouseEvent) => setCursor([e.latlng.lng, e.latlng.lat]));
+    m.on("mouseout", () => setCursor(null));
+    layer.current = L.layerGroup().addTo(m);
+    lmap.current = m;
+    return () => {
+      m.remove();
+      lmap.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const m = lmap.current;
+    if (!m) return;
+    const bounds = L.latLngBounds([0, 0], [size, size]);
+    overlay.current?.remove();
+    overlay.current = img.data ? L.imageOverlay(img.data, bounds).addTo(m) : L.rectangle(bounds, { color: "#555", weight: 1, fill: true, fillColor: "#1b1d22", fillOpacity: 1, interactive: false }).addTo(m);
+    m.setMaxBounds(bounds.pad(0.2));
+    m.fitBounds(bounds);
+  }, [size, img.data]);
+
+  useEffect(() => () => void (img.data && URL.revokeObjectURL(img.data)), [img.data]);
+
+  useEffect(() => {
+    const g = layer.current;
+    if (!g) return;
+    g.clearLayers();
+    for (const p of points) {
+      const isSel = selected !== null && p.owner === selected.owner && p.x === selected.x && p.z === selected.z;
+      const dim = highlight !== undefined && p.owner !== highlight;
+      const color = isSel ? "#ffd60a" : dim ? "#8b8d98" : "#e5484d";
+      L.circleMarker(toLatLng(p.x, p.z), { renderer: renderer.current, radius: isSel ? 7 : 5, color, weight: 2, fillColor: color, fillOpacity: dim ? 0.3 : 0.7 })
+        .bindTooltip(`${p.owner} · ${p.x.toFixed(0)}, ${p.z.toFixed(0)}`)
+        .on("click", (e) => {
+          L.DomEvent.stopPropagation(e);
+          handlers.current.onSelect(p);
+        })
+        .addTo(g);
+    }
+  }, [points, highlight, selected]);
+
+  return (
+    <div className="card map-card">
+      <div ref={div} className={onAdd ? "spawn-map adding" : "spawn-map"} aria-label="Mapa de spawns" />
+      <div className="map-cursor mono small">{cursor ? `x ${cursor[0].toFixed(0)} · z ${cursor[1].toFixed(0)}` : " "}</div>
+    </div>
+  );
+}

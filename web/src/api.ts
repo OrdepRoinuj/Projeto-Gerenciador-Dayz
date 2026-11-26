@@ -225,6 +225,30 @@ export async function apiText(path: string): Promise<string> {
   return resp.text();
 }
 
+/** Baixa um binario autenticado (ex.: imagem do mapa, que um img nao pediria com o token). */
+export async function apiBlob(path: string): Promise<Blob> {
+  const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin" });
+  let resp = await send();
+  if (resp.status === 401 && (await refresh())) resp = await send();
+  if (!resp.ok) throw await parseError(resp);
+  return resp.blob();
+}
+
+/** Envia um arquivo como corpo bruto (PUT). */
+export async function apiUpload<T>(path: string, file: Blob): Promise<T> {
+  const send = () =>
+    fetch(path, {
+      method: "PUT",
+      headers: { ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}), "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+      credentials: "same-origin",
+    });
+  let resp = await send();
+  if (resp.status === 401 && (await refresh())) resp = await send();
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as T;
+}
+
 export interface Settings {
   snapshot: {
     instance: Record<string, unknown>;

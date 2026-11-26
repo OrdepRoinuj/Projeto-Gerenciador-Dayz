@@ -361,7 +361,7 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 	fs.checkEvents(addFix)
 
 	// 9. coordenadas fora do mundo
-	if size, ok := WorldSize[mapName(fs.inst)]; ok {
+	if size, ok := s.worldSize(ctx, mapName(fs.inst)); ok {
 		fs.checkCoords(eventSpawnsFile, size)
 		fs.checkCoords(playerSpawnsFile, size)
 	}

@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
 	"strconv"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
@@ -28,6 +30,25 @@ type ContentControl interface {
 	PatchTypes(ctx context.Context, id string, changes []content.TypeChange, expectRev int64, by string) (int64, []string, error)
 	XMLTree(ctx context.Context, id, rel string) (content.XMLView, error)
 	ApplyXMLOps(ctx context.Context, id, rel string, ops []content.XMLOp, expectRev int64, by string) (int64, error)
+	JSONTree(ctx context.Context, id, rel string) (content.JSONView, error)
+	ApplyJSONOps(ctx context.Context, id, rel string, ops []content.JSONOp, expectRev int64, by string) (int64, error)
+	MapOf(ctx context.Context, id string) (string, error)
+	Map(ctx context.Context, m string) (content.MapInfo, error)
+	SetWorldSize(ctx context.Context, m string, size float64, by string) error
+	SaveMapImage(ctx context.Context, m string, r io.Reader, by string) error
+	MapImage(ctx context.Context, m string) (*os.File, string, error)
+}
+
+// JSONEdit e o corpo de POST .../content/json.
+type JSONEdit struct {
+	Path     string           `json:"path"`
+	DraftRev int64            `json:"draft_rev"`
+	Ops      []content.JSONOp `json:"ops"`
+}
+
+// MapSize e o corpo de PUT /v1/maps/{map}.
+type MapSize struct {
+	WorldSize float64 `json:"world_size"`
 }
 
 // XMLEdit e o corpo de POST .../content/xml.
@@ -100,6 +121,132 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /v1/instances/{id}/content/types", s.contentPatchTypes)
 	mux.HandleFunc("GET /v1/instances/{id}/content/xml", s.contentXML)
 	mux.HandleFunc("POST /v1/instances/{id}/content/xml", s.contentXMLEdit)
+	mux.HandleFunc("GET /v1/instances/{id}/content/json", s.contentJSON)
+	mux.HandleFunc("POST /v1/instances/{id}/content/json", s.contentJSONEdit)
+	mux.HandleFunc("GET /v1/instances/{id}/content/map", s.contentMap)
+	mux.HandleFunc("GET /v1/maps/{map}", s.mapGet)
+	mux.HandleFunc("PUT /v1/maps/{map}", s.mapPut)
+	mux.HandleFunc("GET /v1/maps/{map}/image", s.mapImage)
+	mux.HandleFunc("PUT /v1/maps/{map}/image", s.mapImagePut)
+}
+
+// contentJSON devolve um arquivo JSON da missao (telas Gameplay e Loadout).
+func (s *Server) contentJSON(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.JSONTree(r.Context(), r.PathValue("id"), r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentJSONEdit(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req JSONEdit
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	id := r.PathValue("id")
+	rev, err := s.Content.ApplyJSONOps(s.opCtx(), id, req.Path, req.Ops, req.DraftRev, actorOf(r))
+	s.record(r, id, "content.json_edit", err, map[string]any{"path": req.Path, "ops": len(req.Ops)})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, DraftRev{DraftRev: rev})
+}
+
+// contentMap devolve o mapa da instancia com tamanho do mundo e imagem (tela Spawns no mapa).
+func (s *Server) contentMap(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	m, err := s.Content.MapOf(r.Context(), r.PathValue("id"))
+	if err == nil && m == "" {
+		err = cli.Codef(cli.ExitUsage, "a instancia nao tem missao configurada")
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	info, err := s.Content.Map(r.Context(), m)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) mapGet(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	info, err := s.Content.Map(r.Context(), r.PathValue("map"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) mapPut(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req MapSize
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	m := r.PathValue("map")
+	err := s.Content.SetWorldSize(s.opCtx(), m, req.WorldSize, actorOf(r))
+	s.record(r, "", "map.world_size", err, map[string]any{"map": m, "world_size": req.WorldSize})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	s.mapGet(w, r)
+}
+
+func (s *Server) mapImage(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	f, ct, err := s.Content.MapImage(r.Context(), r.PathValue("map"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, "", st.ModTime(), f)
+}
+
+func (s *Server) mapImagePut(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	m := r.PathValue("map")
+	err := s.Content.SaveMapImage(s.opCtx(), m, http.MaxBytesReader(w, r.Body, content.MapImageMaxMB<<20+1), actorOf(r))
+	s.record(r, "", "map.image", err, map[string]any{"map": m})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	s.mapGet(w, r)
 }
 
 // contentXML devolve a arvore de um arquivo XML da missao (telas Eventos, Anexos, Presets, Globais, Clima).

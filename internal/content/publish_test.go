@@ -93,7 +93,7 @@ func newEnv(t *testing.T) *env {
 		RconPort: 2310, RconPasswordEnc: "x", CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
 	ev := &events{}
 	life := &fakeLife{st: st}
-	s := &Service{Cfg: &config.Config{ContentMaxFileMB: 5, ContentHistoryMax: 50}, Store: st, Life: life, OnEvent: ev.add}
+	s := &Service{Cfg: &config.Config{DataDir: dir, ContentMaxFileMB: 5, ContentHistoryMax: 50}, Store: st, Life: life, OnEvent: ev.add}
 	return &env{s: s, st: st, mission: mission, ev: ev, life: life}
 }
 

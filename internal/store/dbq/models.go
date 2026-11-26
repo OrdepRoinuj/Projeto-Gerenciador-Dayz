@@ -193,6 +193,14 @@ type Job struct {
 	FinishedAt   *int64
 }
 
+type MapSetting struct {
+	Map       string
+	WorldSize *float64
+	ImageExt  *string
+	UpdatedBy string
+	UpdatedAt int64
+}
+
 type Mod struct {
 	WorkshopID      string
 	Name            string

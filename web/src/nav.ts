@@ -23,7 +23,7 @@ export interface Area {
   screens: Screen[];
 }
 
-// Spec §12.2. Gameplay, Loadout de spawn e Spawns no mapa entram na fatia 6 da F3.
+// Spec §12.2.
 export const areas: Area[] = [
   {
     id: "ops",
@@ -50,6 +50,9 @@ export const areas: Area[] = [
       { id: "presets", label: "Presets", path: "/content/:slug/presets", min: "viewer", scope: "any", icon: "box" },
       { id: "globals", label: "Globais", path: "/content/:slug/globals", min: "viewer", scope: "any", icon: "sliders" },
       { id: "weather", label: "Clima", path: "/content/:slug/weather", min: "viewer", scope: "any", icon: "server" },
+      { id: "gameplay", label: "Gameplay", path: "/content/:slug/gameplay", min: "viewer", scope: "any", icon: "sliders" },
+      { id: "loadout", label: "Loadout de spawn", path: "/content/:slug/loadout", min: "viewer", scope: "any", icon: "box" },
+      { id: "map", label: "Spawns no mapa", path: "/content/:slug/map", min: "viewer", scope: "any", icon: "grid" },
       { id: "validate", label: "Validador", path: "/content/:slug/validate", min: "viewer", scope: "any", icon: "shield" },
       { id: "publish", label: "Rascunho e publicação", path: "/content/:slug/publish", min: "viewer", scope: "any", icon: "archive" },
     ],

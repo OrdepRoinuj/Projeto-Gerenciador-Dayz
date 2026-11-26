@@ -1,8 +1,7 @@
 import type { ReactNode } from "react";
-import type { XMLView } from "../xml";
 
 /** Cabecalho comum das telas de arquivo do Editor. */
-export function FileHead({ title, slug, view, extra, children }: { title: string; slug: string; view?: XMLView; extra?: ReactNode; children?: ReactNode }) {
+export function FileHead({ title, slug, view, extra, children }: { title: string; slug: string; view?: { path: string; in_draft: boolean }; extra?: ReactNode; children?: ReactNode }) {
   return (
     <header className="page-head">
       <div>

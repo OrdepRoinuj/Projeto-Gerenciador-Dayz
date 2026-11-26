@@ -374,5 +374,24 @@ input.invalid { border-color: var(--red); }
 .wide-editor { grid-template-columns: minmax(280px, 0.8fr) minmax(0, 1.2fr); }
 .list-col { max-height: calc(100vh - 220px); overflow: auto; }
 .weather-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
-.weather-row > .mono { width: 100px; }.stack label.inline-label { flex-direction: row; align-items: center; }
+.weather-row > .mono { width: 100px; }
+.stack label.inline-label { flex-direction: row; align-items: center; }
 .weather-row .inline-label input { width: 80px; }
+
+/* F3 fatia 6: Gameplay, Loadout, Spawns no mapa */
+.text-input { width: 260px; }
+.code-area {
+  width: 100%; min-height: 360px; resize: vertical; padding: 12px; font-family: var(--mono); font-size: 13px; line-height: 1.5;
+  background: var(--panel-2, #14161a); color: var(--text); border: 1px solid var(--line); border-radius: 6px; tab-size: 4; white-space: pre;
+}
+.code-area:focus { border-color: var(--red); outline: none; }
+.warn-card { border-left: 3px solid #f5a524; }
+.tabs.compact { margin-bottom: 0; border-bottom: none; }
+.file-btn { cursor: pointer; }
+.map-card { padding: 0; overflow: hidden; }
+.spawn-map { height: calc(100vh - 330px); min-height: 420px; background: #0e0f12; }
+.spawn-map.adding { cursor: crosshair; }
+.spawn-map.adding .leaflet-interactive { cursor: pointer; }
+.map-cursor { padding: 6px 12px; color: var(--muted); border-top: 1px solid var(--line); }
+.spawn-map.leaflet-container { background: #0e0f12; }
+.card h2 .mono { text-transform: none; }

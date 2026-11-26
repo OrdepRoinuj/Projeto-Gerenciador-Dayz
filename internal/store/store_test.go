@@ -51,7 +51,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 3)
+	require.Len(t, st, 4)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}

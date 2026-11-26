@@ -211,8 +211,11 @@ func (s *Service) Save(ctx context.Context, id, rel string, content []byte, expe
 		case exists:
 			base, baseContent = ptr(sha(disk)), gz(disk)
 		}
-		return q.UpsertDraftFile(ctx, dbq.UpsertDraftFileParams{InstanceID: id, RelPath: key, BaseSha256: base, BaseContent: baseContent,
-			NewContent: content, UpdatedBy: by, UpdatedAt: s.now().UnixMilli()})
+		if err := q.UpsertDraftFile(ctx, dbq.UpsertDraftFileParams{InstanceID: id, RelPath: key, BaseSha256: base, BaseContent: baseContent,
+			NewContent: content, UpdatedBy: by, UpdatedAt: s.now().UnixMilli()}); err != nil {
+			return err
+		}
+		return markGameplay(ctx, q, id, key)
 	})
 }
 

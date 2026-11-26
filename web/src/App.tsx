@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router";
 import { useAuth } from "./auth";
 import { Layout } from "./components/Layout";
@@ -20,6 +21,11 @@ import { ContentAttachments } from "./pages/ContentAttachments";
 import { ContentPresets } from "./pages/ContentPresets";
 import { ContentGlobals } from "./pages/ContentGlobals";
 import { ContentWeather } from "./pages/ContentWeather";
+import { ContentGameplay } from "./pages/ContentGameplay";
+import { ContentLoadout } from "./pages/ContentLoadout";
+
+// O Leaflet so baixa quando alguem abre Spawns no mapa.
+const ContentMap = lazy(() => import("./pages/ContentMap").then((m) => ({ default: m.ContentMap })));
 
 export function App() {
   const { status } = useAuth();
@@ -64,6 +70,9 @@ export function App() {
         <Route path="/content/:slug/presets" element={<ContentPresets />} />
         <Route path="/content/:slug/globals" element={<ContentGlobals />} />
         <Route path="/content/:slug/weather" element={<ContentWeather />} />
+        <Route path="/content/:slug/gameplay" element={<ContentGameplay />} />
+        <Route path="/content/:slug/loadout" element={<ContentLoadout />} />
+        <Route path="/content/:slug/map" element={<Suspense fallback={<p className="muted">Carregando o mapa…</p>}><ContentMap /></Suspense>} />
         <Route path="*" element={<Navigate to="/ops/overview" replace />} />
       </Route>
     </Routes>

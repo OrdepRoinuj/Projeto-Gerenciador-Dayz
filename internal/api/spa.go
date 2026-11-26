@@ -9,8 +9,9 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 )
 
-// csp so permite recursos do proprio ordd: as fontes vem empacotadas no build (spec §2.4).
-const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; " +
+// csp so permite recursos do proprio ordd: as fontes vem empacotadas no build (spec §2.4). blob: em img-src
+// serve a imagem do mapa, baixada com o token e mostrada por URL.createObjectURL (F3, Spawns no mapa).
+const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
 	"connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
 
 // spa serve o ord-web embarcado: arquivos do build com cache longo em /assets/ e, para as rotas

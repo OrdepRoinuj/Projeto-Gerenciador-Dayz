@@ -1889,6 +1889,28 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
   * A edição de `ZombieMaxCount` mudou uma linha do `db/globals.xml`.
   * No `cfgweather.xml`, que usa CRLF, `enable` mais a predefinição de chuva mudaram exatamente 3 linhas, com comentários e quebras de linha intactos.
 
+### 13.7g Implementação (F3, fatia 6): Gameplay, Loadout de spawn e Spawns no mapa
+
+* **API genérica de JSON:** `GET .../content/json?path=` devolve o texto efetivo, o erro de sintaxe (se houver) e `enable_gameplay`. `POST .../content/json {path, draft_rev, ops}` aplica com `jsonpatch` as operações `set`, `add`, `remove` (membro de objeto) e `append` (array), com o caminho por chaves e índices.
+* **`enableCfgGameplayFile`:** qualquer gravação de `cfggameplay.json` no rascunho (operações ou texto inteiro) marca `enable_gameplay_file`. A chave `enableCfgGameplayFile = 1` só vai para a configuração da instância na publicação, como uma revisão de configuração com o motivo "conteudo: cfggameplay.json publicado".
+* **Gameplay:** formulário gerado a partir do próprio arquivo, agrupado por seção. Cada campo tem o controle do seu tipo (caixa para booleano, número validado, texto, lista de valores simples em JSON) e as chaves mais usadas têm descrição em português. Listas de objetos ficam no modo **JSON bruto**, que só grava JSON válido. Um arquivo malformado abre direto no modo bruto.
+* **Loadout de spawn:**
+  * Lista `PlayerData.spawnGearPresetFiles` com um resumo de cada arquivo (nome, peso, personagens, itens por slot e inventário) e a edição em JSON bruto.
+  * "Criar a partir do modelo" grava `custom/loadout_<nome>.json` (formato de spawn gear do DayZ 1.19+) e o registra no cfggameplay.json, criando a chave se ela faltar (o vanilla não a tem). "Tirar da lista" só desregistra; o arquivo fica.
+  * **Aviso do init.c:** quando `StartingEquipSetup` (fora de comentários) cria ou remove itens, a tela avisa que esses itens se somam aos loadouts.
+* **Spawns no mapa:**
+  * Leaflet com `CRS.Simple`: 1 unidade é 1 metro, `lat = z` e `lng = x`, com a imagem em `[[0,0],[lado,lado]]` e o norte para cima. O Leaflet vai num pedaço separado do bundle, baixado só ao abrir a tela.
+  * Camadas: jogadores (`fresh`, `hop`, `travel`, com o grupo escolhido em destaque) e eventos (um por vez). Com "clique no mapa adiciona ponto" ligado, o clique grava `<pos>` no grupo ou evento escolhido (eventos levam `a="0"`). Clicar num ponto mostra as coordenadas e permite removê-lo.
+  * **Mapas** (migração 00004 `map_settings`): o lado do mundo configurado vence a tabela interna e também vale para a regra de posição do validador. A imagem é enviada pelo operador (PNG, JPEG ou WebP, detectados pelos primeiros bytes, até 32 MB) e fica em `<ORD_DATA_DIR>/maps/<mapa>.<ext>`; o ToxicLoopZ não distribui imagens de mapas de terceiros.
+  * Rotas: `GET .../content/map` (mapa da instância), `GET /v1/maps/{map}` e `GET /v1/maps/{map}/image` (qualquer papel), `PUT /v1/maps/{map}` e `PUT /v1/maps/{map}/image` (Admin global).
+  * A página baixa a imagem com o token e a mostra por `URL.createObjectURL`, por isso a CSP passou a aceitar `blob:` em `img-src` (só nessa diretiva).
+* **Verificação de ponta a ponta (2026-11-26, `ordd` real e missão vanilla de Chernarus):**
+  * Gameplay: `disablePersonalLight` e `staminaMax` mudaram só as duas linhas, com os tabs do arquivo preservados.
+  * Loadout: criar "Padrão DIE" gravou o arquivo novo e acrescentou `spawnGearPresetFiles` em `PlayerData`. O aviso do init.c apareceu com o init.c vanilla.
+  * Mapa: 49 pontos `fresh` na posição certa sobre a imagem. Um ponto adicionado e depois removido deixou o `cfgplayerspawnpoints.xml` idêntico ao original, e ele saiu do rascunho. O ponto de evento acrescentou uma linha.
+  * A publicação gravou `enableCfgGameplayFile = 1` (revisão de configuração 1).
+* A F3 está completa.
+
 ### 13.7 CLI do Editor
 
 ```bash
