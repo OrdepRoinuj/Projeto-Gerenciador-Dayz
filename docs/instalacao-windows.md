@@ -111,7 +111,28 @@ ordd auth init-owner --username seu_usuario
 
 * A senha é pedida no console. O comando mostra a URI `otpauth://` do TOTP: cole no app autenticador. O QR também aparece na web, em Minha conta.
 * Outros usuários: `ordd auth user-add --username nome` seguido de `ordd auth role nome admin|moderator|viewer [--instance <slug>]`.
-* A web abre em `http://127.0.0.1:8740`. Para acesso remoto, configure HTTPS (`tls_cert_file`/`tls_key_file`) antes de mudar `api_bind`.
+* A web abre em `http://127.0.0.1:8740`, só nesta máquina.
+
+### Acesso pela rede local (HTTPS) 🛡
+
+1. Gere o certificado. Ele mostra a impressão digital SHA-256: guarde-a para o passo 4.
+
+   ```powershell
+   ordd tls self-signed
+   ```
+
+2. No `ord.toml`, use aspas **simples** nos caminhos do Windows, porque em aspas duplas o TOML lê `\` como escape:
+
+   ```toml
+   api_bind = "0.0.0.0:8740"
+   tls_cert_file = 'C:\ToxicLoopZ\config\tls\cert.pem'
+   tls_key_file = 'C:\ToxicLoopZ\config\tls\key.pem'
+   ```
+
+3. `Restart-Service ToxicLoopZDaemon` e depois `ordd firewall sync`. A regra `ToxicLoopZ painel web` abre a porta só para o `ordd.exe` e **só para a rede local** (`remoteip=localsubnet`).
+4. Em outro PC ou no celular da rede, abra `https://<IP desta máquina>:8740`. O navegador avisa que o certificado não é de uma autoridade conhecida: confira a impressão digital nos detalhes do certificado antes de aceitar.
+
+Para acesso **pela internet**, não abra a porta no roteador: use um túnel (Cloudflare Tunnel, Tailscale) ou um proxy com certificado público apontando para `127.0.0.1:8740` (spec §3.4).
 
 ## 9. Primeira instância 🛡
 

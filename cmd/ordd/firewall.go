@@ -12,6 +12,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 )
 
@@ -71,6 +72,25 @@ func firewallSync(ctx context.Context, cfg *config.Config, dryRun bool, out io.W
 		}
 	}
 	lines, err := firewall.Sync(ctx, insts, deleted, firewall.Netsh, dryRun)
+	if err == nil {
+		// painel web: so com ORD_API_BIND fora do loopback, e so a partir da rede local (spec 15.6)
+		var api *firewall.Rule
+		if cfg.JWTSecret != "" {
+			exe, xerr := service.Executable()
+			if xerr != nil {
+				return 0, xerr
+			}
+			r, ok, aerr := firewall.APIRule(cfg.APIBind, exe)
+			if aerr != nil {
+				return 0, cli.WithCode(cli.ExitConfig, aerr)
+			}
+			if ok {
+				api = &r
+			}
+		}
+		more, serr := firewall.SyncAPI(ctx, api, firewall.Netsh, dryRun)
+		lines, err = append(lines, more...), serr
+	}
 	for _, l := range lines {
 		fmt.Fprintln(out, l)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ type Rule struct {
 	Ports    []int
 	Program  string // vazio = qualquer programa
 	Protocol string
+	RemoteIP string // vazio = qualquer origem; "localsubnet" = so a rede local
 }
 
 // RulesFor monta as regras de uma instancia:
@@ -58,6 +60,9 @@ func Commands(rules []Rule) [][]string {
 			"protocol=" + r.Protocol, "localport=" + joinPorts(r.Ports), "profile=any", "enable=yes"}
 		if r.Program != "" {
 			add = append(add, "program="+r.Program)
+		}
+		if r.RemoteIP != "" {
+			add = append(add, "remoteip="+r.RemoteIP)
 		}
 		out = append(out, add)
 	}
@@ -123,6 +128,54 @@ func Sync(ctx context.Context, insts []dbq.Instance, deleted []string, run Runne
 				}
 				return applied, fmt.Errorf("firewall: %s: %w: %s", line, err, strings.TrimSpace(out))
 			}
+		}
+	}
+	return applied, nil
+}
+
+// APIRuleName e a regra do painel web (spec 15.6, W4.7).
+const APIRuleName = Prefix + " painel web"
+
+// APIRule monta a regra do painel quando ORD_API_BIND sai do loopback: TCP so na porta da API, so
+// para o ordd e so a partir da rede local (remoteip=localsubnet). Para a internet o caminho e tunel ou
+// proxy em 127.0.0.1 (spec 3.4), que nao precisa de regra. ok=false: a API esta so no loopback.
+func APIRule(bind, exe string) (Rule, bool, error) {
+	host, port, err := net.SplitHostPort(bind)
+	if err != nil {
+		return Rule{}, false, fmt.Errorf("firewall: ORD_API_BIND %q invalido: %w", bind, err)
+	}
+	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return Rule{}, false, nil
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return Rule{}, false, fmt.Errorf("firewall: porta invalida em ORD_API_BIND %q", bind)
+	}
+	return Rule{Name: APIRuleName, Action: "allow", Protocol: "TCP", Ports: []int{p}, Program: exe, RemoteIP: "localsubnet"}, true, nil
+}
+
+// SyncAPI cria (ou, com api nil, apaga) a regra do painel.
+func SyncAPI(ctx context.Context, api *Rule, run Runner, dryRun bool) ([]string, error) {
+	if api == nil {
+		args := []string{"advfirewall", "firewall", "delete", "rule", "name=" + APIRuleName}
+		if !dryRun {
+			_, _ = run(ctx, args) // regra inexistente nao e erro
+		}
+		return []string{"netsh " + quoteArgs(args)}, nil
+	}
+	var applied []string
+	for i, args := range Commands([]Rule{*api}) {
+		line := "netsh " + quoteArgs(args)
+		applied = append(applied, line)
+		if dryRun {
+			continue
+		}
+		out, err := run(ctx, args)
+		if err != nil && i%2 == 1 { // apagar regra inexistente nao e erro
+			if strings.Contains(strings.ToLower(out), "elev") || strings.Contains(strings.ToLower(out), "administrador") {
+				return applied, ErrNotElevated
+			}
+			return applied, fmt.Errorf("firewall: %s: %w: %s", line, err, strings.TrimSpace(out))
 		}
 	}
 	return applied, nil

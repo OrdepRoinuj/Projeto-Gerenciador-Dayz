@@ -2149,7 +2149,23 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O webhook vazado foi apagado no Discord e o histórico, limpo. O ToxicLoopZ nunca chegou a gravar essa URL, porque a entrada veio vazia.
   * O passo foi refeito lendo a URL da área de transferência (`Get-Clipboard`), validando o formato, gravando e limpando a área de transferência, num comando sem nada para editar.
   * **Regra:** segredos nunca entram na linha de comando nem no chat.
-* **Falta no W4:** acesso remoto por HTTPS.
+**W4.7, acesso ao painel pela rede local por HTTPS (2026-11-26, escolha do operador; a internet fica para túnel ou proxy, §3.4):**
+
+* **Novo:**
+  * `ordd tls self-signed` (`internal/tlsgen`): certificado ECDSA P-256 para o nome da máquina, `localhost` e os IPs ativos (sem link-local). Válido por até 825 dias. A chave fica em `<ORD_DATA_DIR>/config/tls` com a ACL da chave mestra, nunca é sobrescrita sem `--force`, e o comando mostra a impressão digital SHA-256 para conferir no navegador.
+  * Regra `ToxicLoopZ painel web` no `firewall sync`: TCP só na porta da API, só para o `ordd.exe` e **só da rede local** (`remoteip=localsubnet`). Ela sai quando a API volta ao loopback.
+  * Guia: caminhos do Windows no `ord.toml` com aspas **simples**, porque em aspas duplas o TOML lê `\` como escape.
+  * Testes: handshake TLS 1.3 real com o certificado gerado, SAN e `VerifyHostname`, a regra só fora do loopback e com `localsubnet`, remoção, elevação e dry-run.
+* **Na máquina (binários `0.1.0-w4.7`):**
+  * Certificado gerado (`192.168.0.68` e o nome da máquina), `api_bind = 0.0.0.0:8740`, TLS e `jwt_secret` aleatório gravados no `ord.toml`. O segredo foi gerado dentro do script, sem aparecer na tela nem no log.
+  * `API HTTP pronta, tls: true`. A instância continuou no ar (`retomando monitoramento`).
+* **Conferido de fora:**
+  * Pelo IP da rede, o handshake fechou em **TLS 1.3**, e a impressão digital servida é **idêntica** à gerada.
+  * `GET /api/auth/me` sem sessão devolve `401`, e HTTP sem TLS é recusado (`400`).
+  * Regra de firewall ativa com `RemoteIP: LocalSubnet`.
+* O operador criou o owner (`ordd auth init-owner`, com o TOTP cadastrado no app pela semente) e **entrou no painel a partir de outro dispositivo da rede**, com senha e TOTP.
+
+**W4 concluído.** Ficam em aberto: o T-18 com 3 instâncias simultâneas (validado com 1) e o acesso pela internet (túnel ou proxy).
 
 ---
 
