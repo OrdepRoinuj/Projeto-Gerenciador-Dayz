@@ -86,7 +86,7 @@ func TestValidatorRulesAndFixes(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	writeMission(t, e.mission, map[string]string{
-		"db/Types.xml":            badTypes,
+		"db/" + typesFile:         badTypes,
 		"cfglimitsdefinition.xml": limitsXML,
 		"cfgeconomycore.xml":      "<economycore>\n    <ce folder=\"custom\">\n        <file name=\"sumiu.xml\" type=\"types\"/>\n    </ce>\n</economycore>\n",
 		"custom/extra_types.xml":  "<types>\n    <type name=\"Rifle2\">\n        <nominal>1</nominal>\n    </type>\n</types>\n",
@@ -121,7 +121,7 @@ func TestValidatorRulesAndFixes(t *testing.T) {
 	_, changed, err := e.s.ApplyFixes(ctx, "chernarus_1", ids, st.DraftRev, "dono")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"cfgeconomycore.xml", "cfgeventspawns.xml", "cfglimitsdefinition.xml", "db/types.xml"}, changed)
-	assert.Equal(t, badTypes, e.disk(t, "db/Types.xml"), "a correcao nunca escreve em disco")
+	assert.Equal(t, badTypes, e.disk(t, "db/"+typesFile), "a correcao nunca escreve em disco")
 	assert.Equal(t, limitsXML, e.disk(t, "cfglimitsdefinition.xml"))
 
 	f, _ := e.s.Read(ctx, "chernarus_1", "db/types.xml")

@@ -17,21 +17,20 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
 )
 
-// Server e o servidor falso. Os campos exportados podem ser ajustados antes do uso.
+// Server e o servidor falso. O loop ja roda quando New/Listen retornam, por isso o handler e o
+// tamanho das partes so mudam pelos metodos Set*, sob o mutex (o -race do CI pegou a escrita direta).
 type Server struct {
 	Password string
-	// Handler gera a resposta de cada comando nao vazio. Padrao: eco do comando.
-	Handler func(cmd string) string
-	// ChunkSize > 0 divide respostas maiores em partes desse tamanho, enviadas em ordem inversa.
-	ChunkSize int
 
 	conn *net.UDPConn
 
-	mu      sync.Mutex
-	clients map[string]*net.UDPAddr // enderecos com login feito
-	ignore  bool
-	msgSeq  byte
-	pending map[byte]bool // mensagens aguardando ACK
+	mu        sync.Mutex
+	handler   func(cmd string) string // resposta de cada comando nao vazio; padrao: eco
+	chunkSize int                     // > 0 divide respostas maiores em partes, enviadas em ordem inversa
+	clients   map[string]*net.UDPAddr // enderecos com login feito
+	ignore    bool
+	msgSeq    byte
+	pending   map[byte]bool // mensagens aguardando ACK
 
 	logins     atomic.Int64
 	keepAlives atomic.Int64
@@ -72,6 +71,20 @@ func Listen(addr, password string) (*Server, error) {
 	s.wg.Add(1)
 	go s.loop()
 	return s, nil
+}
+
+// SetHandler define a resposta de cada comando nao vazio (padrao: eco do comando).
+func (s *Server) SetHandler(h func(cmd string) string) {
+	s.mu.Lock()
+	s.handler = h
+	s.mu.Unlock()
+}
+
+// SetChunkSize > 0 divide respostas maiores em partes desse tamanho, enviadas em ordem inversa.
+func (s *Server) SetChunkSize(n int) {
+	s.mu.Lock()
+	s.chunkSize = n
+	s.mu.Unlock()
 }
 
 // Addr devolve host:porta do servidor.
@@ -205,17 +218,20 @@ func (s *Server) answer(to *net.UDPAddr, seq byte, cmd string) {
 		_, _ = s.conn.WriteToUDP(rcon.Encode(rcon.TypeCommand, []byte{seq}), to)
 		return
 	}
+	s.mu.Lock()
+	handler, chunk := s.handler, s.chunkSize
+	s.mu.Unlock()
 	resp := cmd
-	if s.Handler != nil {
-		resp = s.Handler(cmd)
+	if handler != nil {
+		resp = handler(cmd)
 	}
-	if s.ChunkSize <= 0 || len(resp) <= s.ChunkSize {
+	if chunk <= 0 || len(resp) <= chunk {
 		_, _ = s.conn.WriteToUDP(rcon.Encode(rcon.TypeCommand, append([]byte{seq}, resp...)), to)
 		return
 	}
 	var parts []string
 	for len(resp) > 0 {
-		n := min(s.ChunkSize, len(resp))
+		n := min(chunk, len(resp))
 		parts = append(parts, resp[:n])
 		resp = resp[n:]
 	}

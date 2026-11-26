@@ -114,7 +114,7 @@ func TestLaunchArgs(t *testing.T) {
 }
 
 func TestLaunchOmitsEmptyParts(t *testing.T) {
-	cmd, err := gamecfg.Launch{Root: `C:\ord\x`, GamePort: 2402, CPUCount: 2, LimitFPS: 60}.Build()
+	cmd, err := gamecfg.Launch{Root: t.TempDir(), GamePort: 2402, CPUCount: 2, LimitFPS: 60}.Build()
 	require.NoError(t, err)
 	assert.NotContains(t, cmd.CommandLine, "-mod=")
 	assert.NotContains(t, cmd.CommandLine, "-serverMod=")
@@ -139,11 +139,13 @@ func TestLaunchValidation(t *testing.T) {
 	_, err := gamecfg.Launch{Root: `relativo\x`, GamePort: 2302, CPUCount: 4, LimitFPS: 200}.Build()
 	require.ErrorIs(t, err, gamecfg.ErrInvalid)
 
-	_, err = gamecfg.Launch{Root: `C:\x`, GamePort: 2302, CPUCount: 4, LimitFPS: 200,
+	// raiz absoluta valida em qualquer plataforma: o erro tem de vir dos mods, nao da raiz
+	root := t.TempDir()
+	_, err = gamecfg.Launch{Root: root, GamePort: 2302, CPUCount: 4, LimitFPS: 200,
 		Mods: []string{"@1", "@1"}}.Build()
 	require.ErrorIs(t, err, gamecfg.ErrInvalid, "mod repetido")
 
-	_, err = gamecfg.Launch{Root: `C:\x`, GamePort: 2302, CPUCount: 4, LimitFPS: 200,
+	_, err = gamecfg.Launch{Root: root, GamePort: 2302, CPUCount: 4, LimitFPS: 200,
 		Mods: []string{"@a;@b"}}.Build()
 	require.ErrorIs(t, err, gamecfg.ErrInvalid, "separador dentro do nome")
 }
@@ -153,7 +155,7 @@ func TestCommandLineLimit(t *testing.T) {
 	for i := range 3000 {
 		mods = append(mods, "@"+strings.Repeat("9", 10)+string(rune('a'+i%26))+strings.Repeat("x", i%7)+"_"+itoa(i))
 	}
-	_, err := gamecfg.Launch{Root: `C:\x`, GamePort: 2302, CPUCount: 4, LimitFPS: 200, Mods: mods}.Build()
+	_, err := gamecfg.Launch{Root: t.TempDir(), GamePort: 2302, CPUCount: 4, LimitFPS: 200, Mods: mods}.Build()
 	require.ErrorIs(t, err, gamecfg.ErrCommandLineTooLong)
 }
 

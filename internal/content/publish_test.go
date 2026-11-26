@@ -14,9 +14,15 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
+
+// typesFile e o nome do arquivo de tipos em disco nos testes: "Types.xml" onde o sistema de
+// arquivos ignora maiusculas (NTFS, testa a grafia preservada) e "types.xml" no Linux, onde os
+// dois nomes seriam arquivos diferentes.
+var typesFile = map[bool]string{true: "Types.xml", false: "types.xml"}[platform.CaseInsensitiveFS]
 
 const (
 	typesXML   = "<types>\n    <type name=\"AKM\">\n        <nominal>10</nominal>\n    </type>\n</types>\n"
@@ -86,7 +92,7 @@ func newEnv(t *testing.T) *env {
 	root := filepath.Join(dir, "instances", "chernarus_1")
 	mission := filepath.Join(root, "server", "mpmissions", "ord.chernarusplus")
 	require.NoError(t, os.MkdirAll(filepath.Join(mission, "db"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "Types.xml"), []byte(typesXML), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", typesFile), []byte(typesXML), 0o640))
 	require.NoError(t, os.WriteFile(filepath.Join(mission, "cfgeconomycore.xml"), []byte(economyXML), 0o640))
 	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{ID: "chernarus_1", Name: "C", RootPath: root,
 		MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus", GamePort: 2302, QueryPort: 27016,
@@ -140,10 +146,10 @@ func TestPublishStoppedPreservesCasing(t *testing.T) {
 	res, err := e.s.Publish(ctx, "chernarus_1", "dono", false)
 	require.NoError(t, err)
 	assert.NotEmpty(t, res.BatchID)
-	assert.Equal(t, edited("20"), e.disk(t, "db/Types.xml"))
+	assert.Equal(t, edited("20"), e.disk(t, "db/"+typesFile))
 	entries, _ := os.ReadDir(filepath.Join(e.mission, "db"))
 	require.Len(t, entries, 1)
-	assert.Equal(t, "Types.xml", entries[0].Name(), "a grafia original do arquivo e preservada")
+	assert.Equal(t, typesFile, entries[0].Name(), "a grafia original do arquivo e preservada")
 	assert.Equal(t, "<types/>\n", e.disk(t, "custom/my_types.xml"))
 	st, _ := e.s.Status(ctx, "chernarus_1")
 	assert.Empty(t, st.Files, "rascunho limpo")
@@ -164,7 +170,7 @@ func TestSyntaxErrorBlocks(t *testing.T) {
 	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
 	require.Len(t, res.Problems, 1)
 	assert.Equal(t, 3, res.Problems[0].Line)
-	assert.Equal(t, typesXML, e.disk(t, "db/Types.xml"))
+	assert.Equal(t, typesXML, e.disk(t, "db/"+typesFile))
 }
 
 // TestPendingAppliedAtBoot e o T-27.
@@ -176,12 +182,12 @@ func TestPendingAppliedAtBoot(t *testing.T) {
 	res, err := e.s.Publish(ctx, "chernarus_1", "dono", false)
 	require.NoError(t, err)
 	assert.True(t, res.Pending)
-	assert.Equal(t, typesXML, e.disk(t, "db/Types.xml"), "disco inalterado ate o proximo boot")
+	assert.Equal(t, typesXML, e.disk(t, "db/"+typesFile), "disco inalterado ate o proximo boot")
 	st, _ := e.s.Status(ctx, "chernarus_1")
 	assert.Equal(t, "pending_publish", st.Status)
 
 	e.s.ApplyPending(ctx, e.inst(t)) // supervisor, antes do boot
-	assert.Equal(t, edited("30"), e.disk(t, "db/Types.xml"))
+	assert.Equal(t, edited("30"), e.disk(t, "db/"+typesFile))
 	h, _ := e.s.History(ctx, "chernarus_1", "db/types.xml")
 	require.Len(t, h, 1)
 	assert.Equal(t, "boot", h[0].Trigger)
@@ -193,7 +199,7 @@ func TestPendingAppliedAtBoot(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res.Restarted)
 	assert.Equal(t, 1, e.life.restarts)
-	assert.Equal(t, edited("40"), e.disk(t, "db/Types.xml"))
+	assert.Equal(t, edited("40"), e.disk(t, "db/"+typesFile))
 }
 
 // TestConflict e o T-28.
@@ -202,14 +208,14 @@ func TestConflict(t *testing.T) {
 	ctx := context.Background()
 	e.save(t, "db/types.xml", edited("50"))
 	outside := typesXML + "<!-- mexido por fora -->\n"
-	require.NoError(t, os.WriteFile(filepath.Join(e.mission, "db", "Types.xml"), []byte(outside), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(e.mission, "db", typesFile), []byte(outside), 0o640))
 
 	// manual: aborta, nada muda, diff de tres vias
 	res, err := e.s.Publish(ctx, "chernarus_1", "dono", false)
 	require.ErrorIs(t, err, ErrConflict)
 	assert.Equal(t, cli.ExitConflict, cli.Code(err))
 	assert.Equal(t, []string{"db/types.xml"}, res.Conflicts)
-	assert.Equal(t, outside, e.disk(t, "db/Types.xml"))
+	assert.Equal(t, outside, e.disk(t, "db/"+typesFile))
 	st, _ := e.s.Status(ctx, "chernarus_1")
 	assert.Equal(t, "conflict", st.Status)
 	tw, err := e.s.Diff(ctx, "chernarus_1", "db/types.xml")
@@ -224,7 +230,7 @@ func TestConflict(t *testing.T) {
 	_, err = e.st.Write.Exec(`UPDATE content_drafts SET status = 'pending_publish'`)
 	require.NoError(t, err)
 	e.s.ApplyPending(ctx, e.inst(t))
-	assert.Equal(t, outside, e.disk(t, "db/Types.xml"))
+	assert.Equal(t, outside, e.disk(t, "db/"+typesFile))
 	st, _ = e.s.Status(ctx, "chernarus_1")
 	assert.Equal(t, "conflict", st.Status)
 	assert.True(t, e.ev.has("content.publish_conflict"))
@@ -296,13 +302,13 @@ func TestCrashBetweenRenames(t *testing.T) {
 			b, _ = e.st.R.ListApplyingBatches(ctx)
 			assert.Empty(t, b)
 			if tc.applied {
-				assert.Equal(t, edited("60"), e.disk(t, "db/Types.xml"), "todos os destinos batiam: lote concluido")
+				assert.Equal(t, edited("60"), e.disk(t, "db/"+typesFile), "todos os destinos batiam: lote concluido")
 				st, _ := e.s.Status(ctx, "chernarus_1")
 				assert.Empty(t, st.Files)
 			} else {
 				assert.Equal(t, economyXML, e.disk(t, "cfgeconomycore.xml"), "troca desfeita a partir de previous_content")
 				assert.Equal(t, "<nao existe>", e.disk(t, "custom/a.xml"))
-				assert.Equal(t, typesXML, e.disk(t, "db/Types.xml"))
+				assert.Equal(t, typesXML, e.disk(t, "db/"+typesFile))
 			}
 			var tmps []string
 			_ = filepath.Walk(e.mission, func(p string, _ os.FileInfo, _ error) error {
@@ -329,7 +335,7 @@ func TestCrashBetweenRenames(t *testing.T) {
 	_, err := e.s.Publish(ctx, "chernarus_1", "dono", false)
 	require.Error(t, err)
 	assert.Equal(t, economyXML, e.disk(t, "cfgeconomycore.xml"))
-	assert.Equal(t, typesXML, e.disk(t, "db/Types.xml"))
+	assert.Equal(t, typesXML, e.disk(t, "db/"+typesFile))
 }
 
 // TestRetentionByBatch e o T-34.

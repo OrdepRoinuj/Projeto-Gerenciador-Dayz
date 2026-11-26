@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -33,8 +34,12 @@ func openMigrated(t *testing.T) *store.Store {
 }
 
 func TestDSNCarriesPragmas(t *testing.T) {
-	w := store.DSN(`C:\ToxicLoopZ\data\ord.db`, true)
-	assert.True(t, strings.HasPrefix(w, "file:C:/ToxicLoopZ/data/ord.db?"))
+	path, prefix := `C:\ToxicLoopZ\data\ord.db`, "file:C:/ToxicLoopZ/data/ord.db?"
+	if runtime.GOOS != "windows" {
+		path, prefix = "/var/lib/toxicloopz/ord.db", "file:/var/lib/toxicloopz/ord.db?"
+	}
+	w := store.DSN(path, true)
+	assert.True(t, strings.HasPrefix(w, prefix), w)
 	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28NORMAL%29", "_txlock=immediate"} {
 		assert.Contains(t, w, p)
 	}

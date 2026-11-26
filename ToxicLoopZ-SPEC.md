@@ -1974,6 +1974,11 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
 * **CI (`.github/workflows/ci.yml`):**
   * Job `web`: typecheck, vitest e build.
   * Job `go` em Ubuntu e Windows: build da web, `go vet`, `go test` (com `-race` no Linux) e golangci-lint v2.15.0.
+* **Primeira rodada do CI (2026-11-26):**
+  * Web e Windows passaram. No Linux, `proc` e `netcheck` (o código novo) passaram de primeira.
+  * O `-race` achou 7 corridas, todas em dublês de teste: o servidor A2S falso e o `rcontest` tinham campos mudados depois de o loop começar. O `rcontest` ganhou `SetHandler`/`SetChunkSize` sob o mutex, e o A2S falso recebe as opções antes de iniciar.
+  * As demais falhas eram de *fixture*: `db/Types.xml` com maiúscula (no Linux é outro arquivo), raízes `C:\` nos testes do `gamecfg` e o DSN com caminho do Windows.
+  * No Linux, o validador acusa corretamente um `Types.xml` com maiúscula como não registrado.
 * **A confirmar na rodada real (fatia 4), com o S-3:**
   * Os nomes do BattlEye no Linux (`beserver_x64.so` e `beserver_x64.cfg`, assumidos em minúsculas).
   * Se o servidor Linux aceita os arquivos gerados com CRLF (`serverDZ.cfg`, `launch_params.txt`). Hoje eles continuam com CRLF em todas as plataformas.

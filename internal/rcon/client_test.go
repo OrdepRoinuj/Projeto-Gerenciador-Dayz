@@ -41,7 +41,7 @@ func ctxT(t *testing.T) context.Context {
 
 func TestLoginAndCommand(t *testing.T) {
 	srv := rcontest.New(t, pw)
-	srv.Handler = func(cmd string) string { return "resp:" + cmd }
+	srv.SetHandler(func(cmd string) string { return "resp:" + cmd })
 	c := dial(t, srv, nil)
 
 	out, err := c.Command(ctxT(t), "players")
@@ -66,8 +66,8 @@ func TestLoginTimeoutWhenServerSilent(t *testing.T) {
 func TestMultiPacketResponseIsReassembled(t *testing.T) {
 	srv := rcontest.New(t, pw)
 	long := strings.Repeat("0123456789", 50) // 500 bytes em partes de 64, chegando em ordem inversa
-	srv.Handler = func(string) string { return long }
-	srv.ChunkSize = 64
+	srv.SetHandler(func(string) string { return long })
+	srv.SetChunkSize(64)
 	c := dial(t, srv, nil)
 
 	out, err := c.Command(ctxT(t), "bans")

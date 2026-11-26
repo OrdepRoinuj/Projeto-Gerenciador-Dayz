@@ -13,9 +13,15 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
+
+// typesFile e o nome do arquivo de tipos em disco nos testes: "Types.xml" onde o sistema de
+// arquivos ignora maiusculas (NTFS, testa a grafia preservada) e "types.xml" no Linux, onde os
+// dois nomes seriam arquivos diferentes.
+var typesFile = map[bool]string{true: "Types.xml", false: "types.xml"}[platform.CaseInsensitiveFS]
 
 const types = "<types>\n    <type name=\"AKM\">\n        <nominal>10</nominal>\n    </type>\n</types>\n"
 
@@ -31,7 +37,7 @@ func setup(t *testing.T) (*content.Service, string) {
 	root := filepath.Join(dir, "instances", "chernarus_1")
 	mission := filepath.Join(root, "server", "mpmissions", "ord.chernarusplus")
 	require.NoError(t, os.MkdirAll(filepath.Join(mission, "db"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "Types.xml"), []byte(types), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", typesFile), []byte(types), 0o640))
 	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{ID: "chernarus_1", Name: "C", RootPath: root,
 		MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus", GamePort: 2302, QueryPort: 27016,
 		RconPort: 2310, RconPasswordEnc: "x", CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
@@ -73,14 +79,14 @@ func TestDraftLifecycle(t *testing.T) {
 	assert.True(t, f.InDraft)
 	assert.Equal(t, string(edited), string(f.Content), "o editor ve o rascunho")
 	assert.False(t, f.Conflict)
-	disk, _ := os.ReadFile(filepath.Join(mission, "db", "Types.xml"))
+	disk, _ := os.ReadFile(filepath.Join(mission, "db", typesFile))
 	assert.Equal(t, types, string(disk), "o disco nunca muda na edicao (spec §13.1)")
 
 	// alguem mexeu no disco por fora: conflito visivel
-	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "Types.xml"), []byte(types+"<!-- x -->\n"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", typesFile), []byte(types+"<!-- x -->\n"), 0o640))
 	f, _ = s.Read(ctx, "chernarus_1", "db/types.xml")
 	assert.True(t, f.Conflict)
-	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "Types.xml"), []byte(types), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", typesFile), []byte(types), 0o640))
 
 	// arquivo novo
 	rev, err = s.Save(ctx, "chernarus_1", "custom/my_types.xml", []byte("<types/>\n"), f.DraftRev, "dono")

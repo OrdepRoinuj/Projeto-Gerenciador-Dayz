@@ -29,11 +29,16 @@ type fakeServer struct {
 	wg        sync.WaitGroup
 }
 
-func newFake(t *testing.T) *fakeServer {
+// newFake inicia o servidor falso; as opcoes rodam antes do loop, que le os campos sem trava
+// (mudar splitAt/silent depois do inicio e uma corrida, pega pelo -race do CI).
+func newFake(t *testing.T, opts ...func(*fakeServer)) *fakeServer {
 	t.Helper()
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	f := &fakeServer{conn: conn, challenge: []byte{0x11, 0x22, 0x33, 0x44}}
+	for _, o := range opts {
+		o(f)
+	}
 	f.wg.Add(1)
 	go f.loop()
 	t.Cleanup(func() { _ = conn.Close(); f.wg.Wait() })
@@ -176,8 +181,7 @@ func TestPlayers(t *testing.T) {
 }
 
 func TestRulesSplitAcrossPackets(t *testing.T) {
-	f := newFake(t)
-	f.splitAt = 300
+	f := newFake(t, func(f *fakeServer) { f.splitAt = 300 })
 	rs, err := a2s.Rules(ctxT(t, 2*time.Second), f.addr())
 	require.NoError(t, err)
 	require.Len(t, rs, 40)
@@ -185,8 +189,7 @@ func TestRulesSplitAcrossPackets(t *testing.T) {
 }
 
 func TestTimeoutWhenServerSilent(t *testing.T) {
-	f := newFake(t)
-	f.silent = true
+	f := newFake(t, func(f *fakeServer) { f.silent = true })
 	start := time.Now()
 	_, err := a2s.Info(ctxT(t, 200*time.Millisecond), f.addr())
 	require.Error(t, err)
