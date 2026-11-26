@@ -31,7 +31,7 @@ func TestCheckFreeNamesOwner(t *testing.T) {
 	var pe *netcheck.PortInUseError
 	require.True(t, errors.As(err, &pe))
 	assert.Equal(t, port, pe.Port)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		assert.Equal(t, os.Getpid(), pe.PID, "o dono da porta e este processo de teste")
 		assert.NotEmpty(t, pe.Exe)
 	}
@@ -39,8 +39,8 @@ func TestCheckFreeNamesOwner(t *testing.T) {
 }
 
 func TestUDPEndpointsSeesOwnSocket(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("so Windows nesta fase")
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("so Windows e Linux")
 	}
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)

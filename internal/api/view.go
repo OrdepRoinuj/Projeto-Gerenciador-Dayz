@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
@@ -184,7 +185,7 @@ func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.ListInsta
 			ServerAppID: i.ServerAppID, ServerBranch: branchOf(i.ServerAppID), ServerBuildID: i.ServerBuildID,
 		},
 		Paths: Paths{
-			Root: i.RootPath, ServerBin: filepath.Join("server", "DayZServer_x64.exe"), Profiles: "profiles", BattlEye: "battleye",
+			Root: i.RootPath, ServerBin: filepath.Join("server", platform.ServerBinary), Profiles: "profiles", BattlEye: "battleye",
 			MissionTemplate: i.MissionTemplate, MissionFolder: i.MissionFolder,
 		},
 		Network:   Network{PortSlot: i.PortSlot, GamePort: i.GamePort, QueryPort: i.QueryPort, RConPort: i.RconPort, RConBindIP: "127.0.0.1"},

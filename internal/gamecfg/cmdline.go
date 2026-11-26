@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 )
 
 // MaxCommandLine e o limite do CreateProcessW, em caracteres.
@@ -41,11 +43,12 @@ type Launch struct {
 
 // Command e o resultado pronto para o CreateProcessW.
 type Command struct {
-	Exe         string // <root>\server\DayZServer_x64.exe
-	Dir         string // working directory: <root>\server
-	CommandLine string // linha completa, ja com o executavel entre aspas
-	ParPath     string // <root>\configs\launch_params.txt; vazio se nao houver flags extras
-	ParContent  []byte // conteudo do arquivo do -par=, um argumento por linha
+	Exe         string   // <root>/server/<platform.ServerBinary>
+	Dir         string   // working directory: <root>\server
+	CommandLine string   // linha completa, ja com o executavel entre aspas (CreateProcessW)
+	Args        []string // os mesmos argumentos sem aspas e sem o executavel (execve no Linux)
+	ParPath     string   // <root>\configs\launch_params.txt; vazio se nao houver flags extras
+	ParContent  []byte   // conteudo do arquivo do -par=, um argumento por linha
 }
 
 // ValidateExtraFlags aplica as regras de extra_cli_flags_json: so flags auxiliares,
@@ -82,29 +85,42 @@ func (l Launch) Build() (Command, error) {
 	}
 	server := filepath.Join(l.Root, "server")
 	cmd := Command{
-		Exe: filepath.Join(server, "DayZServer_x64.exe"),
+		Exe: filepath.Join(server, platform.ServerBinary),
 		Dir: server,
 	}
 
-	args := []string{
-		quoteArg(cmd.Exe),
-		quoteArg("-config=" + filepath.Join(l.Root, "configs", "serverDZ.cfg")),
-		"-port=" + strconv.Itoa(l.GamePort),
-		quoteArg("-profiles=" + filepath.Join(l.Root, "profiles")),
-		quoteArg("-BEpath=" + filepath.Join(l.Root, "battleye")),
-		"-cpuCount=" + strconv.Itoa(l.CPUCount),
-		"-limitFPS=" + strconv.Itoa(l.LimitFPS),
+	// cada argumento guarda se vai entre aspas na linha do Windows (caminhos e listas)
+	type arg struct {
+		s      string
+		quoted bool
+	}
+	parts := []arg{
+		{"-config=" + filepath.Join(l.Root, "configs", "serverDZ.cfg"), true},
+		{"-port=" + strconv.Itoa(l.GamePort), false},
+		{"-profiles=" + filepath.Join(l.Root, "profiles"), true},
+		{"-BEpath=" + filepath.Join(l.Root, "battleye"), true},
+		{"-cpuCount=" + strconv.Itoa(l.CPUCount), false},
+		{"-limitFPS=" + strconv.Itoa(l.LimitFPS), false},
 	}
 	if len(l.Mods) > 0 {
-		args = append(args, quoteArg("-mod="+strings.Join(l.Mods, ";")))
+		parts = append(parts, arg{"-mod=" + strings.Join(l.Mods, ";"), true})
 	}
 	if len(l.ServerMods) > 0 {
-		args = append(args, quoteArg("-serverMod="+strings.Join(l.ServerMods, ";")))
+		parts = append(parts, arg{"-serverMod=" + strings.Join(l.ServerMods, ";"), true})
 	}
 	if len(l.ExtraFlags) > 0 {
 		cmd.ParPath = filepath.Join(l.Root, "configs", "launch_params.txt")
 		cmd.ParContent = []byte(strings.Join(l.ExtraFlags, eol) + eol)
-		args = append(args, quoteArg("-par="+cmd.ParPath))
+		parts = append(parts, arg{"-par=" + cmd.ParPath, true})
+	}
+	args := []string{quoteArg(cmd.Exe)}
+	for _, a := range parts {
+		cmd.Args = append(cmd.Args, a.s)
+		if a.quoted {
+			args = append(args, quoteArg(a.s))
+		} else {
+			args = append(args, a.s)
+		}
 	}
 	cmd.CommandLine = strings.Join(args, " ")
 	if n := len([]rune(cmd.CommandLine)); n > MaxCommandLine {

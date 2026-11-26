@@ -1,0 +1,68 @@
+# CI do ToxicLoopZ (spec 14.1). O codigo Linux da F4 so roda aqui: a maquina de desenvolvimento
+# e Windows sem WSL. As missoes de terceiros (ORD_TEST_MISSIONS) nao existem no CI, entao os
+# testes byte a byte sobre elas sao pulados.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # o ordd embute web/dist (go:embed): os testes da SPA precisam do build
+      - name: build da web
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - run: go vet ./...
+      - name: go test (Linux, com -race)
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+      - name: go test (Windows)
+        if: runner.os == 'Windows'
+        run: go test -count=1 ./...
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0

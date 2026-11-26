@@ -1558,7 +1558,7 @@ Itens que MUST ser validados empiricamente no build atual do DayZ antes de serem
 | ~~**S-2c**~~ | ✅ **Resolvido (v2.5):** o `serverDZ.cfg` do teste tinha `steamQueryPort = 27017`. O servidor abre exatamente a porta configurada, sem deslocamento. | Uma porta de query por slot; nenhuma mudança na alocação. |
 | ~~**S-2d**~~ | ✅ **Resolvido (v2.4):** o RCon apareceu sim, como 2306, sob o PID do próprio DayZ. Sem `RConPort` o BattlEye pode escolher porta aleatória; a porta do jogo não é aceita. | `RConPort` sempre explícito (§4.6) e alerta `rcon_exposed` quando o bind não é `127.0.0.1` (§4.2). |
 | ~~**S-8**~~ | ✅ **Resolvido (v3.3):** no build 1.30.164289, com `RConIP 127.0.0.1` o RCon abriu em `127.0.0.1:<RConPort>`, aceitou login por loopback e não respondeu pelo IP da LAN. Script: `spikes/spike-rcon-ready.ps1`. | O Block Inbound na `rcon_port` (§4.2) fica como defesa em profundidade. |
-| **S-3** | 🟡 **Parcialmente resolvido (v2.9):** referência externa (Apêndice B) confirma que o servidor Linux exige nomes de pastas e arquivos de mods em minúsculas; normalização especificada na §4.3. Falta confirmar se `keys/`, `profiles/` e a missão também são afetados. | Estender a normalização a outras pastas se necessário [F4]. |
+| **S-3** | 🟡 **Parcialmente resolvido (v2.9):** referência externa (Apêndice B) confirma que o servidor Linux exige nomes de pastas e arquivos de mods em minúsculas; normalização especificada na §4.3. Falta confirmar se `keys/`, `profiles/` e a missão também são afetados, os nomes do BattlEye (`beserver_x64.so`/`.cfg`) e se CRLF nos arquivos gerados é aceito (§14.2). | Estender a normalização a outras pastas se necessário [F4]. |
 | ~~**S-4**~~ | ✅ **Resolvido (v3.3):** o DayZ copia sozinho a DLL de `<exe>/battleye/` para o `-BEpath` no boot e a apaga se a origem faltar (`Server creation failed`). A DLL não tem `FileVersion` e a data de modificação não é confiável. Nas instalações medidas, todas as cópias tinham o mesmo SHA-256. | Regra de cópia por `FileVersion` removida; o daemon só verifica a origem (§4.6). |
 | **S-5** | O SteamCMD reescreve arquivos do Workshop no lugar ou via arquivo temporário + rename? Indício (v3.3): existem as pastas de staging `workshop/downloads` e `workshop/temp`, o que sugere download separado + move, mas falta medir. Script: `spikes/spike-s5-workshop.ps1` (snapshot do FileId do NTFS antes e comparação depois de um update real). A primeira medição (v3.3) foi **descartada**: o script lia a estrutura `BY_HANDLE_FILE_INFORMATION` desalinhada e comparava tamanho em vez de FileId; corrigido e com nova linha de base. Até a nova medição, a proibição vale como padrão seguro. | Confirma (ou relaxa) a proibição de hardlinks cache -> depot. |
 | ~~**S-6**~~ | ✅ **Resolvido (v3.3):** build 1.30.164289, mesma máquina. Vanilla (Chernarus, sem persistência): A2S 14 s, RCon 68 s. Servidor real do DIE (34 mods + 2 server mods, Deer Isle, 99 MB de `storage_1`, configs de mods geradas do zero): A2S 50 s, RCon 222 s, cerca de 8 GB de RAM. | `ORD_READY_TIMEOUT_SEC` passa de `300` para `600`; RCon é o marco de prontidão; `last_ready_ms` e aviso a 70% do prazo (§5.5). |
@@ -1924,6 +1924,59 @@ ord content revert <slug> (<revision_id> | --batch <batch_id>)  # Cria rascunho 
 ```
 
 As telas ricas (tabelas, formulários, mapa) são exclusivas do `ord-web`. A CLI cobre o ciclo de publicação e a validação, úteis para automação e CI.
+
+---
+
+## 14. Linux [F4]
+
+### 14.1 Plano de Entrega da F4 (2026-11-26)
+
+A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é testado no **GitHub Actions** (`ubuntu-latest`, com systemd e sudo) a cada push. Localmente ele só é compilado e passa pelo lint com `GOOS=linux`. Os parsers de `/proc` não têm *build tag*, então seus testes rodam também no Windows. O DayZServer Linux real fica para a fatia 4, num host com a conta Steam do operador, só com o OK dele.
+
+1. **Fundação:**
+   * Nomes de binário por plataforma (`DayZServer_x64.exe` ou `DayZServer`, `steamcmd.exe` ou `steamcmd.sh`) num único pacote, `internal/platform`.
+   * `proc` pelo `/proc`:
+     * Identidade `(pid, início, executável)`. O início é `btime` + `starttime` de `/proc/<pid>/stat`, e o executável vem de `readlink /proc/<pid>/exe`, sem o sufixo ` (deleted)`.
+     * CPU de `utime + stime`, memória de `RssAnon` (§5.5.2) e afinidade por `sched_getaffinity`.
+   * Lançamento direto com `setsid` e stdio em `/dev/null`. Ele serve para desenvolvimento e testes; o serviço usa systemd a partir da fatia 2.
+   * Portas UDP por PID: `/proc/net/udp{,6}` com os inodes casados com `/proc/<pid>/fd`.
+   * Troca atômica com `fsync` da pasta depois do `rename`.
+   * Workflow `ci.yml`: web (vitest e build), `go vet`, `go test` e golangci-lint em Linux, mais `go test` em Windows.
+2. **systemd:**
+   * Unidade gerada `ord-instance@<slug>.service` (§3.1), iniciada e parada pelo `systemctl`, com o PID vindo de `MainPID`.
+   * `ExecStop` com `ord instance stop %i --system-shutdown` e `CPUAffinity=`.
+   * `ordd service install|uninstall|status` no Linux, com `ordd.service`, `LoadCredential=` para a chave mestra (§2.5) e o grupo `ord` no socket `/run/ord/ordd.sock`.
+3. **Depot e operação:**
+   * Normalização para minúsculas ao publicar no depot, com `case_collision` (§4.3). O S-3 decide se `keys/` e a missão também entram.
+   * `ordd doctor` com as verificações Linux (systemd, socket, permissões 0700, binário executável).
+   * Firewall: com `ufw` ativo, regras por porta da instância; sem ele, só a lista das portas a abrir.
+4. **Empacotamento e teste real:**
+   * Caminhos padrão: `/var/lib/toxicloopz` para os dados e `/etc/toxicloopz` para a configuração.
+   * Script de instalação, com usuário e grupo `ord` e as unidades.
+   * Rodada com o DayZServer Linux real: boot, RCon, A2S, restart gracioso e reboot do host.
+
+### 14.2 Implementação (F4, fatia 1): fundação
+
+* **`internal/platform`:** `ServerBinary`, `SteamCMDBinary`, `BattlEyeLib`, `BattlEyeCfg`, `ServerPath()` e `BattlEyeActiveGlob()`. Nenhum outro pacote fixa mais nomes de binário.
+* **Linha de comando:** `gamecfg.Command` ganhou `Args`, o argv sem aspas e sem o executável, que o Linux passa ao `execve`. A `CommandLine` do Windows continua byte a byte igual.
+* **`proc` no Linux:**
+  * Os parsers (`procfs.go`) leem `stat`, `btime`, `RssAnon` e `exe`.
+  * `Spawn` usa `setsid`, stdio em `/dev/null` e `sched_setaffinity`. O daemon colhe o zumbi do filho e guarda o código de saída (morto por sinal vira `0xFFFFFFFF`, como no Windows). Um processo reaberto depois de restart do daemon é acompanhado por *polling* do `/proc`.
+  * Zumbi conta como processo que não roda.
+  * `Identity.Matches` compara o executável com `SameExe`, que diferencia maiúsculas no Linux.
+* **Portas UDP por PID:** `/proc/net/udp` e `udp6` (cada palavra de 32 bits em little-endian; IPv4 mapeado em IPv6 vira IPv4), com os inodes casados por `/proc/<pid>/fd`. O diagnóstico `port_in_use` passa a mostrar o processo dono também no Linux.
+* **Troca atômica:** `rename` seguido de `fsync` da pasta.
+* **Testes:**
+  * Os parsers de `/proc` têm testes sem *build tag*, que rodam no Windows.
+  * `proc_linux_test.go` e os testes de portas rodam só no CI.
+  * Os testes que fixam a linha exata do `CreateProcessW` e as regras do Windows Firewall passaram a ser só Windows.
+  * Os sockets de teste ficam numa pasta temporária curta, porque `sun_path` aceita no máximo 108 bytes.
+* **CI (`.github/workflows/ci.yml`):**
+  * Job `web`: typecheck, vitest e build.
+  * Job `go` em Ubuntu e Windows: build da web, `go vet`, `go test` (com `-race` no Linux) e golangci-lint v2.15.0.
+* **A confirmar na rodada real (fatia 4), com o S-3:**
+  * Os nomes do BattlEye no Linux (`beserver_x64.so` e `beserver_x64.cfg`, assumidos em minúsculas).
+  * Se o servidor Linux aceita os arquivos gerados com CRLF (`serverDZ.cfg`, `launch_params.txt`). Hoje eles continuam com CRLF em todas as plataformas.
 
 ---
 

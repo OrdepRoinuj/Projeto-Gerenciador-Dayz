@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -71,7 +72,16 @@ func pipeName(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		return fmt.Sprintf(`\\.\pipe\ordd-test-%d`, time.Now().UnixNano())
 	}
-	return filepath.Join(t.TempDir(), "ordd.sock")
+	return shortSock(t)
+}
+
+// shortSock cria o socket numa pasta temporaria curta: sun_path aceita no maximo 108 bytes, e o
+// t.TempDir() inclui o nome do teste.
+func shortSock(t *testing.T) string {
+	dir, err := os.MkdirTemp("", "ord")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "ordd.sock")
 }
 
 func setup(t *testing.T) (*api.Client, *fakeSup, *store.Store) {

@@ -16,6 +16,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/netcheck"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -128,7 +129,7 @@ func checkFirewall(ctx context.Context, insts []dbq.Instance, opt Options) []Fin
 	}
 	var out []Finding
 	for _, inst := range insts {
-		exe, _ := filepath.Abs(filepath.Join(inst.RootPath, "server", "DayZServer_x64.exe"))
+		exe, _ := filepath.Abs(platform.ServerPath(inst.RootPath))
 		generic := firewall.Generic(rules, []string{exe})
 		if len(generic) == 0 {
 			continue
@@ -162,11 +163,11 @@ func checkInstance(ctx context.Context, cfg *config.Config, st *store.Store, ins
 	stopped := inst.Status == "stopped" || inst.Status == "crashed" || inst.Status == "crash_loop"
 
 	if inst.Status != "updating" {
-		if _, err := os.Stat(filepath.Join(server, "DayZServer_x64.exe")); err != nil {
-			add(Error, "server_bin", "DayZServer_x64.exe ausente: rode 'ord instance deploy %s'", inst.ID)
+		if _, err := os.Stat(filepath.Join(server, platform.ServerBinary)); err != nil {
+			add(Error, "server_bin", "%s ausente: rode 'ord instance deploy %s'", platform.ServerBinary, inst.ID)
 		}
-		if _, err := os.Stat(filepath.Join(server, "battleye", "BEServer_x64.dll")); err != nil {
-			add(Error, "battleye", "server/battleye/BEServer_x64.dll ausente (sem ela o servidor nao cria a partida)")
+		if _, err := os.Stat(filepath.Join(server, "battleye", platform.BattlEyeLib)); err != nil {
+			add(Error, "battleye", "server/battleye/%s ausente (sem ela o servidor nao cria a partida)", platform.BattlEyeLib)
 		}
 	}
 

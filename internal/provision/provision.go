@@ -20,6 +20,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -277,8 +278,8 @@ func (p *Provisioner) Deploy(ctx context.Context, job dbq.Job, progress func(int
 	}
 
 	// §4.6: so verificar; o DayZ copia a DLL para o -BEpath no boot.
-	if _, err := os.Stat(filepath.Join(server, "battleye", "BEServer_x64.dll")); err != nil {
-		return fail(errors.New("deploy concluido, mas server/battleye/BEServer_x64.dll nao existe"))
+	if _, err := os.Stat(filepath.Join(server, "battleye", platform.BattlEyeLib)); err != nil {
+		return fail(fmt.Errorf("deploy concluido, mas server/battleye/%s nao existe", platform.BattlEyeLib))
 	}
 
 	// §4.4: clona a missao uma unica vez; depois disso ela pertence a instancia e nunca e sobrescrita.

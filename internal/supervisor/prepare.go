@@ -14,6 +14,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/gamecfg"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/keys"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
 )
@@ -34,12 +35,12 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 		return prepared{}, &bootdiag.Diagnosis{Code: code, Message: msg}, precondition("%s", msg)
 	}
 
-	if _, err := os.Stat(filepath.Join(server, "DayZServer_x64.exe")); err != nil {
+	if _, err := os.Stat(filepath.Join(server, platform.ServerBinary)); err != nil {
 		return diag(bootdiag.Unknown, "servidor nao instalado em %s (rode o deploy/app_update)", server)
 	}
 	// §4.6 passo 1: so verificar; o proprio DayZ copia a DLL para o -BEpath (S-4).
-	if _, err := os.Stat(filepath.Join(server, "battleye", "BEServer_x64.dll")); err != nil {
-		return diag(bootdiag.BattlEyeInit, "server/battleye/BEServer_x64.dll ausente: rode app_update validate")
+	if _, err := os.Stat(filepath.Join(server, "battleye", platform.BattlEyeLib)); err != nil {
+		return diag(bootdiag.BattlEyeInit, "server/battleye/%s ausente: rode app_update validate", platform.BattlEyeLib)
 	}
 	if _, err := os.Stat(filepath.Join(server, "mpmissions", inst.MissionFolder)); err != nil {
 		return diag(bootdiag.Unknown, "missao da instancia %s ausente em server/mpmissions", inst.MissionFolder)
@@ -189,7 +190,7 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	}
 	files := map[string][]byte{
 		filepath.Join(root, "configs", "serverDZ.cfg"): cfgText,
-		filepath.Join(beDir, "BEServer_x64.cfg"):       beText,
+		filepath.Join(beDir, platform.BattlEyeCfg):     beText,
 	}
 	if cmd.ParPath != "" {
 		files[cmd.ParPath] = cmd.ParContent
@@ -211,7 +212,7 @@ func deref(s *string) string {
 }
 
 func removeActiveCfgs(beDir string) {
-	old, _ := filepath.Glob(filepath.Join(beDir, "BEServer_x64_active_*.cfg"))
+	old, _ := filepath.Glob(filepath.Join(beDir, platform.BattlEyeActiveGlob()))
 	for _, f := range old {
 		_ = os.Remove(f)
 	}

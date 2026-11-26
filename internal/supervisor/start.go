@@ -63,7 +63,7 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 		return err
 	}
 
-	res, err := proc.Spawn(proc.SpawnSpec{Exe: prep.cmd.Exe, CommandLine: prep.cmd.CommandLine, Dir: prep.cmd.Dir, Affinity: prep.affinity})
+	res, err := proc.Spawn(proc.SpawnSpec{Exe: prep.cmd.Exe, CommandLine: prep.cmd.CommandLine, Args: prep.cmd.Args, Dir: prep.cmd.Dir, Affinity: prep.affinity})
 	if err != nil {
 		inst.Status = StatusStopped
 		s.setDiagnosis(inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: err.Error()})

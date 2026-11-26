@@ -4,17 +4,14 @@
 // o Windows recicla PIDs, e sinalizar um PID reciclado mataria um processo alheio (T-2).
 package proc
 
-import (
-	"errors"
-	"strings"
-)
+import "errors"
 
 var (
 	// ErrNotRunning indica que nao ha processo vivo com aquele PID.
 	ErrNotRunning = errors.New("proc: processo nao esta rodando")
 	// ErrMismatch indica PID vivo, mas com inicio ou executavel diferentes: PID reciclado.
 	ErrMismatch = errors.New("proc: PID pertence a outro processo (inicio ou executavel divergem)")
-	// ErrUnsupported e devolvido fora do Windows nesta fase (Linux usa systemd na F4).
+	// ErrUnsupported e devolvido nas plataformas sem implementacao (so Windows e Linux sao suportados).
 	ErrUnsupported = errors.New("proc: plataforma nao suportada")
 )
 
@@ -25,19 +22,20 @@ type Identity struct {
 	Exe       string
 }
 
-// Matches compara duas identidades; o caminho do executavel e comparado sem diferenciar maiusculas
-// (NTFS) e o inicio com tolerancia de 1 ms por arredondamento.
+// Matches compara duas identidades: o caminho do executavel do jeito do sistema de arquivos
+// (SameExe) e o inicio com tolerancia de 1 ms por arredondamento.
 func (a Identity) Matches(b Identity) bool {
 	d := a.StartedAt - b.StartedAt
-	return a.PID == b.PID && d >= -1 && d <= 1 && strings.EqualFold(a.Exe, b.Exe)
+	return a.PID == b.PID && d >= -1 && d <= 1 && SameExe(a.Exe, b.Exe)
 }
 
 // SpawnSpec descreve o processo a lancar.
 type SpawnSpec struct {
-	Exe         string // caminho absoluto do executavel
-	CommandLine string // linha completa (gamecfg.Command.CommandLine), com o executavel entre aspas
-	Dir         string // working directory
-	Affinity    uint64 // mascara de CPU; 0 = nao altera
+	Exe         string   // caminho absoluto do executavel
+	CommandLine string   // linha completa (gamecfg.Command.CommandLine), com o executavel entre aspas (Windows)
+	Args        []string // argumentos sem o executavel (gamecfg.Command.Args), usados no Linux
+	Dir         string   // working directory
+	Affinity    uint64   // mascara de CPU; 0 = nao altera
 }
 
 // SpawnResult traz a identidade e se o processo saiu do Job Object do daemon.

@@ -14,6 +14,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/doctor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -51,8 +52,8 @@ func TestDoctor(t *testing.T) {
 	root := filepath.Join(dir, "instances", "i1")
 	server := filepath.Join(root, "server")
 	require.NoError(t, os.MkdirAll(filepath.Join(server, "battleye"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(server, "DayZServer_x64.exe"), []byte("x"), 0o640))
-	require.NoError(t, os.WriteFile(filepath.Join(server, "battleye", "BEServer_x64.dll"), []byte("x"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(server, platform.ServerBinary), []byte("x"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(server, "battleye", platform.BattlEyeLib), []byte("x"), 0o640))
 	msgDir := filepath.Join(server, "mpmissions", "ord.chernarusplus", "db")
 	require.NoError(t, os.MkdirAll(msgDir, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(msgDir, "messages.xml"), []byte("<messages><message><deadline>240</deadline><shutdown>1</shutdown></message></messages>"), 0o640))
@@ -84,7 +85,7 @@ func TestDoctor(t *testing.T) {
 	assert.Equal(t, doctor.OK, f.Level)
 
 	// regra Allow generica do executavel: aviso ate existir o Block do RCon
-	exe := filepath.Join(server, "DayZServer_x64.exe")
+	exe := filepath.Join(server, platform.ServerBinary)
 	rules := []firewall.AppRule{{Name: "DayZ dedicated server", Program: exe, Action: "Allow", Direction: "Inbound", Enabled: "True", LocalPort: "Any"}}
 	list := func(context.Context) ([]firewall.AppRule, error) { return rules, nil }
 	fs = doctor.Run(ctx, cfg, st, doctor.Options{ListRules: list})

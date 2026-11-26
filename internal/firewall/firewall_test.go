@@ -1,3 +1,7 @@
+//go:build windows
+
+// As regras sao do Windows Firewall (netsh); o firewall Linux entra na F4, fatia 3.
+
 package firewall_test
 
 import (

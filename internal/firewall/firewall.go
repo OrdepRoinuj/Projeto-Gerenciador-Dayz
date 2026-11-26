@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
@@ -31,7 +31,7 @@ type Rule struct {
 //  2. Block UDP explicito na porta RCon, em todos os perfis: no Windows Firewall um Block vence qualquer
 //     Allow, o que neutraliza regras genericas criadas pelo prompt do Windows ou por outros paineis.
 func RulesFor(inst dbq.Instance) []Rule {
-	exe := filepath.Join(inst.RootPath, "server", "DayZServer_x64.exe")
+	exe := platform.ServerPath(inst.RootPath)
 	return []Rule{
 		{Name: fmt.Sprintf("%s %s jogo", Prefix, inst.ID), Action: "allow", Protocol: "UDP",
 			Ports: []int{int(inst.GamePort), int(inst.GamePort) + 2, int(inst.QueryPort)}, Program: exe},

@@ -19,6 +19,8 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 )
 
 // ErrInvalid marca configuracao invalida (exit 3 no daemon).
@@ -236,7 +238,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		DataDir:      dataDir,
 		ConfigFile:   cfgFile,
 		DBPath:       orDefault(v.GetString("db_path"), filepath.Join(dataDir, "data", "ord.db")),
-		SteamCMDPath: orDefault(v.GetString("steamcmd_path"), filepath.Join(dataDir, "steamcmd", steamcmdExe())),
+		SteamCMDPath: orDefault(v.GetString("steamcmd_path"), filepath.Join(dataDir, "steamcmd", platform.SteamCMDBinary)),
 		DepotDir:     orDefault(v.GetString("depot_dir"), filepath.Join(dataDir, "depot")),
 		InstancesDir: orDefault(v.GetString("instances_dir"), filepath.Join(dataDir, "instances")),
 		Ports: Ports{
@@ -313,13 +315,6 @@ func orDefault(v, def string) string {
 		return def
 	}
 	return v
-}
-
-func steamcmdExe() string {
-	if runtime.GOOS == "windows" {
-		return "steamcmd.exe"
-	}
-	return "steamcmd.sh"
 }
 
 // Validate confere faixas e a ausencia de sobreposicao de portas entre todos os slots.

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -111,6 +112,12 @@ func newHarness(t *testing.T) *harness {
 	prov.Lock = sup
 
 	pipe := fmt.Sprintf(`\\.\pipe\ordcmd-test-%d`, time.Now().UnixNano())
+	if runtime.GOOS != "windows" {
+		dir, err := os.MkdirTemp("", "ord") // sun_path: no maximo 108 bytes
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		pipe = filepath.Join(dir, "ordd.sock")
+	}
 	ln, err := api.Listen(pipe)
 	require.NoError(t, err)
 	sctx, cancel := context.WithCancel(ctx)

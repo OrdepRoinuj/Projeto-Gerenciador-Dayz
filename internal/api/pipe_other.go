@@ -20,7 +20,7 @@ func Listen(name string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = os.Chmod(name, 0o660)
+	_ = os.Chmod(name, 0o660) //nolint:gosec // socket: o grupo ord precisa de escrita para conectar
 	return ln, nil
 }
 

@@ -1,15 +1,13 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package proc
 
 import (
 	"context"
-	"strings"
 	"time"
 )
 
-// Process existe fora do Windows so para o pacote compilar; no Linux (F4) as instancias
-// rodam em unidades systemd e o PID vem de MainPID.
+// Process existe nas plataformas sem suporte (ex.: macOS de desenvolvimento) so para o pacote compilar.
 type Process struct{ id Identity }
 
 func (p *Process) Identity() Identity                   { return p.id }
@@ -23,4 +21,4 @@ func (p *Process) PrivateBytes() (uint64, error)        { return 0, ErrUnsupport
 func (p *Process) CPUTime() (time.Duration, error)      { return 0, ErrUnsupported }
 func (p *Process) Affinity() (uint64, error)            { return 0, ErrUnsupported }
 func (p *Process) Close()                               {}
-func SameExe(a, b string) bool                          { return strings.EqualFold(a, b) }
+func SameExe(a, b string) bool                          { return a == b }

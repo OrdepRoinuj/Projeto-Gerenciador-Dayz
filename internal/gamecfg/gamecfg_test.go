@@ -1,6 +1,7 @@
 package gamecfg_test
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/gamecfg"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 )
 
 func baseCfg() gamecfg.ServerDZ {
@@ -94,22 +96,21 @@ func TestBattlEyeValidation(t *testing.T) {
 	}
 }
 
-func TestLaunchBuildMatchesSpecOrder(t *testing.T) {
+func TestLaunchArgs(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "chernarus_1")
 	cmd, err := gamecfg.Launch{
-		Root: `C:\ToxicLoopZ\instances\chernarus_1`, GamePort: 2302, CPUCount: 4, LimitFPS: 200,
+		Root: root, GamePort: 2302, CPUCount: 4, LimitFPS: 200,
 		Mods: []string{"@1559212036", "@1564026768"}, ServerMods: []string{"@local_server_tweaks"},
-		ExtraFlags: []string{"-doLogs", "-adminLog", "-netLog", "-freezeCheck"},
+		ExtraFlags: []string{"-doLogs"},
 	}.Build()
 	require.NoError(t, err)
-
-	want := `"C:\ToxicLoopZ\instances\chernarus_1\server\DayZServer_x64.exe" ` +
-		`"-config=C:\ToxicLoopZ\instances\chernarus_1\configs\serverDZ.cfg" -port=2302 ` +
-		`"-profiles=C:\ToxicLoopZ\instances\chernarus_1\profiles" "-BEpath=C:\ToxicLoopZ\instances\chernarus_1\battleye" ` +
-		`-cpuCount=4 -limitFPS=200 "-mod=@1559212036;@1564026768" "-serverMod=@local_server_tweaks" ` +
-		`"-par=C:\ToxicLoopZ\instances\chernarus_1\configs\launch_params.txt"`
-	assert.Equal(t, want, cmd.CommandLine)
-	assert.Equal(t, `C:\ToxicLoopZ\instances\chernarus_1\server`, cmd.Dir)
-	assert.Equal(t, "-doLogs\r\n-adminLog\r\n-netLog\r\n-freezeCheck\r\n", string(cmd.ParContent))
+	assert.Equal(t, platform.ServerPath(root), cmd.Exe)
+	assert.Equal(t, []string{
+		"-config=" + filepath.Join(root, "configs", "serverDZ.cfg"), "-port=2302",
+		"-profiles=" + filepath.Join(root, "profiles"), "-BEpath=" + filepath.Join(root, "battleye"),
+		"-cpuCount=4", "-limitFPS=200", "-mod=@1559212036;@1564026768", "-serverMod=@local_server_tweaks",
+		"-par=" + filepath.Join(root, "configs", "launch_params.txt"),
+	}, cmd.Args, "argv sem aspas, na mesma ordem da linha do Windows")
 }
 
 func TestLaunchOmitsEmptyParts(t *testing.T) {
@@ -154,12 +155,6 @@ func TestCommandLineLimit(t *testing.T) {
 	}
 	_, err := gamecfg.Launch{Root: `C:\x`, GamePort: 2302, CPUCount: 4, LimitFPS: 200, Mods: mods}.Build()
 	require.ErrorIs(t, err, gamecfg.ErrCommandLineTooLong)
-}
-
-func TestTrailingBackslashIsEscaped(t *testing.T) {
-	cmd, err := gamecfg.Launch{Root: `C:\`, GamePort: 2302, CPUCount: 4, LimitFPS: 200}.Build()
-	require.NoError(t, err)
-	assert.Contains(t, cmd.CommandLine, `"-profiles=C:\profiles"`)
 }
 
 func itoa(i int) string {

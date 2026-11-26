@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 )
 
 // Enabled informa se o processo deve agir como o SteamCMD falso.
@@ -97,8 +99,8 @@ func Main() {
 	fmt.Println()
 	if installDir != "" {
 		files := map[string]string{
-			"DayZServer_x64.exe":                                                        "fake",
-			filepath.Join("battleye", "BEServer_x64.dll"):                               "fake",
+			platform.ServerBinary:                                                       "fake",
+			filepath.Join("battleye", platform.BattlEyeLib):                             "fake",
 			filepath.Join("mpmissions", "dayzOffline.chernarusplus", "init.c"):          "void main() {}",
 			filepath.Join("mpmissions", "dayzOffline.chernarusplus", "db", "types.xml"): "<types><!-- " + os.Getenv("ORD_FAKE_STEAM_TEMPLATE_VER") + " --></types>",
 			filepath.Join("mpmissions", "dayzOffline.enoch", "init.c"):                  "void main() {}",
