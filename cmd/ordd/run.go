@@ -290,10 +290,15 @@ func newService(load loader) *cobra.Command {
 				args = append(args, "--config", cfg.ConfigFile)
 			}
 			pre := cfg.ShutdownTimeout + 30*time.Second
-			if err := service.Install(exe, args, pre); err != nil {
+			switch err := service.Install(exe, args, pre); {
+			case errors.Is(err, service.ErrAlreadyInstalled):
+				// rodar de novo serve de reparo: ACLs e firewall reaplicados acima e abaixo
+				fmt.Fprintf(out, "servico %s ja instalado: permissoes e firewall reaplicados\n", service.Name)
+			case err != nil:
 				return err
+			default:
+				fmt.Fprintf(out, "servico %s instalado (conta %s, PRESHUTDOWN %s)\n", service.Name, "NT SERVICE\\"+service.Name, pre)
 			}
-			fmt.Fprintf(out, "servico %s instalado (conta %s, PRESHUTDOWN %s)\n", service.Name, "NT SERVICE\\"+service.Name, pre)
 			n, err := firewallSync(cmd.Context(), cfg, false, out)
 			if err != nil {
 				return fmt.Errorf("servico instalado, mas as regras de firewall falharam (rode 'ordd firewall sync'): %w", err)

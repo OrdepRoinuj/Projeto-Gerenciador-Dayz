@@ -124,6 +124,9 @@ func (h *Handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 
 // Install registra o servico com a conta virtual, inicio automatico e o tempo de PRESHUTDOWN.
 // Exige um console elevado.
+// ErrAlreadyInstalled indica que o servico ja existe ("service install" de novo vira reparo).
+var ErrAlreadyInstalled = errors.New("service: ja esta instalado")
+
 func Install(exe string, args []string, preshutdown time.Duration) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -132,7 +135,7 @@ func Install(exe string, args []string, preshutdown time.Duration) error {
 	defer func() { _ = m.Disconnect() }()
 	if s, err := m.OpenService(Name); err == nil {
 		_ = s.Close()
-		return fmt.Errorf("service: %s ja esta instalado", Name)
+		return fmt.Errorf("%w: %s", ErrAlreadyInstalled, Name)
 	}
 	s, err := m.CreateService(Name, exe, mgr.Config{
 		DisplayName:      "ToxicLoopZ Daemon",

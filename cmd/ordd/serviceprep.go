@@ -38,14 +38,18 @@ func prepareServiceAccess(cfg *config.Config, out io.Writer) error {
 		return cli.Codef(cli.ExitPrecondition, "a chave vem de ORD_MASTER_KEY (so desenvolvimento): rode 'ordd secrets init' para protege-la pela DPAPI")
 	}
 
+	// A pasta de dados recebe a ACL restrita inteira, nao so uma ACE do servico somada as herdadas:
+	// criada na raiz do C:, ela herda "Usuarios autenticados: Modificar", e qualquer conta local
+	// poderia trocar o ord.toml ou o steamcmd.exe que o servico executa (achado na validacao real,
+	// spec 15.6). Filhos com ACL propria e protegida (chave mestra, configs/ e battleye/) mantem a sua.
 	for _, dir := range serviceDirs(cfg) {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return err
 		}
-		if err := acl.GrantService(dir); err != nil {
+		if err := acl.Restrict(dir); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "acesso do servico concedido em %s\n", dir)
+		fmt.Fprintf(out, "pasta restrita a Administrators, SYSTEM e ao servico: %s\n", dir)
 	}
 
 	var restricted int

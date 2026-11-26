@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/acl"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
@@ -94,6 +95,14 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opt Options) 
 		add(Warn, "steamcmd", "", "SteamCMD nao encontrado em %s (ORD_STEAMCMD_PATH): deploy e mods nao funcionam", cfg.SteamCMDPath)
 	} else {
 		add(OK, "steamcmd", "", "SteamCMD em %s", cfg.SteamCMDPath)
+	}
+
+	if open, who, err := acl.OpenToUsers(cfg.DataDir); err == nil {
+		if open {
+			add(Warn, "data_dir_acl", "", "%s esta aberto a contas comuns (%s): qualquer usuario local le o ord.toml e troca o que o servico executa; rode 'ordd service install' num console elevado para restringir", cfg.DataDir, strings.Join(who, ", "))
+		} else {
+			add(OK, "data_dir_acl", "", "%s restrito a administradores e ao servico", cfg.DataDir)
+		}
 	}
 
 	if free, total, err := diskFree(cfg.DataDir); err == nil && total > 0 {

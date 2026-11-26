@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -22,6 +23,10 @@ func TestPrepareServiceAccess(t *testing.T) {
 	dir := t.TempDir()
 	depot := filepath.Join(t.TempDir(), "depot-fora") // fora do ORD_DATA_DIR: tambem recebe acesso
 	cfg := &config.Config{DataDir: dir, DepotDir: depot, InstancesDir: filepath.Join(dir, "instances"), DBPath: filepath.Join(dir, "data", "ord.db")}
+	// como na raiz do C: (validacao real, spec 15.6): a pasta nasce aberta a contas comuns
+	if out, err := exec.Command("icacls", dir, "/grant", "*S-1-5-11:(OI)(CI)M").CombinedOutput(); err != nil {
+		t.Fatalf("icacls: %v %s", err, out)
+	}
 	configs := filepath.Join(cfg.InstancesDir, "chernarus_1", "configs")
 	require.NoError(t, os.MkdirAll(configs, 0o750))
 	svc := acl.ServiceSID("ToxicLoopZDaemon")
@@ -46,5 +51,10 @@ func TestPrepareServiceAccess(t *testing.T) {
 		assert.Contains(t, sddl, svc, p)
 	}
 	assert.Contains(t, out.String(), "ACL restrita reaplicada em 1 pasta(s)")
+	for _, p := range []string{dir, depot} {
+		open, who, err := acl.OpenToUsers(p)
+		require.NoError(t, err)
+		assert.False(t, open, "%s ainda aberta a %v", p, who)
+	}
 	assert.Equal(t, []string{dir, depot}, serviceDirs(cfg), "instancias e banco dentro do ORD_DATA_DIR nao se repetem")
 }

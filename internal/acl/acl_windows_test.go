@@ -4,6 +4,7 @@ package acl_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -63,4 +64,22 @@ func TestRestrictKeyFileAndGrantService(t *testing.T) {
 	second, err := acl.Describe(dir)
 	require.NoError(t, err)
 	assert.Equal(t, strings.Count(first, acl.ServiceSID("ToxicLoopZDaemon")), strings.Count(second, acl.ServiceSID("ToxicLoopZDaemon")), "idempotente")
+}
+
+// Validacao real (spec 15.6): a pasta de dados herdava "Usuarios autenticados: Modificar" da raiz.
+func TestOpenToUsersAndRestrictClosesIt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ToxicLoopZ")
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	out, err := exec.Command("icacls", dir, "/grant", "*S-1-5-11:(OI)(CI)M", "*S-1-5-32-545:(OI)(CI)RX").CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	open, who, err := acl.OpenToUsers(dir)
+	require.NoError(t, err)
+	assert.True(t, open)
+	assert.Subset(t, who, []string{"AU", "BU"})
+
+	require.NoError(t, acl.Restrict(dir))
+	open, who, err = acl.OpenToUsers(dir)
+	require.NoError(t, err)
+	assert.False(t, open, "depois do Restrict so administradores, SYSTEM, dono e o servico: %v", who)
 }

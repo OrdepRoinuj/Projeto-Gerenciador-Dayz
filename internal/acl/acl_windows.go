@@ -6,6 +6,7 @@ package acl
 
 import (
 	"fmt"
+	"regexp"
 
 	"golang.org/x/sys/windows"
 
@@ -83,6 +84,28 @@ func GrantService(dir string) error {
 		return fmt.Errorf("acl: aplicando em %s: %w", dir, err)
 	}
 	return nil
+}
+
+// openTrustees sao as contas "de todo mundo" numa DACL: Users, Authenticated Users, Everyone e
+// Interactive. Qualquer ACE de permissao para elas deixa a pasta aberta a contas comuns.
+var openTrustees = regexp.MustCompile(`\(A;[^;]*;[^;]*;;;(BU|AU|WD|IU|S-1-5-32-545|S-1-5-11|S-1-1-0|S-1-5-4)\)`)
+
+// OpenToUsers informa se a pasta da acesso a contas comuns (e quais), o que expoe o ord.toml e
+// deixa trocar o que o servico executa (spec 15.6).
+func OpenToUsers(path string) (bool, []string, error) {
+	sddl, err := Describe(path)
+	if err != nil {
+		return false, nil, err
+	}
+	seen := map[string]bool{}
+	var who []string
+	for _, m := range openTrustees.FindAllStringSubmatch(sddl, -1) {
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			who = append(who, m[1])
+		}
+	}
+	return len(who) > 0, who, nil
 }
 
 // Describe devolve a DACL atual em SDDL (diagnostico e testes).

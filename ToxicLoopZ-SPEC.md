@@ -2125,7 +2125,31 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * A reconciliação viu `instancia parada com desired_state=running: iniciando` e relançou a instância (PID 11852). Ela ficou **pronta às 16:16:00 (84 s)**, com as mesmas portas (RCon só em `127.0.0.1`).
 * **Persistência:** `storage_1` foi de 60 para 61 arquivos (+11 KB, o save final), e o servidor subiu sobre ela normalmente. O `desired_state` foi preservado, como pede o §3.2.
 * **T-18:** a espera do SCM foi validada com 1 instância. O cenário de 3 instâncias simultâneas fica para quando houver mais de uma.
-* **Falta no W4:** Discord e HTTPS.
+**W4.5, achado de segurança antes do Discord (bug real 4):**
+
+* `C:\ToxicLoopZ`, criada na raiz do `C:`, herdou `Usuários autenticados: Modificar` e `Usuários: Ler`. O `service install` só **somava** uma ACE do serviço (`GrantService`) e não tirava nada.
+* Na prática, qualquer conta local comum lia o `ord.toml` (onde ficam o webhook e o `jwt_secret`) e podia alterar o `ord.toml`, o `ord.db` e até o `steamcmd.exe` que o serviço executa. Isso dá execução como `NT SERVICE\ToxicLoopZDaemon`, que lê a chave mestra.
+* O guia prometia uma ACL restrita no `config\` que o código não aplicava.
+* **Correção:**
+  * O `service install` aplica a ACL restrita inteira (`D:P`, com Administrators, SYSTEM, OWNER RIGHTS e a conta do serviço, herdável) a `ORD_DATA_DIR` e às pastas configuradas fora dela. Filhos com ACL própria e protegida (a chave e `configs/`/`battleye/`) mantêm a sua.
+  * Rodar `service install` de novo virou reparo: com `ErrAlreadyInstalled`, ele só reaplica ACLs e firewall.
+  * O `doctor` ganhou a verificação `data_dir_acl` (aviso se BU, AU, WD ou IU tiverem acesso).
+  * O guia foi corrigido.
+  * Testes: `OpenToUsers` detecta uma pasta aberta via `icacls` e a dá por fechada depois do `Restrict`; o preparo do serviço fecha uma pasta que nasce aberta.
+* **Aplicado na máquina (binários `0.1.0-w4.5`):**
+  * O `service install` rodado de novo reaplicou ACLs e firewall (`ja instalado: permissoes e firewall reaplicados`).
+  * `C:\ToxicLoopZ` ficou só com OWNER RIGHTS, SYSTEM, Administrators e `NT SERVICE\ToxicLoopZDaemon`, e o `doctor` dá `ok data_dir_acl`.
+  * Um console sem elevação já não abre a pasta.
+  * A instância continuou no ar durante a troca.
+
+**W4.6, Discord (2026-11-26):**
+
+* `discord_webhook_url` foi gravado no `ord.toml`, agora restrito. A mensagem "Âncora da auditoria", que o serviço manda 1 min depois de iniciar, chegou no canal.
+* **Lição de processo:** na primeira tentativa, o operador pôs a URL no texto do `Read-Host` (o comando tinha um texto que parecia lugar de colar), e ela vazou para o chat e para o histórico do PowerShell.
+  * O webhook vazado foi apagado no Discord e o histórico, limpo. O ToxicLoopZ nunca chegou a gravar essa URL, porque a entrada veio vazia.
+  * O passo foi refeito lendo a URL da área de transferência (`Get-Clipboard`), validando o formato, gravando e limpando a área de transferência, num comando sem nada para editar.
+  * **Regra:** segredos nunca entram na linha de comando nem no chat.
+* **Falta no W4:** acesso remoto por HTTPS.
 
 ---
 

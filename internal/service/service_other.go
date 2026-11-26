@@ -14,6 +14,9 @@ const Name = "ToxicLoopZDaemon"
 
 var errUnsupported = errors.New("service: so no Windows nesta fase")
 
+// ErrAlreadyInstalled indica que o servico ja existe.
+var ErrAlreadyInstalled = errors.New("service: ja esta instalado")
+
 type Body func(ctx context.Context) error
 type PreShutdown func(ctx context.Context)
 

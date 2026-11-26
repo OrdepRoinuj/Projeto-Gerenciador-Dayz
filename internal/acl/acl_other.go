@@ -18,6 +18,18 @@ func RestrictKeyFile(path string) error { return os.Chmod(path, 0o600) }
 // GrantService nao se aplica fora do Windows: no Linux a pasta de dados e do usuario ord.
 func GrantService(string) error { return nil }
 
+// OpenToUsers informa se a pasta da acesso a outros usuarios (bits de "outros").
+func OpenToUsers(path string) (bool, []string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return false, nil, err
+	}
+	if st.Mode().Perm()&0o007 != 0 {
+		return true, []string{"outros"}, nil
+	}
+	return false, nil, nil
+}
+
 // Describe devolve as permissoes atuais.
 func Describe(path string) (string, error) {
 	st, err := os.Stat(path)

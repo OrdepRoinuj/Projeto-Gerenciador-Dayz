@@ -44,7 +44,7 @@ api_bind = "127.0.0.1:8740"
 # discord_webhook_url = "https://discord.com/api/webhooks/..."
 ```
 
-O `ord.toml` pode conter segredos (`jwt_secret`, `discord_webhook_url`). A pasta `config\` recebe uma ACL restrita no passo 6.
+O `ord.toml` pode conter segredos (`jwt_secret`, `discord_webhook_url`). Até o passo 6 a pasta `C:\ToxicLoopZ` herda as permissões da raiz do `C:`, que deixam qualquer usuário local ler e alterar arquivos. O `service install` (passo 6) a restringe a Administradores, SYSTEM e ao serviço. Grave segredos no `ord.toml` só depois dele.
 
 ## 4. Banco 🛡
 
@@ -84,12 +84,14 @@ O `service install`:
 
 * registra o serviço `ToxicLoopZDaemon` com início automático, na conta virtual `NT SERVICE\ToxicLoopZDaemon` (nunca LocalSystem);
 * configura o PRESHUTDOWN, para desligar as instâncias com segurança quando o Windows reinicia;
-* dá à conta do serviço acesso a `C:\ToxicLoopZ` e reaplica a ACL restrita nas pastas com senhas das instâncias;
+* **restringe `C:\ToxicLoopZ`** (e as pastas configuradas fora dela) a Administradores, SYSTEM e ao serviço, tirando o acesso de Usuários e Usuários autenticados, e reaplica a ACL restrita nas pastas com senhas das instâncias. Os logs passam a ser lidos só num console elevado;
 * cria as regras de firewall das instâncias que já existem.
 
 Ele recusa a instalação se não houver chave mestra (passo 5).
 
 Parar ou reiniciar o serviço **não derruba as instâncias**: elas continuam rodando e o daemon retoma o monitoramento quando volta.
+
+Rodar `ordd service install` de novo, com o serviço já instalado, funciona como reparo: reaplica as permissões e o firewall. O `ordd doctor` avisa (`data_dir_acl`) se a pasta de dados estiver aberta a contas comuns.
 
 ## 7. Firewall 🛡
 
