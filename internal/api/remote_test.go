@@ -1,0 +1,226 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/pquerna/otp/totp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+)
+
+const ownerPW = "senha-do-dono-123"
+
+type remote struct {
+	t    *testing.T
+	url  string
+	st   *store.Store
+	svc  *auth.Service
+	sup  *fakeSup
+	totp string     // segredo do owner
+	now  *time.Time // relogio do auth.Service
+}
+
+func newRemote(t *testing.T) *remote {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+	for _, id := range []string{"chernarus_1", "deerisle_1"} {
+		slot := int64(len(id) % 2)
+		require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{ID: id, Name: id, RootPath: `C:\x\` + id,
+			MissionTemplate: "t", MissionFolder: "f", PortSlot: slot, GamePort: 2302 + 100*slot, QueryPort: 27016 + 10*slot,
+			RconPort: 2310 + 100*slot, RconPasswordEnc: "x", CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
+		require.NoError(t, st.W.CreateServerCfg(ctx, dbq.CreateServerCfgParams{InstanceID: id, Hostname: id, AdminPasswordEnc: "x", MaxPlayers: 10}))
+	}
+	key, _ := secrets.GenerateKey()
+	box, _ := secrets.NewBox(key)
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	svc := &auth.Service{Store: st, Box: box, Secret: []byte("0123456789abcdef0123456789abcdef"), AccessTTL: 15 * time.Minute, RefreshTTL: time.Hour,
+		Now: func() time.Time { return now }}
+	_, enr, err := svc.InitOwner(ctx, "dono", ownerPW)
+	require.NoError(t, err)
+	sup := &fakeSup{st: st}
+	srv := &api.Server{Store: st, Sup: sup, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	hs := httptest.NewServer(srv.RemoteHandler())
+	t.Cleanup(hs.Close)
+	return &remote{t: t, url: hs.URL, st: st, svc: svc, sup: sup, totp: enr.Secret, now: &now}
+}
+
+func (h *remote) do(method, path, token string, body any, hdr map[string]string) (*http.Response, []byte) {
+	h.t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, h.url+path, rd)
+	require.NoError(h.t, err)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(h.t, err)
+	defer func() { _ = resp.Body.Close() }()
+	data, _ := io.ReadAll(resp.Body)
+	return resp, data
+}
+
+func (h *remote) login(user, pw string) (string, *http.Cookie) {
+	h.t.Helper()
+	resp, body := h.do("POST", "/api/auth/login", "", api.LoginRequest{Username: user, Password: pw}, nil)
+	require.Equal(h.t, http.StatusOK, resp.StatusCode, string(body))
+	var sess auth.Session
+	require.NoError(h.t, json.Unmarshal(body, &sess))
+	for _, c := range resp.Cookies() {
+		if c.Name == api.RefreshCookie {
+			return sess.AccessToken, c
+		}
+	}
+	h.t.Fatal("sem cookie de refresh")
+	return "", nil
+}
+
+// otp avanca o relogio um passo (cada codigo vale uma vez) e gera o codigo do momento.
+func (h *remote) otp() string {
+	*h.now = h.now.Add(30 * time.Second)
+	code, err := totp.GenerateCode(h.totp, *h.now)
+	require.NoError(h.t, err)
+	return code
+}
+
+func TestRemoteLoginCookieAndRefresh(t *testing.T) {
+	h := newRemote(t)
+	resp, _ := h.do("GET", "/v1/instances", "", nil, nil)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	resp, _ = h.do("POST", "/api/auth/login", "", api.LoginRequest{Username: "dono", Password: "errada-errada"}, nil)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	tok, cookie := h.login("dono", ownerPW)
+	assert.True(t, cookie.HttpOnly)
+	assert.True(t, cookie.Secure)
+	assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
+	assert.Equal(t, "/api/auth", cookie.Path)
+
+	resp, body := h.do("GET", "/v1/instances", tok, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+	assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+	var list []api.Instance
+	require.NoError(t, json.Unmarshal(body, &list))
+	assert.Len(t, list, 2)
+
+	resp, body = h.do("GET", "/api/auth/me", tok, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var me api.Me
+	require.NoError(t, json.Unmarshal(body, &me))
+	assert.Equal(t, "owner", me.Global)
+	assert.True(t, me.HasTOTP)
+
+	// refresh pelo cookie; outra origem e recusada
+	cookieHdr := map[string]string{"Cookie": api.RefreshCookie + "=" + cookie.Value}
+	resp, _ = h.do("POST", "/api/auth/refresh", "", nil, map[string]string{"Cookie": cookieHdr["Cookie"], "Origin": "https://malicioso.example"})
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, body = h.do("POST", "/api/auth/refresh", "", nil, cookieHdr)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	// reusar o cookie antigo derruba a familia
+	resp, _ = h.do("POST", "/api/auth/refresh", "", nil, cookieHdr)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	rows, _ := h.st.R.ListAuditChain(context.Background())
+	found := false
+	for _, r := range rows {
+		if r.Action == "auth.login" && r.ActorType == "user" && r.ActorID == "dono" && r.Result == "success" {
+			found = true
+		}
+	}
+	assert.True(t, found, "login auditado como usuario")
+}
+
+func TestRemoteRBACAndMFA(t *testing.T) {
+	h := newRemote(t)
+	ctx := context.Background()
+	owner, _ := h.login("dono", ownerPW)
+
+	// owner cria um moderador da chernarus_1 (sem TOTP)
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "mod", Password: "senha-do-mod-123"}, nil)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var created api.UserCreated
+	require.NoError(t, json.Unmarshal(body, &created))
+	resp, body = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "moderator"}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+
+	mod, _ := h.login("mod", "senha-do-mod-123")
+	resp, body = h.do("GET", "/v1/instances", mod, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var list []api.Instance
+	require.NoError(t, json.Unmarshal(body, &list))
+	require.Len(t, list, 1, "so as instancias em que tem papel")
+	assert.Equal(t, "chernarus_1", list[0].ID)
+
+	resp, _ = h.do("POST", "/v1/instances/chernarus_1/start", mod, nil, nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "moderador da start")
+	resp, _ = h.do("POST", "/v1/instances/deerisle_1/start", mod, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "outra instancia")
+	resp, _ = h.do("GET", "/v1/instances/deerisle_1", mod, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, _ = h.do("POST", "/v1/instances/chernarus_1/relink", mod, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "relink e admin")
+	resp, _ = h.do("GET", "/v1/auth/users", mod, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, _ = h.do("POST", "/v1/instances/chernarus_1/stop", mod, api.StopRequest{Force: true}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "force kill exige MFA e o moderador nao tem TOTP")
+
+	// MFA: exclusao sem codigo e recusada; com codigo passa da autorizacao (sem provisionador: 500)
+	resp, body = h.do("DELETE", "/v1/instances/deerisle_1", owner, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, string(body))
+	assert.Contains(t, string(body), "TOTP")
+	code := h.otp()
+	resp, _ = h.do("DELETE", "/v1/instances/deerisle_1", owner, nil, map[string]string{api.OTPHeader: code})
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "autorizado; provisionamento indisponivel no teste")
+	resp, _ = h.do("DELETE", "/v1/instances/deerisle_1", owner, nil, map[string]string{api.OTPHeader: code})
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "mesmo codigo nao vale duas vezes")
+
+	// API key: criacao exige MFA; key de viewer so le; key nunca faz acao com MFA
+	resp, _ = h.do("POST", "/v1/auth/keys", owner, api.KeyCreate{Name: "ci", Role: "admin", ExpiresIn: "90d"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, body = h.do("POST", "/v1/auth/keys", owner, api.KeyCreate{Name: "ci", Role: "admin", ExpiresIn: "90d"}, map[string]string{api.OTPHeader: h.otp()})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var key auth.CreatedKey
+	require.NoError(t, json.Unmarshal(body, &key))
+	resp, _ = h.do("POST", "/v1/instances/chernarus_1/relink", key.Plain, nil, nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "key admin global")
+	resp, body = h.do("POST", "/v1/instances/chernarus_1/wipe", key.Plain, api.WipeRequest{Mode: "world"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Contains(t, string(body), "API key")
+
+	rows, _ := h.st.R.ListAuditChain(ctx)
+	denied := 0
+	for _, r := range rows {
+		if r.Result == "denied" {
+			denied++
+		}
+	}
+	assert.GreaterOrEqual(t, denied, 5, "acessos negados ficam na auditoria")
+}

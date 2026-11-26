@@ -2,15 +2,18 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -41,16 +44,23 @@ type Server struct {
 	Backups  BackupControl
 	Settings SettingsControl
 	Audit    *audit.Logger
+	Auth     *auth.Service // [F2] API HTTP; nil = so o pipe local
 	Log      *slog.Logger
 	Version  string
 
+	CORSOrigins []string // ORD_CORS_ORIGINS (so desenvolvimento)
+
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
-	ctx context.Context
+	ctxOnce sync.Once
+	ctx     context.Context
 }
 
-// Handler monta as rotas.
-func (s *Server) Handler() http.Handler {
+// Handler e a API do pipe local: toda chamada e do Owner local (spec §3.4).
+func (s *Server) Handler() http.Handler { return s.mux() }
+
+// mux monta as rotas /v1, compartilhadas pelo pipe e pela API HTTP.
+func (s *Server) mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, Health{Version: s.Version})
@@ -66,22 +76,50 @@ func (s *Server) Handler() http.Handler {
 	s.routesMods(mux)
 	s.routesBackups(mux)
 	s.routesSettings(mux)
+	s.routesUsers(mux)
 	return mux
 }
 
-// Serve atende em ln ate ctx acabar.
+func (s *Server) bind(ctx context.Context) {
+	s.ctxOnce.Do(func() {
+		s.ctx = ctx
+		if s.Log == nil {
+			s.Log = slog.New(slog.DiscardHandler)
+		}
+	})
+}
+
+// Serve atende o pipe local em ln ate ctx acabar.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	s.ctx = ctx
-	if s.Log == nil {
-		s.Log = slog.New(slog.DiscardHandler)
-	}
+	s.bind(ctx)
+	return s.serve(ctx, ln, s.Handler(), "", "")
+}
+
+// ServeRemote atende a API HTTP [F2] em ln (TLS direto quando cert e key sao informados).
+func (s *Server) ServeRemote(ctx context.Context, ln net.Listener, certFile, keyFile string) error {
+	s.bind(ctx)
+	return s.serve(ctx, ln, s.RemoteHandler(), certFile, keyFile)
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener, h http.Handler, certFile, keyFile string) error {
 	hs := &http.Server{
-		Handler:           s.Handler(),
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
+	if certFile != "" {
+		hs.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	}
 	errc := make(chan error, 1)
-	go func() { errc <- hs.Serve(ln) }()
+	go func() {
+		if certFile != "" {
+			errc <- hs.ServeTLS(ln, certFile, keyFile)
+			return
+		}
+		errc <- hs.Serve(ln)
+	}()
 	select {
 	case <-ctx.Done():
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -128,8 +166,12 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	p := principalOf(r)
 	out := make([]Instance, 0, len(list))
 	for _, i := range list {
+		if !p.CanSee(i.ID) {
+			continue
+		}
 		v, err := s.instanceView(r.Context(), i.ID)
 		if err != nil {
 			writeErr(w, err)
@@ -153,10 +195,6 @@ func (s *Server) record(r *http.Request, id, action string, opErr error, meta ma
 	if s.Audit == nil {
 		return
 	}
-	actor := r.Header.Get(ActorHeader)
-	if actor == "" {
-		actor = "desconhecido"
-	}
 	res := audit.ResultSuccess
 	if opErr != nil {
 		res = audit.ResultFailure
@@ -165,9 +203,29 @@ func (s *Server) record(r *http.Request, id, action string, opErr error, meta ma
 		}
 		meta["error"] = opErr.Error()
 	}
+	s.recordResult(r, id, action, res, meta)
+}
+
+// recordResult grava a auditoria com o principal da requisicao (usuario, API key ou CLI local).
+func (s *Server) recordResult(r *http.Request, id, action, res string, meta map[string]any) {
+	if s.Audit == nil {
+		return
+	}
+	p := principalOf(r)
+	actorType := audit.ActorLocalCLI
+	switch p.Kind {
+	case auth.KindUser:
+		actorType = audit.ActorUser
+	case auth.KindAPIKey:
+		actorType = audit.ActorAPIKey
+	}
+	name := p.Name
+	if name == "" {
+		name = "desconhecido"
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.opCtx()), 5*time.Second)
 	defer cancel()
-	if err := s.Audit.Record(ctx, audit.Entry{ActorType: audit.ActorLocalCLI, ActorID: actor, ActorIP: "local",
+	if err := s.Audit.Record(ctx, audit.Entry{ActorType: actorType, ActorID: name, ActorIP: p.IP,
 		InstanceID: id, Action: action, Result: res, Metadata: meta}); err != nil {
 		s.Log.Error("falha ao gravar auditoria", "action", action, "err", err)
 	}
@@ -186,6 +244,13 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+	}
+	if req.Force {
+		if err := s.stepUp(r, principalOf(r)); err != nil {
+			s.recordDenied(r, id, "instance.force_kill", err)
+			writeErr(w, err)
 			return
 		}
 	}
@@ -247,6 +312,8 @@ func writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, supervisor.ErrNotFound):
 		code, status = cli.ExitUsage, http.StatusNotFound
+	case errors.Is(err, auth.ErrUnauthenticated):
+		code, status = cli.ExitAuth, http.StatusUnauthorized
 	case code == cli.ExitUsage:
 		status = http.StatusBadRequest
 	case code == cli.ExitAuth:

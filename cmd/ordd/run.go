@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
@@ -43,6 +45,7 @@ type daemon struct {
 	upd  *updates.Service
 	bk   *backup.Service
 	set  *settings.Service
+	auth *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
 	pipe string
 }
 
@@ -129,7 +132,11 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
-	return &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe}, closeLog, nil
+	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe}
+	if cfg.JWTSecret != "" {
+		d.auth = newAuth(cfg, st, box)
+	}
+	return d, closeLog, nil
 }
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
@@ -162,6 +169,9 @@ func (d *daemon) body(ctx context.Context) error {
 			case <-uctx.Done():
 				return
 			case <-t.C:
+				if d.auth != nil {
+					_ = d.auth.Prune(uctx)
+				}
 				if removed, err := d.mods.GC(uctx, false); err != nil {
 					d.log.Warn("GC do deposito falhou", "err", err)
 				} else if len(removed) > 0 {
@@ -175,7 +185,28 @@ func (d *daemon) body(ctx context.Context) error {
 	if err != nil {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
-	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st), Log: d.log, Version: version}
+	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st),
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Log: d.log, Version: version}
+	// [F2] API HTTP: so com ORD_JWT_SECRET. Escuta em 127.0.0.1 por padrao (spec §3.4).
+	rdone := make(chan struct{})
+	if d.auth != nil {
+		tln, err := net.Listen("tcp", d.cfg.APIBind)
+		if err != nil {
+			_ = ln.Close()
+			return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo a API HTTP em %s: %w", d.cfg.APIBind, err))
+		}
+		d.log.Info("API HTTP pronta", "bind", d.cfg.APIBind, "tls", d.cfg.TLSCertFile != "")
+		go func() {
+			defer close(rdone)
+			if err := srv.ServeRemote(ctx, tln, d.cfg.TLSCertFile, d.cfg.TLSKeyFile); err != nil {
+				d.log.Error("API HTTP parou", "err", err)
+			}
+		}()
+	} else {
+		close(rdone)
+		d.log.Info("API HTTP desligada: defina ORD_JWT_SECRET para habilitar o acesso remoto")
+	}
+	defer func() { <-rdone }()
 	d.log.Info("API local pronta", "pipe", d.pipe)
 	err = srv.Serve(ctx, ln)
 	d.log.Info("ordd encerrado; as instancias continuam rodando")
@@ -243,4 +274,8 @@ func newService(load loader) *cobra.Command {
 		},
 	})
 	return s
+}
+
+func newAuth(cfg *config.Config, st *store.Store, box *secrets.Box) *auth.Service {
+	return &auth.Service{Store: st, Box: box, Secret: []byte(cfg.JWTSecret), AccessTTL: cfg.JWTAccessTTL, RefreshTTL: cfg.JWTRefreshTTL}
 }

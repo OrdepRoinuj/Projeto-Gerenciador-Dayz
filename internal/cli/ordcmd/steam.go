@@ -32,7 +32,7 @@ func createCmd(g *globals) *cobra.Command {
 				if err != nil && line == "" {
 					return cli.Codef(cli.ExitUsage, "--admin-password-stdin: nada lido da entrada")
 				}
-				req.AdminPassword = strings.TrimRight(line, "\r\n")
+				req.AdminPassword = cli.TrimLine(line)
 			}
 			cl, err := g.client()
 			if err != nil {

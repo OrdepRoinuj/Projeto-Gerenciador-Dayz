@@ -287,6 +287,18 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 * **MFA (TOTP)** obrigatório para: `instance delete`, `backup restore`, *wipe* de persistência, `auth create-key` e rotação de segredos.
 * **RBAC por instância:** papéis `Owner`, `Admin`, `Moderator` e `Viewer` (matriz na §3.5).
 * **Audit Log append-only** com cadeia de hash (§8.1).
+* **Implementação (F2, fatia 1):** pacote `internal/auth`.
+  * **Senhas:** Argon2id com m=19 MiB, t=2, p=1 (perfil mínimo da OWASP), para não estourar a meta de memória; mínimo de 12 caracteres.
+  * **Força bruta:** 5 falhas por usuário+IP bloqueiam por 15 minutos. Usuário inexistente gasta o mesmo tempo de verificação.
+  * **Endereço do cliente:** atrás de proxy/túnel em loopback, vem de `CF-Connecting-IP` ou do último `X-Forwarded-For`.
+  * **Rotas de sessão:** `POST /api/auth/login|refresh|logout`, `GET /api/auth/me` (papéis, para o menu), `POST /api/auth/password` (exige a senha atual) e `POST /api/auth/totp`.
+  * **Refresh e CSRF:** o refresh e o logout recusam `Origin` de outro host. As rotas `/v1` usam só `Authorization: Bearer` (JWT ou `ord_sk_...`), então não dependem de cookie.
+  * **MFA:** o código vai no cabeçalho `X-Ord-OTP`, a cada ação. O passo de 30 s usado fica gravado em `users.totp_last_step` (migração `00002_auth.sql`), então o mesmo código não vale duas vezes.
+  * **Onde o MFA é exigido:** exclusão de instância, `backup restore`, *wipe* e *wipe-undo*, `stop --force`, `config set` de chaves de senha, criação de API key e troca de senha ou TOTP de outro usuário.
+  * **Quem não passa por MFA:** API keys nunca executam ações com MFA. O pipe local (Owner do SO) não pede MFA.
+  * **RBAC:** cada rota `/v1` tem uma política (papel mínimo, escopo global, por instância ou qualquer, e MFA) numa tabela. Um teste falha se alguma rota registrada ficar sem política. `GET /v1/instances` só lista as instâncias em que o usuário tem papel. Negativas viram auditoria `access.denied`.
+  * **Listener HTTP:** sobe só com `ORD_JWT_SECRET`. `ORD_API_BIND` fora do loopback exige `ORD_TLS_CERT_FILE` (TLS 1.3); senão o daemon recusa iniciar (exit 3). `ORD_CORS_ORIGINS` só é aceito com `ORD_ENV=development`.
+  * **Entrada padrão:** as senhas lidas da entrada padrão descartam o BOM UTF-8 que o PowerShell 5.1 insere ao canalizar texto para um executável.
 
 ### 3.5 Matriz RBAC [F2]
 
@@ -756,8 +768,10 @@ ordd migrate up
 ordd secrets init                     # Gera a chave mestra (DPAPI / arquivo)
 ordd secrets rotate-master-key        # Recifra todas as colunas *_enc (MFA em remoto)
 ordd firewall sync                    # Elevado: alinha as regras Allow (P, P+2, query) e Block Inbound (RCon) às portas do banco
-ordd auth init-owner                  # [F2] Primeiro Owner + segredo TOTP
-ordd auth create-key --name ci [--instance <slug>] [--scopes ...] [--expires 90d]  # [F2]
+ordd auth init-owner --username <u> [--password-stdin]   # [F2] Primeiro Owner (banco sem usuários) + segredo TOTP
+ordd auth user-add --username <u> [--password-stdin] [--totp=false]   # [F2] Usuário sem papel
+ordd auth role <username> <owner|admin|moderator|viewer|none> [--instance <slug>]  # [F2]
+ordd auth create-key --name ci [--role viewer|moderator|admin] [--instance <slug>] [--expires 90d]  # [F2]
 ```
 
 ### 6.3 Subcomandos da CLI Administrativa (`ord`)

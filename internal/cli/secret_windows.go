@@ -1,17 +1,16 @@
 //go:build windows
 
-package ordcmd
+package cli
 
 import (
 	"bufio"
 	"os"
-	"strings"
 
 	"golang.org/x/sys/windows"
 )
 
-// readSecret le uma linha sem eco quando a entrada e o console.
-func readSecret(f *os.File) (string, error) {
+// ReadSecret le uma linha sem eco quando a entrada e o console.
+func ReadSecret(f *os.File) (string, error) {
 	h := windows.Handle(f.Fd())
 	var mode uint32
 	if err := windows.GetConsoleMode(h, &mode); err == nil {
@@ -22,5 +21,5 @@ func readSecret(f *os.File) (string, error) {
 	if err != nil && line == "" {
 		return "", err
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	return TrimLine(line), nil
 }

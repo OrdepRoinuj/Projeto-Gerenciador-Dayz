@@ -62,12 +62,8 @@ func (s *Server) routesJobs(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancelJob)
 }
 
-func actorOf(r *http.Request) string {
-	if a := r.Header.Get(ActorHeader); a != "" {
-		return a
-	}
-	return "desconhecido"
-}
+// actorOf e o nome de quem pediu (requested_by de jobs e revisoes).
+func actorOf(r *http.Request) string { return principalOf(r).Name }
 
 func (s *Server) createInstance(w http.ResponseWriter, r *http.Request) {
 	if s.Prov == nil {

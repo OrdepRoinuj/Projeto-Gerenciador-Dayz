@@ -282,7 +282,7 @@ func steamAuthCmd(g *globals) *cobra.Command {
 				if g.io.Interactive {
 					fmt.Fprint(g.io.Err, prompt)
 					if f, ok := g.io.In.(*os.File); ok && secret {
-						s, err := readSecret(f)
+						s, err := cli.ReadSecret(f)
 						fmt.Fprintln(g.io.Err)
 						return s, err
 					}
@@ -291,7 +291,7 @@ func steamAuthCmd(g *globals) *cobra.Command {
 				if err != nil && line == "" {
 					return "", err
 				}
-				return strings.TrimRight(line, "\r\n"), nil
+				return cli.TrimLine(line), nil
 			}
 			if !g.io.Interactive && !pwStdin {
 				return cli.Codef(cli.ExitUsage, "sem terminal: use --password-stdin")
@@ -343,7 +343,7 @@ func addCollection(cmd *cobra.Command, g *globals, cl *api.Client, inst string, 
 		}
 		fmt.Fprint(g.io.Err, "Adicionar todos como "+req.Type+"? [s/N] ")
 		line, _ := bufio.NewReader(g.io.In).ReadString('\n')
-		if a := strings.ToLower(strings.TrimSpace(line)); a != "s" && a != "sim" && a != "y" {
+		if a := strings.ToLower(strings.TrimSpace(cli.TrimLine(line))); a != "s" && a != "sim" && a != "y" {
 			return cli.Codef(cli.ExitUsage, "nada foi adicionado")
 		}
 	}

@@ -239,6 +239,7 @@ type User struct {
 	Disabled      int64
 	CreatedAt     int64
 	LastLoginAt   *int64
+	TotpLastStep  int64
 }
 
 type Wipe struct {

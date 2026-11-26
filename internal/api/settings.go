@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
@@ -108,12 +109,21 @@ func (s *Server) setConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	for _, a := range req.Set { // trocar senhas e rotacao de segredo: MFA em acesso remoto (spec §3.4)
+		if k := keyOf(a); k == "password" || k == "admin_password" || k == "rcon_password" {
+			if err := s.stepUp(r, principalOf(r)); err != nil {
+				s.recordDenied(r, id, "config.set "+k, err)
+				writeErr(w, err)
+				return
+			}
+			break
+		}
+	}
 	res, err := s.Settings.Set(s.opCtx(), id, req.Set, req.Reason, actorOf(r))
 	// Auditoria so com as chaves (nunca os valores, que podem ser senhas).
 	keys := make([]string, 0, len(req.Set))
 	for _, a := range req.Set {
-		k, _, _ := cutEq(a)
-		keys = append(keys, k)
+		keys = append(keys, keyOf(a))
 	}
 	s.record(r, id, "config.set", err, map[string]any{"keys": keys, "reason": req.Reason, "rev": res.Rev})
 	if err != nil {
@@ -123,13 +133,10 @@ func (s *Server) setConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func cutEq(a string) (string, string, bool) {
-	for i := 0; i < len(a); i++ {
-		if a[i] == '=' {
-			return a[:i], a[i+1:], true
-		}
-	}
-	return a, "", false
+// keyOf e a chave de uma atribuicao chave=valor.
+func keyOf(a string) string {
+	k, _, _ := strings.Cut(a, "=")
+	return k
 }
 
 func (s *Server) configHistory(w http.ResponseWriter, r *http.Request) {

@@ -246,7 +246,7 @@ func stopCmd(g *globals) *cobra.Command {
 				}
 				fmt.Fprintf(g.io.Err, "--force encerra %s a forca se o RCon nao responder (risco para a persistencia).\nDigite o slug para confirmar: ", slug)
 				line, _ := bufio.NewReader(g.io.In).ReadString('\n')
-				if strings.TrimSpace(line) != slug {
+				if strings.TrimSpace(cli.TrimLine(line)) != slug {
 					return cli.Codef(cli.ExitUsage, "confirmacao nao confere; nada foi feito")
 				}
 			}

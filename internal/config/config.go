@@ -9,6 +9,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,6 +85,16 @@ type Config struct {
 	MasterKeyFile string
 	MasterKey     string // hex; so aceito com Env=development
 
+	// API HTTP/WS [F2]. Sem JWTSecret a API HTTP nao sobe (so o pipe local).
+	APIBind       string
+	APIPublicURL  string
+	CORSOrigins   []string
+	TLSCertFile   string
+	TLSKeyFile    string
+	JWTSecret     string
+	JWTAccessTTL  time.Duration
+	JWTRefreshTTL time.Duration
+
 	ShutdownTimeout  time.Duration // 30 s .. 240 s
 	RPTInspect       time.Duration
 	ReadyTimeout     time.Duration
@@ -146,6 +157,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("config_history_max", 100)
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "json")
+	v.SetDefault("api_bind", "127.0.0.1:8740")
+	v.SetDefault("jwt_access_ttl", "15m")
+	v.SetDefault("jwt_refresh_ttl", "168h")
 }
 
 // knownKeys sao as chaves aceitas no ord.toml e como ORD_*.
@@ -157,6 +171,7 @@ var knownKeys = []string{
 	"log_level", "log_format", "steamcmd_retries", "steam_user",
 	"mod_check_interval", "server_check_interval", "client_update_max_delay", "depot_keep_versions",
 	"log_retention_days", "wipe_retention_days", "config_history_max",
+	"api_bind", "api_public_url", "cors_origins", "tls_cert_file", "tls_key_file", "jwt_secret", "jwt_access_ttl", "jwt_refresh_ttl",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -224,6 +239,14 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		},
 		MasterKeyFile:        v.GetString("master_key_file"),
 		MasterKey:            v.GetString("master_key"),
+		APIBind:              v.GetString("api_bind"),
+		APIPublicURL:         v.GetString("api_public_url"),
+		CORSOrigins:          splitCSV(v.GetString("cors_origins")),
+		TLSCertFile:          v.GetString("tls_cert_file"),
+		TLSKeyFile:           v.GetString("tls_key_file"),
+		JWTSecret:            v.GetString("jwt_secret"),
+		JWTAccessTTL:         v.GetDuration("jwt_access_ttl"),
+		JWTRefreshTTL:        v.GetDuration("jwt_refresh_ttl"),
 		ShutdownTimeout:      time.Duration(v.GetInt("shutdown_timeout_sec")) * time.Second,
 		RPTInspect:           time.Duration(v.GetInt("rpt_inspect_sec")) * time.Second,
 		ReadyTimeout:         time.Duration(v.GetInt("ready_timeout_sec")) * time.Second,
@@ -263,6 +286,16 @@ func isDefaultOnly(_ *viper.Viper, key string, getenv func(string) string, fs *p
 		}
 	}
 	return true
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func orDefault(v, def string) string {
@@ -320,6 +353,23 @@ func (c *Config) Validate() error {
 	}
 	if c.MasterKey != "" && !c.Development() {
 		bad("ORD_MASTER_KEY so e aceito com ORD_ENV=development; use ORD_MASTER_KEY_FILE ou DPAPI")
+	}
+	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
+		bad("ORD_JWT_SECRET precisa ter pelo menos 32 bytes")
+	}
+	if c.JWTAccessTTL < time.Minute || c.JWTAccessTTL > time.Hour || c.JWTRefreshTTL < time.Hour {
+		bad("ORD_JWT_ACCESS_TTL fora de 1m..1h ou ORD_JWT_REFRESH_TTL abaixo de 1h")
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		bad("ORD_TLS_CERT_FILE e ORD_TLS_KEY_FILE vao juntos")
+	}
+	if host, _, err := net.SplitHostPort(c.APIBind); err != nil {
+		bad("ORD_API_BIND %q invalido (host:porta)", c.APIBind)
+	} else if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && host != "localhost" && c.TLSCertFile == "" {
+		bad("ORD_API_BIND %q fora do loopback exige TLS (ORD_TLS_CERT_FILE) ou um proxy/tunel em 127.0.0.1", c.APIBind)
+	}
+	if len(c.CORSOrigins) > 0 && !c.Development() {
+		bad("ORD_CORS_ORIGINS so e aceito com ORD_ENV=development")
 	}
 	if err := c.Ports.Validate(); err != nil {
 		errs = append(errs, err)

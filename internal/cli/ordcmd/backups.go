@@ -24,7 +24,7 @@ func confirmDestructive(g *globals, yes bool, slug, what string) error {
 	}
 	fmt.Fprintf(g.io.Err, "%s em %s. Digite o slug para confirmar: ", what, slug)
 	line, _ := bufio.NewReader(g.io.In).ReadString('\n')
-	if strings.TrimSpace(line) != slug {
+	if strings.TrimSpace(cli.TrimLine(line)) != slug {
 		return cli.Codef(cli.ExitUsage, "confirmacao nao confere; nada foi feito")
 	}
 	return nil
