@@ -78,6 +78,12 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/config/restore":        inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/rcon":                  inst(auth.RoleModerator),
 	"GET /v1/instances/{id}/logs":                   inst(auth.RoleViewer),
+	// [F3] editor de conteudo (spec §3.5)
+	"GET /v1/instances/{id}/content":         inst(auth.RoleViewer),
+	"DELETE /v1/instances/{id}/content":      inst(auth.RoleAdmin),
+	"GET /v1/instances/{id}/content/file":    inst(auth.RoleViewer),
+	"PUT /v1/instances/{id}/content/file":    inst(auth.RoleAdmin),
+	"DELETE /v1/instances/{id}/content/file": inst(auth.RoleAdmin),
 	// identidade e acesso: so Owner
 	"GET /v1/auth/users":                 global(auth.RoleOwner),
 	"POST /v1/auth/users":                global(auth.RoleOwner),

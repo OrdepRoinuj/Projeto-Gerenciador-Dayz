@@ -21,6 +21,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
@@ -210,7 +211,7 @@ func (d *daemon) body(ctx context.Context) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st),
-		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Log: d.log, Version: version}
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: &content.Service{Cfg: d.cfg, Store: d.st}, ContentMaxMB: d.cfg.ContentMaxFileMB, Log: d.log, Version: version}
 	// [F2] API HTTP: so com ORD_JWT_SECRET. Escuta em 127.0.0.1 por padrao (spec §3.4).
 	rdone := make(chan struct{})
 	if d.auth != nil {

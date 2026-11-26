@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,6 +23,8 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -62,7 +65,8 @@ func newRemote(t *testing.T) *remote {
 	_, enr, err := svc.InitOwner(ctx, "dono", ownerPW)
 	require.NoError(t, err)
 	sup := &fakeSup{st: st}
-	srv := &api.Server{Store: st, Sup: sup, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	srv := &api.Server{Store: st, Sup: sup, Audit: audit.New(st), Auth: svc, Version: "teste",
+		Content: &content.Service{Cfg: &config.Config{ContentMaxFileMB: 1}, Store: st}, ContentMaxMB: 1}
 	hs := httptest.NewServer(srv.RemoteHandler())
 	t.Cleanup(hs.Close)
 	return &remote{t: t, url: hs.URL, st: st, svc: svc, sup: sup, totp: enr.Secret, now: &now}
@@ -377,4 +381,51 @@ func mustUserID(t *testing.T, h *remote) string {
 	u, err := h.st.R.GetUserByName(context.Background(), "dono")
 	require.NoError(t, err)
 	return u.ID
+}
+
+func TestRemoteContentDraft(t *testing.T) {
+	h := newRemote(t)
+	root := t.TempDir()
+	mission := filepath.Join(root, "server", "mpmissions", "f")
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "db"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "types.xml"), []byte("<types/>\n"), 0o640))
+	_, err := h.st.Write.Exec(`UPDATE instances SET root_path = ? WHERE id = 'chernarus_1'`, root)
+	require.NoError(t, err)
+
+	owner, _ := h.login("dono", ownerPW)
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, nil)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var cu api.UserCreated
+	require.NoError(t, json.Unmarshal(body, &cu))
+	h.do("POST", "/v1/auth/users/"+cu.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "viewer"}, nil)
+	viewer, _ := h.login("olheiro", "senha-do-olheiro")
+
+	resp, body = h.do("GET", "/v1/instances/chernarus_1/content/file?path=db/types.xml", viewer, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var f api.ContentFile
+	require.NoError(t, json.Unmarshal(body, &f))
+	assert.Equal(t, "<types/>\n", f.Content)
+
+	resp, _ = h.do("PUT", "/v1/instances/chernarus_1/content/file?path=db/types.xml", viewer, api.ContentSave{Content: "<types></types>\n"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "viewer nao edita")
+	resp, body = h.do("PUT", "/v1/instances/chernarus_1/content/file?path=db/types.xml", owner, api.ContentSave{Content: "<types></types>\n", DraftRev: f.DraftRev}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var rev api.DraftRev
+	require.NoError(t, json.Unmarshal(body, &rev))
+	assert.Equal(t, int64(1), rev.DraftRev)
+	resp, _ = h.do("PUT", "/v1/instances/chernarus_1/content/file?path=db/types.xml", owner, api.ContentSave{Content: "<x/>", DraftRev: 0}, nil)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode, "draft_rev desatualizado")
+	resp, _ = h.do("PUT", "/v1/instances/chernarus_1/content/file?path=db/CON.xml", owner, api.ContentSave{Content: "<x/>", DraftRev: 1}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "nome reservado")
+
+	resp, body = h.do("GET", "/v1/instances/chernarus_1/content", viewer, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var st content.Status
+	require.NoError(t, json.Unmarshal(body, &st))
+	require.Len(t, st.Files, 1)
+	disk, _ := os.ReadFile(filepath.Join(mission, "db", "types.xml"))
+	assert.Equal(t, "<types/>\n", string(disk), "o disco nao muda")
+
+	resp, _ = h.do("DELETE", "/v1/instances/chernarus_1/content", owner, nil, nil)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 }

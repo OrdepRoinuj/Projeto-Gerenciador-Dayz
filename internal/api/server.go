@@ -53,8 +53,10 @@ type Server struct {
 	Log      *slog.Logger
 	Version  string
 
-	CORSOrigins []string // ORD_CORS_ORIGINS (so desenvolvimento)
-	Web         fs.FS    // build do ord-web (web.Dist()); nil = sem interface web
+	CORSOrigins  []string       // ORD_CORS_ORIGINS (so desenvolvimento)
+	Web          fs.FS          // build do ord-web (web.Dist()); nil = sem interface web
+	Content      ContentControl // [F3] editor de conteudo; opcional nos testes
+	ContentMaxMB int            // ORD_CONTENT_MAX_FILE_MB
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -85,6 +87,7 @@ func (s *Server) mux() *http.ServeMux {
 	s.routesBackups(mux)
 	s.routesSettings(mux)
 	s.routesUsers(mux)
+	s.routesContent(mux)
 	return mux
 }
 

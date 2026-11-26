@@ -84,7 +84,7 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 
 ### 2.4 Bibliotecas, Layout e Skills de Desenvolvimento
 
-**Princípio:** preferir a biblioteca padrão do Go. Dependências externas só entram quando resolvem um problema que a stdlib não cobre bem. A lista abaixo é **fechada para o backend e a CLI em Go**: adicionar uma dependência Go fora dela exige atualizar esta seção primeiro. As bibliotecas do frontend `web/` estão na tabela "Dependências do frontend", abaixo. Canvas e zoom de mapa da F3 serão decididos antes da F3.
+**Princípio:** preferir a biblioteca padrão do Go. Dependências externas só entram quando resolvem um problema que a stdlib não cobre bem. A lista abaixo é **fechada para o backend e a CLI em Go**: adicionar uma dependência Go fora dela exige atualizar esta seção primeiro. As bibliotecas do frontend `web/` estão na tabela "Dependências do frontend", abaixo.
 
 #### Dependências Go aprovadas
 
@@ -118,6 +118,7 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 | Rotas | `react-router` | F2 | Rotas da §12.4. |
 | Dados da API | `@tanstack/react-query` | F2 | Cache, revalidação e *polling*. O access token fica só em memória; o refresh fica no cookie `HttpOnly`. |
 | Tabelas grandes | `@tanstack/react-virtual` | F3 | Lista de `types.xml` com milhares de itens. |
+| Mapa de spawns | `leaflet` (`CRS.Simple`, renderizador canvas) | F3 | Pan, zoom e milhares de marcadores sobre a imagem de mapa enviada pelo operador (§13.2). Sem tiles nem serviços externos. Decidido em 2026-11-26. |
 | Fontes | `@fontsource/chakra-petch`, `@fontsource/inter`, `@fontsource/jetbrains-mono` | F2 | Servidas pelo próprio `ordd`. Nenhuma requisição a CDN, o que permite a CSP `default-src 'self'`. |
 | Testes | `vitest`, `@testing-library/react`, `jsdom` | F2 | Testes de componentes e da lógica do menu. |
 | Estilo | CSS próprio, com variáveis seguindo o protótipo | F2 | Sem biblioteca de componentes nem framework de CSS. |
@@ -1781,6 +1782,38 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
 * Montado a partir de todos os arquivos de tipos da missão e dos arquivos XML planos (`*types*.xml`) presentes na árvore das **versões ativas** dos mods da instância no depósito (ex.: pastas `CE/`, `Info/`, `Extras/`, §4.3).
 * **Limite de escopo:** o catálogo **não** desempacota arquivos `.pbo` nem desbinariza `config.bin`.
 * Alimenta autocompletar, a busca "onde encontrar" (categoria, usos, tier, tags) e a importação de tipos de um mod para a missão (cópia do arquivo para uma pasta própria da missão + registro em `cfgeconomycore.xml`, como rascunho).
+
+### 13.7a Plano de Entrega da F3 (2026-11-26)
+
+1. **Fundação:**
+   * `internal/content/xmlpatch` e `internal/content/jsonpatch`, com o teste byte a byte (T-26) sobre as missões vanilla e de mods de uma pasta local (`ORD_TEST_MISSIONS`; os arquivos de terceiros não entram no repositório, e o teste é pulado sem a pasta).
+   * Validação de `rel_path` (T-35).
+   * Rascunho compartilhado com `draft_rev`.
+2. **Publicação:** job `content_publish` com diário, `.ord.tmp` e `MoveFileExW` *write-through*; recuperação no boot (T-32); `pending_publish` aplicado antes do boot (T-27); conflito com diff de três vias (T-28); reversão por revisão ou lote (T-31); retenção por lote (T-34); CLI da §13.7.
+3. **Validador e catálogo:** regras da §13.5 com correção automática só no rascunho (T-29); catálogo das versões ativas dos mods (§13.6); validação depois de `apply_update` com mudança de mod.
+4. **Web, área Editor e Loot:** seletor de instância, tabela virtualizada de tipos com origem, Validador, Rascunho e publicação.
+5. **Web:** Eventos (com o cruzamento com spawns), Anexos e cargas (chance real), Presets, Globais e Clima.
+6. **Web:** Gameplay (formulário + JSON bruto), Loadout de spawn (com aviso para `init.c`) e Spawns no mapa (Leaflet, imagem enviada pelo operador, tamanho do mundo por mapa).
+
+### 13.7b Implementação (F3, fatia 1)
+
+* **`xmlpatch`:**
+  * Divide o arquivo em tokens que cobrem todos os bytes (BOM, declaração, comentários, CDATA, tags e texto) e monta a árvore com os offsets de cada parte.
+  * Edições: `SetAttr`, `RemoveAttr`, `SetText`, `Remove` (tira a linha inteira), `InsertAfter`/`InsertBefore`/`AppendChild` (com o recuo dos irmãos e a quebra de linha do arquivo). Todas são aplicadas de uma vez sobre os bytes originais, e edições sobrepostas são recusadas.
+* **`jsonpatch`:**
+  * Mesma abordagem para JSON. Preserva tab e espaço misturados e a grafia dos números (`1.0`). Aceita comentários `//` e `/* */`, que alguns mods usam.
+  * Edições: `Set`/`SetRaw`, `AddMember`, `RemoveMember` (acerta a vírgula), `Append`. O resultado é sempre validado de novo.
+* **T-26 (byte a byte):** verificado em 2026-11-26 sobre os quatro mapas vanilla, o Deer Isle (duas versões) e os mods instalados no host de desenvolvimento.
+  * **XML:** 650 arquivos idênticos byte a byte. Os 4 recusados são `.xml` de mods que na verdade são listas de texto, e o validador os apontará como erro.
+  * **JSON:** 1301 arquivos idênticos, nenhum recusado.
+  * Uma edição de `nominal` muda só o trecho editado.
+* **`rel_path` (T-35):** `content.CleanRelPath` aplica todas as regras da §13.3. `content.Resolve` recusa qualquer junction ou symlink no caminho dentro da missão, em vez de usar `filepath.EvalSymlinks`: no Windows ele não segue junctions, que são pontos de montagem, e uma junction para fora da missão passaria despercebida.
+* **Rascunho:**
+  * `content.Service`: `Status`, `Read` (rascunho ou disco, com `conflict` quando o disco mudou depois que a edição começou), `Save` (concorrência otimista por `draft_rev`: desatualizado → `409`/exit `6`; conteúdo igual ao disco tira o arquivo do rascunho), `Drop` e `Discard`.
+  * `base_sha256` é o hash do disco na primeira gravação.
+  * API: `GET|DELETE /v1/instances/{id}/content` e `GET|PUT|DELETE /v1/instances/{id}/content/file?path=`. Ler pede Viewer; editar e descartar pedem Admin. Tudo auditado.
+  * Novas variáveis: `ORD_CONTENT_MAX_FILE_MB` (padrão 50) e `ORD_CONTENT_HISTORY_MAX` (padrão 50).
+* **Pendente para a fatia 2:** no Windows a chave do rascunho fica em minúsculas. A publicação vai precisar descobrir a grafia real do arquivo no disco para preservá-la na troca.
 
 ### 13.7 CLI do Editor
 
