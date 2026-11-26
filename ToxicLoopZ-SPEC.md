@@ -2060,7 +2060,21 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
 * **CI:** o job `release-snapshot` roda `goreleaser check` e `release --snapshot --clean` a cada push, sem publicar. Ele confere que a versão do snapshot está dentro do `ordd.exe` (com `-trimpath` o `go version -m` não mostra o `-ldflags`) e que o zip tem os três arquivos.
 * **Verificado localmente:** com as mesmas `-ldflags`, `ordd --version` e `ord --version` respondem `0.1.0-teste (abc1234)`. Os binários têm 17,2 MB (`ordd`, com a web) e 11,7 MB (`ord`).
 * **`docs/instalacao-windows.md`:** requisitos, arquivos e SHA-256, `ord.toml`, `migrate up`, `secrets init`, `service install`, firewall, primeiro owner, primeira instância, atualização, backup e remoção. Cada comando foi conferido com o código.
-  * O guia registra o limite da DPAPI: a chave não abre em outro computador, e o caminho de recuperação é redefinir as senhas das instâncias com `config set` e recadastrar o TOTP.
+  * O guia registra o limite da DPAPI: a chave não abre em outro computador. A recuperação usa a cópia de segurança (§15.5) ou, sem ela, a redefinição das senhas das instâncias com `config set` e o recadastro do TOTP.
+
+### 15.5 Cópia de segurança da chave mestra (`ordd secrets export`)
+
+* **Por quê:** a DPAPI no escopo da máquina (§15.2) não abre a chave em outro computador. Sem cópia, perder o servidor perde os segredos do banco.
+* **`ordd secrets export --out <arquivo> --yes`:**
+  * Grava a chave em hex num arquivo **novo**, com a mesma ACL restrita da chave (§3.6). Nunca sobrescreve (exit 6).
+  * **Nunca escreve na saída padrão**: a chave ficaria no histórico do terminal e em logs. Exige `--out` e `--yes` (exit 2 sem eles).
+  * Recusa com rotação pendente (exit 6). Fica auditado como `secrets.export`, com a fonte e o caminho, nunca a chave.
+* **Restauração:** com `ORD_MASTER_KEY_FILE=<cópia>`, o `ordd secrets init` existente migra a cópia para a DPAPI do computador novo, depois de conferir que ela abre os segredos do banco. Não precisou de comando novo.
+* **Rotação:** depois de `rotate-master-key`, a cópia antiga não abre mais nada. O guia manda exportar de novo.
+* **Teste de ponta a ponta:**
+  * Exporta e confere que a chave não aparece na saída e que o arquivo tem a ACL restrita.
+  * Apaga o `master.key.dpapi`, simulando o servidor perdido: o banco não abre.
+  * Restaura pela cópia: o segredo TOTP volta a abrir, com a mesma chave, e a auditoria tem `secrets.export`.
 
 ---
 

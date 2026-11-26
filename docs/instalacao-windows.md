@@ -63,7 +63,14 @@ ordd secrets init
 * Gera a chave que cifra as senhas RCon, as senhas do `serverDZ.cfg` e os segredos TOTP.
 * A chave fica em `C:\ToxicLoopZ\config\master.key.dpapi`, protegida pela DPAPI do Windows. Só Administrators, SYSTEM, quem rodou o comando e o serviço (só leitura) acessam o arquivo.
 * **A chave só abre neste computador.** Se você já usava `ORD_MASTER_KEY_FILE` ou `ORD_MASTER_KEY`, o `init` migra essa mesma chave. Depois de conferir com `ordd doctor`, tire a variável da configuração e apague o arquivo antigo.
-* Trocar a chave mais tarde: pare o serviço e rode `ordd secrets rotate-master-key --yes`. Faça um backup do `ord.db` antes.
+* Trocar a chave mais tarde: pare o serviço e rode `ordd secrets rotate-master-key --yes`. Faça um backup do `ord.db` antes. **Depois de trocar, exporte a cópia de novo**, porque a antiga não abre mais nada.
+* **Faça agora a cópia de segurança da chave:**
+
+  ```powershell
+  ordd secrets export --out E:\chave-toxicloopz.txt --yes
+  ```
+
+  Ela vai só para o arquivo, nunca para a tela, e o comando fica auditado. Guarde a cópia **fora do servidor** (cofre de senhas, pendrive guardado) e apague-a do servidor: quem tem esse arquivo abre todas as senhas do banco.
 
 ## 6. Serviço 🛡
 
@@ -140,7 +147,19 @@ As instâncias continuam no ar durante a troca.
 
 * **Diário:** as instâncias têm backup próprio (`ord backup create <slug>`, `backup_cron`).
 * **O próprio ToxicLoopZ:** copie `C:\ToxicLoopZ\data\ord.db` e `C:\ToxicLoopZ\config\` com o serviço parado (ou use o backup do Windows).
-* **Limite da DPAPI:** o `master.key.dpapi` não abre em outro computador. Se o servidor for perdido, o banco restaurado abre, mas os segredos cifrados não. Nesse caso:
+* **Limite da DPAPI:** o `master.key.dpapi` não abre em outro computador.
+* **Restaurar noutro computador com a cópia da chave (passo 5):**
+
+  ```powershell
+  ordd migrate up
+  $env:ORD_MASTER_KEY_FILE = 'E:\chave-toxicloopz.txt'
+  ordd secrets init
+  Remove-Item Env:ORD_MASTER_KEY_FILE
+  ordd doctor
+  ```
+
+  Restaure antes o `ord.db` e a pasta `config\`, sem o `master.key.dpapi` antigo. O `init` confere que a cópia abre os segredos do banco e a protege pela DPAPI do computador novo. Depois, tire a cópia do servidor de novo.
+* **Sem a cópia da chave:** o banco restaurado abre, mas os segredos cifrados não. Nesse caso:
   * Redefina as senhas de cada instância: `ord instance config set <slug> rcon_password=<nova> admin_password=<nova> [password=<nova>]`. Elas valem no próximo boot. Limpe o histórico do PowerShell depois, porque a senha fica na linha de comando.
   * Os usuários da web recadastram o TOTP.
 

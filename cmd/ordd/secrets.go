@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -18,7 +19,8 @@ import (
 )
 
 // newSecrets: chave mestra (spec 3.6). "init" cria o arquivo da DPAPI (gerando a chave ou migrando
-// a atual); "rotate-master-key" recifra os segredos do banco com uma chave nova.
+// a atual); "rotate-master-key" recifra os segredos do banco com uma chave nova; "export" grava
+// uma copia de seguranca da chave num arquivo.
 func newSecrets(load loader) *cobra.Command {
 	s := &cobra.Command{Use: "secrets", Short: "Chave mestra: DPAPI e rotacao"}
 
@@ -50,8 +52,62 @@ func newSecrets(load loader) *cobra.Command {
 	}
 	rotate.Flags().BoolVar(&resume, "resume", false, "conclui ou desfaz uma rotacao interrompida")
 	rotate.Flags().BoolVar(&yes, "yes", false, "confirma a rotacao")
-	s.AddCommand(initCmd, rotate)
+
+	var out string
+	var exportYes bool
+	export := &cobra.Command{
+		Use:   "export --out <arquivo> --yes",
+		Short: "Copia de seguranca da chave mestra num arquivo (para guardar fora do servidor)",
+		Long: "Grava a chave mestra em hex num arquivo novo, com a mesma ACL restrita da chave. A DPAPI so abre a chave\n" +
+			"neste computador: guarde a copia fora do servidor (cofre de senhas, midia offline). Restaurar em outro\n" +
+			"computador: ORD_MASTER_KEY_FILE=<copia> e 'ordd secrets init', depois apague a copia de la.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := load(cmd)
+			if err != nil {
+				return err
+			}
+			return secretsExport(cmd, cfg, out, exportYes)
+		},
+	}
+	export.Flags().StringVar(&out, "out", "", "arquivo novo que recebe a chave (nunca sobrescreve)")
+	export.Flags().BoolVar(&exportYes, "yes", false, "confirma: o arquivo da acesso a todos os segredos do banco")
+	s.AddCommand(initCmd, rotate, export)
 	return s
+}
+
+// secretsExport grava a chave mestra num arquivo novo. Nunca na saida padrao: a chave ficaria no
+// historico do terminal e em logs de quem captura a saida.
+func secretsExport(cmd *cobra.Command, cfg *config.Config, out string, yes bool) error {
+	if out == "" {
+		return cli.Codef(cli.ExitUsage, "informe o arquivo com --out (a chave nunca vai para a tela)")
+	}
+	if !yes {
+		return cli.Codef(cli.ExitUsage, "o arquivo da acesso a todos os segredos do banco: confirme com --yes")
+	}
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		return cli.WithCode(cli.ExitUsage, err)
+	}
+	if _, err := os.Stat(abs); err == nil {
+		return cli.Codef(cli.ExitConflict, "%s ja existe: escolha um arquivo novo", abs)
+	}
+	key, src, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
+	if err != nil {
+		if errors.Is(err, secrets.ErrRotationPending) {
+			return cli.WithCode(cli.ExitConflict, err)
+		}
+		return cli.WithCode(cli.ExitConfig, err)
+	}
+	if err := secrets.WriteKey(secrets.Source{Kind: secrets.SourceFile, Path: abs}, key); err != nil {
+		return err
+	}
+	recordSecrets(cmd, cfg, "secrets.export", map[string]any{"from": src.Kind, "path": abs})
+	w := cmd.OutOrStdout()
+	fmt.Fprintf(w, "chave mestra (%s) copiada para %s\n", src.Kind, abs)
+	fmt.Fprintln(w, "guarde a copia FORA do servidor e apague-a daqui; ela abre todas as senhas do banco")
+	fmt.Fprintln(w, "restaurar noutro computador: ORD_MASTER_KEY_FILE=<copia> e 'ordd secrets init'")
+	return nil
 }
 
 func secretsInit(cmd *cobra.Command, cfg *config.Config) error {
