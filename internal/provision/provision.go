@@ -136,9 +136,20 @@ func (r *CreateRequest) normalize() (appID int, missionFolder string, err error)
 }
 
 // Create registra a instancia, reserva o slot de portas, cria a arvore e enfileira o deploy.
+// checkSteamUser: o DayZ Server so baixa com uma conta que tenha o jogo (spec 5.1, corrigido no W4).
+func (p *Provisioner) checkSteamUser() error {
+	if p.Cfg.SteamUser == "" {
+		return cli.Codef(cli.ExitPrecondition, "ORD_STEAM_USER nao configurado: o DayZ Server so baixa com uma conta Steam que tenha o jogo; defina steam_user no ord.toml e rode 'ord steam auth'")
+	}
+	return nil
+}
+
 func (p *Provisioner) Create(ctx context.Context, req CreateRequest) (Created, error) {
 	appID, missionFolder, err := req.normalize()
 	if err != nil {
+		return Created{}, err
+	}
+	if err := p.checkSteamUser(); err != nil {
 		return Created{}, err
 	}
 	root := filepath.Join(p.Cfg.InstancesDir, req.ID)
@@ -219,6 +230,9 @@ func (p *Provisioner) Create(ctx context.Context, req CreateRequest) (Created, e
 
 // Redeploy reenfileira o app_update validate de uma instancia parada (deploy que falhou ou reparo).
 func (p *Provisioner) Redeploy(ctx context.Context, id, requestedBy string) (string, error) {
+	if err := p.checkSteamUser(); err != nil {
+		return "", err
+	}
 	inst, err := p.Store.R.GetInstance(ctx, id)
 	if err != nil {
 		return "", usage("instancia %s nao existe", id)
@@ -260,7 +274,10 @@ func (p *Provisioner) Deploy(ctx context.Context, job dbq.Job, progress func(int
 
 	server := filepath.Join(inst.RootPath, "server")
 	appID := fmt.Sprint(pl.AppID)
-	_, err = p.Runner.Run(ctx, steamcmd.AppUpdateArgs(server, appID, true), func(l steamcmd.Line) {
+	if err := p.checkSteamUser(); err != nil {
+		return fail(err)
+	}
+	_, err = p.Runner.Run(ctx, steamcmd.AppUpdateArgs(server, appID, p.Cfg.SteamUser, true), func(l steamcmd.Line) {
 		if l.Progress >= 0 {
 			progress(int(l.Progress))
 		}

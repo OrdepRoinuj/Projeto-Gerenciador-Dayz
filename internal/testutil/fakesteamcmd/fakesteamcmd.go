@@ -51,6 +51,12 @@ func Main() {
 	if len(login) > 0 && login[0] != "anonymous" {
 		fakeLogin(login)
 	}
+	// Como a Steam real (validacao W4, spec 15.6): o DayZ Server nao baixa anonimo.
+	if (appID == "223350" || appID == "1042420") && info == "" && len(login) > 0 && login[0] == "anonymous" {
+		fmt.Println("Connecting anonymously to Steam Public...OK")
+		fmt.Printf("ERROR! Failed to install app '%s' (No subscription)\n", appID)
+		os.Exit(8)
+	}
 	if workshopID != "" {
 		fakeWorkshop(installDir, workshopID)
 	}

@@ -67,7 +67,7 @@ func setup(t *testing.T, mode string) *env {
 	logs := &syncBuf{}
 	log := slog.New(slog.NewTextHandler(logs, nil))
 
-	cfg := &config.Config{InstancesDir: filepath.Join(dir, "instances"),
+	cfg := &config.Config{InstancesDir: filepath.Join(dir, "instances"), SteamUser: "dono_dayz",
 		Ports: config.Ports{BaseGame: 2302, StrideGame: 100, BaseQuery: 27016, StrideQuery: 10, RConOffset: 8, MaxSlots: 2}}
 	q := jobs.New(st, log)
 	p := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Log: log,
@@ -265,4 +265,19 @@ func TestDeleteWithSafePurge(t *testing.T) {
 	d, err = e.prov.Delete(ctx, "del_2", false)
 	require.NoError(t, err)
 	assert.DirExists(t, d.Root)
+}
+
+// Validacao real (spec 15.6): sem conta Steam o deploy so ouviria "No subscription" da Steam.
+func TestCreateNeedsSteamUser(t *testing.T) {
+	e := setup(t, "ok")
+	ctx := context.Background()
+	e.prov.Cfg.SteamUser = ""
+	_, err := e.prov.Create(ctx, provision.CreateRequest{ID: "chernarus_1", Name: "DIE", Map: "chernarusplus", RequestedBy: "teste"})
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	assert.Contains(t, err.Error(), "steam_user")
+	_, err = e.st.R.GetInstance(ctx, "chernarus_1")
+	require.Error(t, err, "nada foi criado")
+	_, err = e.prov.Redeploy(ctx, "chernarus_1", "teste")
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
 }

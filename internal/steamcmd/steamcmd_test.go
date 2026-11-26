@@ -92,7 +92,7 @@ func TestRunAppUpdateReportsProgress(t *testing.T) {
 	r := fakeRunner(t, "ok")
 	dir := filepath.Join(t.TempDir(), "server")
 	var progress []float64
-	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(dir, "223350", true), func(l steamcmd.Line) {
+	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(dir, "223350", "dono_dayz", true), func(l steamcmd.Line) {
 		if l.Progress >= 0 {
 			progress = append(progress, l.Progress)
 		}
@@ -110,7 +110,7 @@ func TestRunAppUpdateReportsProgress(t *testing.T) {
 
 func TestTransientFailureIsRetried(t *testing.T) {
 	r := fakeRunner(t, "transient_once")
-	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", false), nil)
+	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Attempts)
 }
@@ -119,7 +119,7 @@ func TestPermanentFailures(t *testing.T) {
 	for mode, code := range map[string]string{"nosub": steamcmd.FailNoSubscribe, "guard": steamcmd.FailSteamGuard} {
 		r := fakeRunner(t, mode)
 		start := time.Now()
-		res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", false), nil)
+		res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
 		var se *steamcmd.Error
 		require.True(t, errors.As(err, &se), mode)
 		assert.Equal(t, code, se.Code, mode)
@@ -131,7 +131,7 @@ func TestPermanentFailures(t *testing.T) {
 
 func TestAppInfo(t *testing.T) {
 	r := fakeRunner(t, "ok")
-	res, err := r.Run(context.Background(), steamcmd.AppInfoArgs("223350"), nil)
+	res, err := r.Run(context.Background(), steamcmd.AppInfoArgs("223350", ""), nil)
 	require.NoError(t, err)
 	b, err := steamcmd.BuildIDFromAppInfo(res.Output, "223350", "public")
 	require.NoError(t, err)
@@ -142,6 +142,20 @@ func TestContextCancel(t *testing.T) {
 	r := fakeRunner(t, "guard")
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err := r.Run(ctx, steamcmd.AppUpdateArgs(t.TempDir(), "223350", false), nil)
+	_, err := r.Run(ctx, steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
 	require.Error(t, err)
+}
+
+// Validacao real (spec 15.6): o DayZ Server nao baixa com login anonimo.
+func TestAppUpdateNeedsAccount(t *testing.T) {
+	r := fakeRunner(t, "ok")
+	_, err := r.Run(context.Background(), []string{"+force_install_dir", t.TempDir(), "+login", "anonymous", "+app_update", "223350", "+quit"}, nil)
+	var se *steamcmd.Error
+	require.ErrorAs(t, err, &se)
+	assert.Equal(t, steamcmd.FailNoSubscribe, se.Code, "anonimo no 223350 e No subscription, como na Steam real")
+
+	args := steamcmd.AppUpdateArgs(`C:\x\server`, "223350", "dono_dayz", true)
+	assert.Equal(t, []string{"+force_install_dir", `C:\x\server`, "+login", "dono_dayz", "+app_update", "223350", "validate", "+quit"}, args)
+	assert.Equal(t, "anonymous", steamcmd.AppInfoArgs("223350", "")[1], "app_info sem conta configurada continua anonimo")
+	assert.Equal(t, "dono_dayz", steamcmd.AppInfoArgs("223350", "dono_dayz")[1])
 }

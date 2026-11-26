@@ -83,9 +83,11 @@ type Runner struct {
 
 // Args montados pelos comandos abaixo.
 
-// AppUpdateArgs: "+force_install_dir" precisa vir antes do login.
-func AppUpdateArgs(installDir, appID string, validate bool) []string {
-	a := []string{"+force_install_dir", installDir, "+login", "anonymous", "+app_update", appID}
+// AppUpdateArgs: "+force_install_dir" precisa vir antes do login. O DayZ Server (223350/1042420)
+// exige uma conta que tenha o jogo: com "+login anonymous" a Steam responde "No subscription"
+// (validacao real, spec 15.6). user e ORD_STEAM_USER, com a sessao ja em cache (ord steam auth).
+func AppUpdateArgs(installDir, appID, user string, validate bool) []string {
+	a := []string{"+force_install_dir", installDir, "+login", user, "+app_update", appID}
 	if validate {
 		a = append(a, "validate")
 	}
@@ -93,8 +95,12 @@ func AppUpdateArgs(installDir, appID string, validate bool) []string {
 }
 
 // AppInfoArgs le o buildid atual; "+app_info_update 1" e obrigatorio (sem ele o SteamCMD usa cache).
-func AppInfoArgs(appID string) []string {
-	return []string{"+login", "anonymous", "+app_info_update", "1", "+app_info_print", appID, "+quit"}
+// Usa a conta configurada quando houver (a mesma do app_update); sem ela, anonimo.
+func AppInfoArgs(appID, user string) []string {
+	if user == "" {
+		user = "anonymous"
+	}
+	return []string{"+login", user, "+app_info_update", "1", "+app_info_print", appID, "+quit"}
 }
 
 // Result e o resultado de uma execucao bem-sucedida.

@@ -173,7 +173,7 @@ func (s *Service) CheckServer(ctx context.Context) error {
 	}
 	for _, app := range apps {
 		id := strconv.FormatInt(app, 10)
-		res, err := s.Runner.Run(ctx, steamcmd.AppInfoArgs(id), nil)
+		res, err := s.Runner.Run(ctx, steamcmd.AppInfoArgs(id, s.Cfg.SteamUser), nil)
 		if err != nil {
 			return err
 		}

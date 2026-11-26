@@ -587,7 +587,7 @@ Implementação F1 (`internal/settings`):
 * **Mods:** um *scheduler* (padrão a cada `15m`) envia uma única requisição `POST` em lote para `https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/` com todos os `workshop_id` de `source = 'steam'` vinculados a alguma instância. Não exige API key.
   * `result != 1` ou item oculto/removido -> `mods.remote_status = 'removed' | 'private' | 'error'` e alerta. A versão local continua utilizável.
   * `time_updated` (segundos) é convertido para ms na borda (`* 1000`) e gravado em `mods.remote_updated_at`. Se for maior que a versão `ready` mais recente (também convertida para ms na comparação) -> enfileira `download_mod`. A versão final é definida pelo `.acf` após o download (§4.3), nunca por este valor.
-* **Servidor:** cronjob (padrão `30m`) executa `steamcmd +login anonymous +app_info_update 1 +app_info_print <app_id> +quit` e lê o `buildid` do branch configurado.
+* **Servidor:** cronjob (padrão `30m`) executa `steamcmd +login <ORD_STEAM_USER> +app_info_update 1 +app_info_print <app_id> +quit` (anônimo só sem conta configurada) e lê o `buildid` do branch configurado.
   * **`+app_info_update 1` é obrigatório.** Sem ele o SteamCMD devolve dados em cache e a detecção nunca dispara.
   * Compara com `appmanifest_<app_id>.acf` de cada instância.
 * **Branches suportados:** `stable` (AppID `223350`) e `experimental` (AppID `1042420`), por instância. Não é possível manter uma instância `stable` em build antigo de forma útil: o cliente do jogo atualiza automaticamente e um servidor desatualizado recusa conexões.
@@ -647,7 +647,7 @@ Implementação F1 (`internal/updates`):
 Detalhes de implementação:
 
 * Durante o deploy a instância fica em `status = 'updating'` (o `start` é recusado com exit `6`). Falha no SteamCMD -> job `failed` com o código classificado (ex.: `no_subscription`, `steam_guard_required`), instância volta para `stopped` sem `server_build_id`; `ord instance deploy <slug>` repete o `app_update validate` como job urgente.
-* O dedicado (`223350`/`1042420`) é baixado com `+login anonymous`; só o Workshop exige conta (§5.1).
+* O dedicado (`223350`/`1042420`) é baixado com `+login <ORD_STEAM_USER>`, a mesma conta do Workshop, usando a sessão em cache do `ord steam auth`. **Não é anônimo:** com `+login anonymous` a Steam responde `No subscription`. A redação anterior dizia anônimo, e a validação real a desmentiu (§15.6). Sem `ORD_STEAM_USER`, `create`, `deploy` e o update do servidor recusam na hora (exit 9).
 * `passwordAdmin`: a senha entra pela CLI (`--admin-password-stdin`) e nunca volta pela API. Sem ela, o daemon gera uma aleatória (16 caracteres) e a guarda cifrada.
 * A missão é clonada só no primeiro deploy. Nos seguintes, se o hash do template vanilla mudou, o daemon emite `mission_template_changed` e não toca na missão da instância (T-4).
 
@@ -2097,7 +2097,24 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O operador copiou o usuário de exemplo do guia (`sua_conta`). O `ord steam auth` aceitou e tentou na Steam duas vezes (`Invalid Password`), gastando tentativas que contam para o bloqueio da conta.
   * Agora o daemon só aceita a conta de `ORD_STEAM_USER`, que é a que os downloads usam. Outra conta é recusada **sem chegar à Steam** (exit 2), e sem `--user` vale a conta configurada.
 * As duas correções ficaram para a próxima versão instalada; os binários `0.1.0-w4` do serviço ainda têm os bugs. A sessão já está em cache, então isso não bloqueia o W4.
-* **Falta no W4:** primeira instância real (que também confirma se o DayZ Server baixa com `+login anonymous`, como diz o §5.1), `firewall sync` com instância, reboot com instância rodando (T-9 e T-18), Discord e HTTPS.
+**W4.3, primeira instância, 1ª tentativa (2026-11-26):**
+
+* **Bug real 3, a spec estava errada:** `ord instance create chernarus_1` falhou em segundos com `ERROR! Failed to install app '223350' (No subscription)`. O DayZ Server **não** baixa com `+login anonymous`, ao contrário do que o §5.1 dizia.
+  * Agora o `app_update` usa `+login <ORD_STEAM_USER>`, com a sessão em cache, e o `app_info` também usa a conta quando há uma.
+  * Sem `ORD_STEAM_USER`, `create`, `redeploy` e o próprio job de deploy recusam na hora (exit 9).
+  * O SteamCMD falso passou a recusar o anônimo no 223350/1042420, como a Steam real.
+  * O §5.1 foi corrigido.
+* A falha foi limpa: classificada como `no_subscription` (exit 7), sem baixar nada. A instância ficou `stopped` sem arquivos de servidor, pronta para `ord instance deploy`.
+**W4.3, primeira instância, 2ª tentativa (binários `0.1.0-w4.3`, com a correção do login):**
+
+* `ord instance deploy chernarus_1 --wait`: job urgente concluído (100%), com o DayZ Server baixado pela conta do operador.
+* `ordd firewall sync`: Allow UDP 2302, 2304 e 27016 restrito ao `DayZServer_x64.exe` da instância, mais Block UDP 2310 (RCon).
+* `ord instance start chernarus_1`: **pronta em 1 min 21 s**, contada até o RCon aceitar login.
+* **Conferido de fora:**
+  * O processo `DayZServer_x64` abriu **só** 2302, 2304 e 27016 em `0.0.0.0`, e o RCon 2310 **só em `127.0.0.1`** (essência do T-11 e do T-12).
+  * As duas regras de firewall existem como pedido.
+  * Uma consulta A2S local respondeu com o nome "DIE Chernarus #1".
+* **Falta no W4:** reboot com a instância rodando (T-9 e T-18), Discord e HTTPS.
 
 ---
 
