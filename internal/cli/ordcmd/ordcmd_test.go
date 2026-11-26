@@ -535,6 +535,19 @@ func TestContentCommands(t *testing.T) {
 	_, errOut, code = h.ord(t, "", "content", "discard", "ct_1", "--yes")
 	require.Zero(t, code, errOut)
 
+	// T-29 pela CLI: validate acusa min > nominal, fix --all corrige so o rascunho
+	_, err = h.cs.Save(ctx, "ct_1", "db/types.xml", []byte(strings.Replace(orig, "</type>", "    <min>30</min>\n    </type>", 1)), 0, "dono")
+	require.NoError(t, err)
+	_, _, code = h.ord(t, "", "content", "validate", "ct_1")
+	assert.Equal(t, cli.ExitPrecondition, code)
+	out, errOut, code = h.ord(t, "", "content", "fix", "ct_1", "--all")
+	require.Zero(t, code, errOut)
+	assert.Contains(t, out, "db/types.xml")
+	_, _, code = h.ord(t, "", "content", "validate", "ct_1")
+	assert.Zero(t, code, "corrigido no rascunho")
+	disk, _ = os.ReadFile(filepath.Join(mission, "db", "types.xml"))
+	assert.Equal(t, orig, string(disk), "o disco nao mudou")
+
 	rows, _ := h.st.R.ListAuditChain(ctx)
 	var actions []string
 	for _, r := range rows {
@@ -543,4 +556,5 @@ func TestContentCommands(t *testing.T) {
 	assert.Contains(t, actions, "content.publish")
 	assert.Contains(t, actions, "content.revert")
 	assert.Contains(t, actions, "content.discard")
+	assert.Contains(t, actions, "content.fix")
 }

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -59,7 +60,10 @@ func DSN(path string, writer bool) string {
 	if writer {
 		q.Set("_txlock", "immediate")
 	}
-	return "file:" + filepath.ToSlash(path) + "?" + q.Encode()
+	// URI do SQLite: "%", "#" e "?" no caminho precisam de escape, senao "#" vira fragmento e
+	// corta o caminho (ex.: C:\Servidores\DayZ #1\ord.db abriria outro arquivo).
+	esc := strings.NewReplacer("%", "%25", "#", "%23", "?", "%3F").Replace(filepath.ToSlash(path))
+	return "file:" + esc + "?" + q.Encode()
 }
 
 // Open abre (criando se preciso) o banco em path e confere a conexao.

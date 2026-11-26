@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -170,3 +171,26 @@ func TestInTxRollsBack(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// TestPathWithHashAndPercent: "#" e "%" no caminho nao podem cortar nem trocar o arquivo do banco.
+func TestPathWithHashAndPercent(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	a := filepath.Join(base, "DayZ #1", "ord.db")
+	b := filepath.Join(base, "DayZ #2 100%", "ord.db")
+	for _, p := range []string{a, b} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
+		s, err := store.Open(ctx, p)
+		require.NoError(t, err)
+		_, err = s.Write.Exec(`CREATE TABLE marca (v TEXT); INSERT INTO marca VALUES (?)`, p)
+		require.NoError(t, err)
+		require.NoError(t, s.Close())
+		assert.FileExists(t, p, "o banco fica no caminho pedido")
+	}
+	s, err := store.Open(ctx, a)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+	var v string
+	require.NoError(t, s.Read.QueryRow(`SELECT v FROM marca`).Scan(&v))
+	assert.Equal(t, a, v, "cada caminho e um banco proprio")
+}

@@ -274,7 +274,7 @@ func TestCrashBetweenRenames(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
-			e.save(t, "cfgeconomycore.xml", strings.Replace(economyXML, "db", "db2", 1))
+			e.save(t, "cfgeconomycore.xml", economyXML+"<!-- v2 -->\n")
 			e.save(t, "custom/a.xml", "<types/>\n")
 			e.save(t, "db/types.xml", edited("60"))
 			e.s.faultAfterSwap = func(i int) error {
@@ -318,7 +318,7 @@ func TestCrashBetweenRenames(t *testing.T) {
 
 	// falha comum (sem queda): o proprio publish reverte
 	e := newEnv(t)
-	e.save(t, "cfgeconomycore.xml", strings.Replace(economyXML, "db", "db2", 1))
+	e.save(t, "cfgeconomycore.xml", economyXML+"<!-- v2 -->\n")
 	e.save(t, "db/types.xml", edited("70"))
 	e.s.faultAfterSwap = func(i int) error {
 		if i == 1 {
@@ -336,7 +336,7 @@ func TestCrashBetweenRenames(t *testing.T) {
 func TestRetentionByBatch(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	e.save(t, "cfgeconomycore.xml", strings.Replace(economyXML, "db", "db2", 1))
+	e.save(t, "cfgeconomycore.xml", economyXML+"<!-- v2 -->\n")
 	e.save(t, "db/types.xml", edited("0"))
 	first, err := e.s.Publish(ctx, "chernarus_1", "dono", false)
 	require.NoError(t, err)

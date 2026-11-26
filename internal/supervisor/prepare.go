@@ -70,6 +70,7 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	}
 	// Com a instancia parada, cada mod passa para a versao alvo: a fixada (pin) ou, com auto_update,
 	// a mais recente publicada. E aqui que uma versao nova baixada "entra" (spec §4.3).
+	var changed []string
 	for i, m := range mods {
 		target := m.ActiveVersion
 		switch {
@@ -86,7 +87,11 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 			}
 			s.log.Info("mod atualizado para o boot", "instance", inst.ID, "mod", m.WorkshopID, "from", deref(m.ActiveVersion), "to", *target)
 			mods[i].ActiveVersion = target
+			changed = append(changed, m.WorkshopID)
 		}
+	}
+	if len(changed) > 0 && s.opt.OnEvent != nil {
+		s.opt.OnEvent(inst.ID, "instance.mods_changed", map[string]any{"mods": changed}) // dispara a validacao do conteudo (spec §13.5)
 	}
 
 	// §4.3: as junctions server/@<id> sao recriadas a partir do banco a cada boot (instancia parada).

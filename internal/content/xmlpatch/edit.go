@@ -162,10 +162,22 @@ func (e *Editor) InsertBefore(ref *Node, fragment string) {
 	e.add(start, start, e.reindent(fragment, indent)+" ")
 }
 
-// AppendChild acrescenta um fragmento como ultimo filho do elemento.
+// AppendChild acrescenta um fragmento como ultimo filho do elemento. Com a tag de fechamento
+// em linha propria, insere logo antes dela (no recuo do ultimo filho): assim nao colide com a
+// remocao do ultimo filho no mesmo lote.
 func (e *Editor) AppendChild(parent *Node, fragment string) {
-	if len(parent.Children) > 0 {
-		e.InsertAfter(parent.Children[len(parent.Children)-1], fragment)
+	if n := len(parent.Children); n > 0 {
+		last := parent.Children[n-1]
+		if parent.Tag.Kind == StartTag {
+			if ls, ok := e.d.lineStart(parent.Close.Start); ok {
+				if _, lastEnd := last.Span(); lastEnd <= ls {
+					indent := e.d.Indent(last)
+					e.add(ls, ls, indent+e.reindent(fragment, indent)+e.d.Newline)
+					return
+				}
+			}
+		}
+		e.InsertAfter(last, fragment)
 		return
 	}
 	indent := e.d.Indent(parent)

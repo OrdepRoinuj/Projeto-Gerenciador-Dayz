@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,8 +19,6 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content/diff"
-	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content/jsonpatch"
-	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content/xmlpatch"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
@@ -40,12 +37,14 @@ var (
 	ErrInvalid    = errors.New("content: o rascunho tem erros de validacao")
 )
 
-// Problem e um problema de validacao.
+// Problem e um problema de validacao (spec §13.5).
 type Problem struct {
+	Rule     string `json:"rule"`
 	Path     string `json:"path"`
 	Line     int    `json:"line,omitempty"`
 	Severity string `json:"severity"` // error, warning
 	Message  string `json:"message"`
+	Fix      *Fix   `json:"fix,omitempty"` // correcao automatica proposta (so altera o rascunho)
 }
 
 // PublishResult descreve uma publicacao.
@@ -109,54 +108,6 @@ func readIfExists(p string) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	return b, err == nil, err
-}
-
-// syntaxProblems confere se cada arquivo do rascunho continua XML/JSON valido. O validador
-// completo (spec 13.5) entra na fatia 3 por Validate.
-func syntaxProblems(files []dbq.ContentDraftFile) []Problem {
-	var out []Problem
-	for _, f := range files {
-		if f.NewContent == nil {
-			continue
-		}
-		var err error
-		switch strings.ToLower(path.Ext(f.RelPath)) {
-		case ".xml":
-			_, err = xmlpatch.Parse(f.NewContent)
-		case ".json":
-			_, err = jsonpatch.Parse(f.NewContent)
-		}
-		if err != nil {
-			p := Problem{Path: f.RelPath, Severity: "error", Message: err.Error()}
-			var xe *xmlpatch.SyntaxError
-			var je *jsonpatch.SyntaxError
-			switch {
-			case errors.As(err, &xe):
-				p.Line = xe.Line
-			case errors.As(err, &je):
-				p.Line = je.Line
-			}
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// Validate roda a validacao do rascunho sobre o disco. Erros bloqueiam a publicacao.
-func (s *Service) Validate(ctx context.Context, id string) ([]Problem, error) {
-	files, err := s.Store.R.ListDraftFilesFull(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	probs := syntaxProblems(files)
-	if s.Validator != nil {
-		more, err := s.Validator(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		probs = append(probs, more...)
-	}
-	return probs, nil
 }
 
 func hasErrors(ps []Problem) bool {

@@ -22,6 +22,14 @@ type ContentControl interface {
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
 	Revert(ctx context.Context, id, revisionID, batchID, by string) (int64, []string, error)
+	ApplyFixes(ctx context.Context, id string, ids []string, expectRev int64, by string) (int64, []string, error)
+	Catalog(ctx context.Context, id, q string) ([]content.Item, error)
+}
+
+// ContentFix e o corpo de POST .../content/fix.
+type ContentFix struct {
+	FixIDs   []string `json:"fix_ids"`
+	DraftRev int64    `json:"draft_rev"`
 }
 
 // ContentPublish e o corpo de POST .../content/publish.
@@ -69,6 +77,42 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
 	mux.HandleFunc("POST /v1/instances/{id}/content/revert", s.contentRevert)
+	mux.HandleFunc("POST /v1/instances/{id}/content/fix", s.contentFix)
+	mux.HandleFunc("GET /v1/instances/{id}/content/catalog", s.contentCatalog)
+}
+
+// contentFix aplica correcoes automaticas do validador ao rascunho (nunca ao disco, spec §13.5).
+func (s *Server) contentFix(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req ContentFix
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	rev, files, err := s.Content.ApplyFixes(s.opCtx(), id, req.FixIDs, req.DraftRev, actorOf(r))
+	s.record(r, id, "content.fix", err, map[string]any{"fix_ids": req.FixIDs, "files": files})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ContentReverted{DraftRev: rev, Files: files})
+}
+
+func (s *Server) contentCatalog(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	items, err := s.Content.Catalog(r.Context(), r.PathValue("id"), r.URL.Query().Get("q"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if items == nil {
+		items = []content.Item{}
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 func (s *Server) contentValidate(w http.ResponseWriter, r *http.Request) {

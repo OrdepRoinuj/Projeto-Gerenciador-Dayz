@@ -122,6 +122,9 @@ func (s *Service) Event(id, action string, meta map[string]any) {
 	case "content.publish_recovered":
 		s.Notify(Message{Title: "Publicação de conteúdo recuperada", Instance: id, Color: colorWarn,
 			Text: fmt.Sprintf("O daemon caiu no meio da publicação do lote %v; resultado da recuperação: %v.", meta["batch_id"], meta["result"])})
+	case "content.validation_after_update":
+		s.Notify(Message{Title: "Validação do conteúdo após atualizar mods", Instance: id, Color: colorWarn,
+			Text: fmt.Sprintf("%v erro(s) e %v aviso(s). Veja 'ord content validate %s' ou o Validador na web.", meta["errors"], meta["warnings"], id)})
 	case "content.publish_failed":
 		s.Notify(Message{Title: "Publicação de conteúdo falhou", Instance: id, Color: colorBad, Text: fmt.Sprintf("%v", meta["error"])})
 	}

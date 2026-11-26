@@ -242,7 +242,47 @@ func contentCmd(g *globals) *cobra.Command {
 	}
 	revert.Flags().StringVar(&batch, "batch", "", "reverte o lote inteiro (atomico)")
 
-	c.AddCommand(status, validate, diffCmd, publish, discard, history, revert)
+	var all bool
+	fix := &cobra.Command{
+		Use:   "fix <slug> [fix_id...]",
+		Short: "Aplica correcoes do validador ao rascunho (nunca ao disco); --all aplica todas",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cl, err := g.client()
+			if err != nil {
+				return err
+			}
+			ids := args[1:]
+			if all {
+				ps, err := cl.ContentValidate(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				for _, p := range ps {
+					if p.Fix != nil {
+						ids = append(ids, p.Fix.ID)
+					}
+				}
+			}
+			if len(ids) == 0 {
+				return cli.Codef(cli.ExitUsage, "nenhuma correcao informada (use --all ou os ids de 'ord content validate')")
+			}
+			st, err := cl.ContentStatus(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			res, err := cl.ContentFix(cmd.Context(), args[0], api.ContentFix{FixIDs: ids, DraftRev: st.DraftRev})
+			if err != nil {
+				return err
+			}
+			return g.emit(res, func(w io.Writer) {
+				fmt.Fprintf(w, "%d correcao(oes) no rascunho (rev %d): %v\nrevise com 'ord content diff %s'\n", len(ids), res.DraftRev, res.Files, args[0])
+			})
+		},
+	}
+	fix.Flags().BoolVar(&all, "all", false, "aplica todas as correcoes propostas")
+
+	c.AddCommand(status, validate, diffCmd, publish, discard, history, revert, fix)
 	return c
 }
 
@@ -267,5 +307,8 @@ func printProblems(w io.Writer, ps []content.Problem) {
 			sev = "aviso"
 		}
 		fmt.Fprintf(w, "%s: %s: %s\n", sev, loc, p.Message)
+		if p.Fix != nil {
+			fmt.Fprintf(w, "    correcao: %s  (ord content fix <slug> %s)\n", p.Fix.Description, p.Fix.ID)
+		}
 	}
 }

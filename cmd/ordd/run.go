@@ -138,14 +138,20 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	al := &alerts.Service{URL: cfg.DiscordWebhookURL, Store: st, Log: log.With("component", "alerts")}
 	aud := audit.New(st)
 	// Acontecimentos do supervisor sem mudanca de status (ex.: restart por memoria): auditoria + alerta.
+	var cs *content.Service
+	var onEventRef func(id, action string, meta map[string]any)
 	onEvent := func(id, action string, meta map[string]any) {
 		ectx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = aud.Record(ectx, audit.Entry{ActorType: audit.ActorSystem, ActorID: "ordd", InstanceID: id, Action: action, Result: audit.ResultSuccess, Metadata: meta})
 		al.Event(id, action, meta)
+		if action == "instance.mods_changed" && cs != nil {
+			go validateAfterModChange(log, cs, id, onEventRef)
+		}
 	}
+	onEventRef = onEvent
 	bk := &backup.Service{Cfg: cfg, Store: st, Log: log}
-	cs := &content.Service{Cfg: cfg, Store: st, OnEvent: onEvent}
+	cs = &content.Service{Cfg: cfg, Store: st, OnEvent: onEvent}
 	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot, OnEvent: onEvent,
 		BeforeBoot: cs.ApplyPending})
 	cs.Life = contentLife{sup: sup, st: st}
@@ -335,4 +341,27 @@ func (c contentLife) RestartBefore(ctx context.Context, id, reason string, befor
 		_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
 	}
 	return c.sup.Restart(ctx, id, supervisor.RestartOptions{WarnMins: warn, Reason: reason, BeforeStart: before})
+}
+
+// validateAfterModChange roda o validador depois que um boot trocou a versao de algum mod e
+// alerta se houver problemas (spec §13.5).
+func validateAfterModChange(log *slog.Logger, cs *content.Service, id string, emit func(id, action string, meta map[string]any)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	ps, err := cs.Validate(ctx, id)
+	if err != nil {
+		log.Warn("validacao apos troca de mod falhou", "instance", id, "err", err)
+		return
+	}
+	errs, warns := 0, 0
+	for _, p := range ps {
+		if p.Severity == "error" {
+			errs++
+		} else {
+			warns++
+		}
+	}
+	if errs+warns > 0 && emit != nil {
+		emit(id, "content.validation_after_update", map[string]any{"errors": errs, "warnings": warns})
+	}
 }

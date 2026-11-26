@@ -1835,6 +1835,24 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
 * **CLI:** `ord content status|validate|diff|publish [--restart]|discard --yes|history|revert (<rev> | --batch <id>)`. O diff unificado usa o algoritmo de Myers (`internal/content/diff`).
 * **Testes:** T-27, T-28 (manual, boot e restart sem downtime), T-31, T-32 (queda simulada entre a primeira e a segunda troca, e depois da última) e T-34, além da CLI de ponta a ponta.
 
+### 13.7d Implementação (F3, fatia 3): validador e catálogo
+
+* **Base da validação:** `content.Validate` roda sobre a visão efetiva da missão, o disco com o rascunho por cima. Os arquivos de tipos são o `db/types.xml` mais os `<ce folder><file type="types">` de `cfgeconomycore.xml`. Cada problema traz `rule`, `path`, `line`, `severity`, `message` e, quando existe, `fix {id, description}`.
+* **Ajustes nas regras da §13.5, vindos da validação sobre as missões reais:**
+  * **`min > nominal`:** só vale com `nominal > 0`. O vanilla tem 172 tipos com `nominal 0` e `min 1`; `nominal 0` desativa o item. Fica um erro de dados real do Sakhal vanilla (`BatteryCharger`, `min 18` e `nominal 13`), que o validador acusa e corrige com um clique.
+  * **Evento sem ponto de spawn:** ignora eventos de animais (`Animal*`, `Ambient*` ou filhos `Animal_*`), que nascem pelos territórios (`env/*.xml`). O vanilla tem 3 desses e 1 ponto órfão real (`VehicleTransitBus`).
+  * **Limite desconhecido:** um problema por valor, com a contagem e exemplos, e não um por tipo. Exemplo real: `category "vehiclesparts"` usada por 45 tipos do Expansion num servidor do host de desenvolvimento.
+  * **Destino da correção de limite:** a correção acrescenta o valor ao `cfglimitsdefinition.xml`, na lista certa, e não ao `cfglimitsdefinitionuser.xml`: o arquivo *user* só define grupos (`<user name>`). Um grupo `user=` desconhecido é erro sem correção automática.
+  * **Coordenadas:** valem para `cfgeventspawns.xml` e `cfgplayerspawnpoints.xml`, com o tamanho do mundo de `content.WorldSize` (chernarusplus, enoch, sakhal, deerisle, namalsk). Mapas fora da tabela ficam sem a regra até a configuração por mapa da fatia 6.
+* **Correções (T-29):** `POST .../content/fix {"fix_ids":[...],"draft_rev":N}` e `ord content fix <slug> [--all | <id>...]`.
+  * Um editor `xmlpatch` por arquivo junta todas as correções escolhidas. Os registros novos em `cfgeconomycore.xml` vão para um `<ce folder>` existente ou novo.
+  * O resultado entra no rascunho; o disco nunca muda.
+  * O `AppendChild` passou a inserir antes da tag de fechamento, para não colidir com a remoção do último filho no mesmo lote.
+* **Catálogo (§13.6):** `GET .../content/catalog?q=` lista os itens da missão e os `*types*.xml` (raiz `<types>`) das versões ativas dos mods no depósito, lidos com `os.Root` e sem abrir `.pbo`. Cada item traz `in_mission`. A regra de itens de mod fora da economia propõe importar o arquivo como `custom/<id do mod>_<arquivo>` e registrá-lo.
+* **Depois de atualizar mods:** quando um boot avança a versão de algum mod, o supervisor emite `instance.mods_changed`. O daemon valida e alerta (`content.validation_after_update`) se houver problemas.
+* **Teste sobre o vanilla:** as missões vanilla dos quatro mapas oficiais não têm nenhum erro, só avisos. Missões de servidor, com arquivos próprios registrados, entram só no log do teste.
+* **Bug corrigido no `store.Open`:** `#`, `%` e `?` no caminho do banco agora são escapados na URI do SQLite. Antes, um `#` cortava o caminho, e uma pasta como `C:\Servidores\DayZ #1` abriria outro arquivo.
+
 ### 13.7 CLI do Editor
 
 ```bash

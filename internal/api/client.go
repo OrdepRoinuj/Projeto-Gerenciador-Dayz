@@ -485,3 +485,8 @@ func (c *Client) ContentRevert(ctx context.Context, id string, req ContentRevert
 func (c *Client) ContentDiscard(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/instances/"+id+"/content", nil, nil)
 }
+
+func (c *Client) ContentFix(ctx context.Context, id string, req ContentFix) (ContentReverted, error) {
+	var out ContentReverted
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/fix", req, &out)
+}

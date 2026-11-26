@@ -31,8 +31,6 @@ type Service struct {
 	OnEvent func(id, action string, meta map[string]any)
 	// EnableGameplay grava enableCfgGameplayFile = 1 na publicacao (spec 13.2, Gameplay).
 	EnableGameplay func(ctx context.Context, id, by string) error
-	// Validator e o validador completo (fatia 3); a sintaxe XML/JSON e sempre conferida.
-	Validator func(ctx context.Context, id string) ([]Problem, error)
 
 	faultAfterSwap func(i int) error // testes: simula falha entre as trocas
 }
