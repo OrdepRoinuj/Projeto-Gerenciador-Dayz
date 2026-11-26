@@ -26,6 +26,15 @@ type ContentControl interface {
 	Catalog(ctx context.Context, id, q string) ([]content.Item, error)
 	Types(ctx context.Context, id string) (content.TypesView, error)
 	PatchTypes(ctx context.Context, id string, changes []content.TypeChange, expectRev int64, by string) (int64, []string, error)
+	XMLTree(ctx context.Context, id, rel string) (content.XMLView, error)
+	ApplyXMLOps(ctx context.Context, id, rel string, ops []content.XMLOp, expectRev int64, by string) (int64, error)
+}
+
+// XMLEdit e o corpo de POST .../content/xml.
+type XMLEdit struct {
+	Path     string          `json:"path"`
+	DraftRev int64           `json:"draft_rev"`
+	Ops      []content.XMLOp `json:"ops"`
 }
 
 // TypesPatch e o corpo de PATCH .../content/types.
@@ -89,6 +98,40 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/instances/{id}/content/catalog", s.contentCatalog)
 	mux.HandleFunc("GET /v1/instances/{id}/content/types", s.contentTypes)
 	mux.HandleFunc("PATCH /v1/instances/{id}/content/types", s.contentPatchTypes)
+	mux.HandleFunc("GET /v1/instances/{id}/content/xml", s.contentXML)
+	mux.HandleFunc("POST /v1/instances/{id}/content/xml", s.contentXMLEdit)
+}
+
+// contentXML devolve a arvore de um arquivo XML da missao (telas Eventos, Anexos, Presets, Globais, Clima).
+func (s *Server) contentXML(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.XMLTree(r.Context(), r.PathValue("id"), r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentXMLEdit(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req XMLEdit
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	id := r.PathValue("id")
+	rev, err := s.Content.ApplyXMLOps(s.opCtx(), id, req.Path, req.Ops, req.DraftRev, actorOf(r))
+	s.record(r, id, "content.xml_edit", err, map[string]any{"path": req.Path, "ops": len(req.Ops)})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, DraftRev{DraftRev: rev})
 }
 
 func (s *Server) contentTypes(w http.ResponseWriter, r *http.Request) {

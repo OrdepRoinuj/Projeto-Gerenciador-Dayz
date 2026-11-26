@@ -15,6 +15,11 @@ import { Account } from "./pages/Account";
 import { ContentLoot } from "./pages/ContentLoot";
 import { ContentValidate } from "./pages/ContentValidate";
 import { ContentPublish } from "./pages/ContentPublish";
+import { ContentEvents } from "./pages/ContentEvents";
+import { ContentAttachments } from "./pages/ContentAttachments";
+import { ContentPresets } from "./pages/ContentPresets";
+import { ContentGlobals } from "./pages/ContentGlobals";
+import { ContentWeather } from "./pages/ContentWeather";
 
 export function App() {
   const { status } = useAuth();
@@ -54,6 +59,11 @@ export function App() {
         <Route path="/content/:slug/types" element={<ContentLoot />} />
         <Route path="/content/:slug/validate" element={<ContentValidate />} />
         <Route path="/content/:slug/publish" element={<ContentPublish />} />
+        <Route path="/content/:slug/events" element={<ContentEvents />} />
+        <Route path="/content/:slug/attachments" element={<ContentAttachments />} />
+        <Route path="/content/:slug/presets" element={<ContentPresets />} />
+        <Route path="/content/:slug/globals" element={<ContentGlobals />} />
+        <Route path="/content/:slug/weather" element={<ContentWeather />} />
         <Route path="*" element={<Navigate to="/ops/overview" replace />} />
       </Route>
     </Routes>

@@ -23,8 +23,7 @@ export interface Area {
   screens: Screen[];
 }
 
-// Spec §12.2. As demais telas do Editor (Eventos, Anexos, Globais, Clima, Gameplay, Loadout,
-// Spawns no mapa) entram nas fatias 5 e 6 da F3.
+// Spec §12.2. Gameplay, Loadout de spawn e Spawns no mapa entram na fatia 6 da F3.
 export const areas: Area[] = [
   {
     id: "ops",
@@ -46,6 +45,11 @@ export const areas: Area[] = [
     perInstance: true,
     screens: [
       { id: "types", label: "Loot (types.xml)", path: "/content/:slug/types", min: "viewer", scope: "any", icon: "box" },
+      { id: "events", label: "Eventos", path: "/content/:slug/events", min: "viewer", scope: "any", icon: "grid" },
+      { id: "attachments", label: "Anexos e cargas", path: "/content/:slug/attachments", min: "viewer", scope: "any", icon: "archive" },
+      { id: "presets", label: "Presets", path: "/content/:slug/presets", min: "viewer", scope: "any", icon: "box" },
+      { id: "globals", label: "Globais", path: "/content/:slug/globals", min: "viewer", scope: "any", icon: "sliders" },
+      { id: "weather", label: "Clima", path: "/content/:slug/weather", min: "viewer", scope: "any", icon: "server" },
       { id: "validate", label: "Validador", path: "/content/:slug/validate", min: "viewer", scope: "any", icon: "shield" },
       { id: "publish", label: "Rascunho e publicação", path: "/content/:slug/publish", min: "viewer", scope: "any", icon: "archive" },
     ],

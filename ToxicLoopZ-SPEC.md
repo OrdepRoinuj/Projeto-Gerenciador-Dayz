@@ -1868,6 +1868,27 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
 * **Verificação de ponta a ponta (2026-11-26):** com o `ordd` real e uma cópia da missão vanilla de Chernarus, editar o `nominal` do AKM na web e publicar gerou um `types.xml` de 1.057.471 bytes que difere do original em um único byte.
 * As demais telas do Editor (Eventos, Anexos e cargas, Presets, Globais, Clima, Gameplay, Loadout e Spawns no mapa) ficam para as fatias 5 e 6.
 
+### 13.7f Implementação (F3, fatia 5): Eventos, Anexos, Presets, Globais e Clima
+
+* **API genérica de XML:** em vez de uma API por arquivo, as cinco telas usam duas rotas.
+  * `GET .../content/xml?path=` devolve a árvore efetiva (disco com o rascunho por cima): nome, atributos, texto e linha de cada elemento.
+  * `POST .../content/xml {path, draft_rev, ops}` aplica operações mínimas com `xmlpatch`: `set_attr`, `remove_attr`, `set_text`, `remove`, `append` e `insert_after`.
+  * Cada operação acha o elemento por um seletor a partir da raiz: nome mais atributo-chave (`event name=X`) ou a posição entre irmãos de mesmo nome. Um seletor que não existe mais responde `409`.
+* **Eventos:** lista de `db/events.xml` com nominal, min/max, posição, ativo, filhos e pontos de `cfgeventspawns.xml`. Mostra "sem pontos" com a mesma regra do validador e os grupos de pontos órfãos, com remoção. O editor cobre números, posição, limit, ativo e os atributos dos filhos.
+* **Anexos e cargas** e **Presets:**
+  * Mostram, por bloco, a chance real de cada item: `chance_bloco × peso ÷ soma_pesos`. Um bloco com `preset=` usa a chance e os itens de `cfgrandompresets.xml`, e um preset inexistente é sinalizado.
+  * Dá para editar as chances e adicionar ou remover itens e blocos.
+  * A tela Presets mostra quais tipos usam cada preset.
+* **Globais:** formulário com o tipo (inteiro ou decimal, validado) e a descrição em português das 30 variáveis vanilla. Variáveis desconhecidas são mantidas como estão.
+* **Clima:**
+  * `enable` (o vanilla vem com `enable="0"`, ou seja, ignorado) e `reset`.
+  * Canais (nuvens, neblina, chuva, vento, direção do vento e neve) com todos os atributos, e tempestade.
+  * Predefinições: Ensolarado, Nublado com chuva e Neblina densa.
+* **Verificação de ponta a ponta (2026-11-26, `ordd` real e missão vanilla de Chernarus):**
+  * A chance real do AKM bate com o cálculo (`KashtanOptic` 30%, `PSO11Optic` 20%).
+  * A edição de `ZombieMaxCount` mudou uma linha do `db/globals.xml`.
+  * No `cfgweather.xml`, que usa CRLF, `enable` mais a predefinição de chuva mudaram exatamente 3 linhas, com comentários e quebras de linha intactos.
+
 ### 13.7 CLI do Editor
 
 ```bash
