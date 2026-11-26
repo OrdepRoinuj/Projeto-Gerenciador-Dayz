@@ -1,22 +1,36 @@
 //go:build windows
 
-// Package acl restringe as pastas com segredos em texto puro (configs/ e battleye/, spec §3.6).
+// Package acl restringe as pastas com segredos em texto puro (configs/ e battleye/, spec §3.6) e o
+// arquivo da chave mestra.
 package acl
 
 import (
 	"fmt"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
 )
 
-// restricted da controle total a Administrators (BA), SYSTEM (SY) e ao dono (OW = OWNER RIGHTS):
-// o dono e a conta do daemon, que tambem roda a instancia. A heranca do pai e cortada (P), entao
-// Users e Authenticated Users perdem o acesso. OICI propaga para arquivos e subpastas.
-const restricted = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)"
+// restricted da controle total a Administrators (BA), SYSTEM (SY), ao dono (OW = OWNER RIGHTS) e a
+// conta virtual do servico (NT SERVICE\ToxicLoopZDaemon). O dono e quem criou a pasta: o daemon,
+// que tambem roda a instancia. A conta do servico entra explicitamente para o caso de a pasta ter
+// sido criada antes de o daemon virar servico (ex.: ordd rodado no console pelo administrador).
+// A heranca do pai e cortada (P), entao Users e Authenticated Users perdem o acesso. OICI propaga
+// para arquivos e subpastas.
+func restricted() string {
+	return "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)(A;OICI;FA;;;" + ServiceSID(service.Name) + ")"
+}
 
-// Restrict aplica a ACL restrita na pasta (idempotente).
-func Restrict(dir string) error {
-	sd, err := windows.SecurityDescriptorFromString(restricted)
+// keyFile e a ACL do arquivo da chave mestra: Administrators, SYSTEM e o dono (quem rodou
+// "ordd secrets init", que precisa trocar o arquivo na rotacao) com controle total, a conta do
+// servico so lendo; ninguem mais (spec §3.6).
+func keyFile() string {
+	return "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;OW)(A;;FR;;;" + ServiceSID(service.Name) + ")"
+}
+
+func apply(path, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("acl: %w", err)
 	}
@@ -24,16 +38,56 @@ func Restrict(dir string) error {
 	if err != nil {
 		return fmt.Errorf("acl: %w", err)
 	}
-	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return fmt.Errorf("acl: aplicando em %s: %w", path, err)
+	}
+	return nil
+}
+
+// Restrict aplica a ACL restrita na pasta (idempotente).
+func Restrict(dir string) error { return apply(dir, restricted()) }
+
+// RestrictKeyFile aplica a ACL do arquivo da chave mestra.
+func RestrictKeyFile(path string) error { return apply(path, keyFile()) }
+
+// GrantService da a conta virtual do servico controle total, herdavel, sobre a pasta (ORD_DATA_DIR),
+// somando ao que ja existe. E o que "ordd service install" faz para o servico abrir o banco.
+func GrantService(dir string) error {
+	sid, err := windows.StringToSid(ServiceSID(service.Name))
+	if err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("acl: lendo %s: %w", dir, err)
+	}
+	current, _, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
+	merged, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessPermissions: windows.GENERIC_ALL,
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+			TrusteeValue: windows.TrusteeValueFromSID(sid),
+		},
+	}}, current)
+	if err != nil {
+		return fmt.Errorf("acl: montando a DACL de %s: %w", dir, err)
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, merged, nil); err != nil {
 		return fmt.Errorf("acl: aplicando em %s: %w", dir, err)
 	}
 	return nil
 }
 
 // Describe devolve a DACL atual em SDDL (diagnostico e testes).
-func Describe(dir string) (string, error) {
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+func Describe(path string) (string, error) {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return "", err
 	}

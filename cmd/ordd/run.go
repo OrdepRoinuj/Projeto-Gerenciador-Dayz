@@ -23,6 +23,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
@@ -108,7 +109,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		closeLog()
 		return nil, nil, cli.WithCode(code, err)
 	}
-	key, err := secrets.LoadKey(cfg.MasterKeyFile, cfg.MasterKey)
+	key, _, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
 	if err != nil {
 		return fail(cli.ExitConfig, err)
 	}
@@ -272,6 +273,14 @@ func newService(load loader) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if !firewall.Elevated() {
+				return cli.Codef(cli.ExitPrecondition, "service install registra o servico, ajusta ACLs e cria regras de firewall: rode num console elevado (Administrador)")
+			}
+			out := cmd.OutOrStdout()
+			// antes de registrar: sem chave legivel ou sem acesso a pasta o servico nem sobe
+			if err := prepareServiceAccess(cfg, out); err != nil {
+				return err
+			}
 			exe, err := service.Executable()
 			if err != nil {
 				return err
@@ -284,8 +293,12 @@ func newService(load loader) *cobra.Command {
 			if err := service.Install(exe, args, pre); err != nil {
 				return err
 			}
-			// TODO(F1): conceder ao NT SERVICE\ToxicLoopZDaemon acesso ao ORD_DATA_DIR e criar as regras de firewall.
-			fmt.Fprintf(cmd.OutOrStdout(), "servico %s instalado (conta %s, PRESHUTDOWN %s)\n", service.Name, "NT SERVICE\\"+service.Name, pre)
+			fmt.Fprintf(out, "servico %s instalado (conta %s, PRESHUTDOWN %s)\n", service.Name, "NT SERVICE\\"+service.Name, pre)
+			n, err := firewallSync(cmd.Context(), cfg, false, out)
+			if err != nil {
+				return fmt.Errorf("servico instalado, mas as regras de firewall falharam (rode 'ordd firewall sync'): %w", err)
+			}
+			fmt.Fprintf(out, "regras de firewall de %d instancia(s) aplicadas\n", n)
 			return nil
 		},
 	})

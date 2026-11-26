@@ -32,7 +32,7 @@ func openAuth(cmd *cobra.Command, load loader) (*authEnv, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := secrets.LoadKey(cfg.MasterKeyFile, cfg.MasterKey)
+	key, _, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
 	if err != nil {
 		return nil, cli.WithCode(cli.ExitConfig, err)
 	}

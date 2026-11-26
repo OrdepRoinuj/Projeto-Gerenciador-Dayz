@@ -332,7 +332,7 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 ### 3.6 Segredos e Modelo de Ameaça
 
 * **Chave mestra (`AES-256-GCM`, 32 bytes)** protege senhas RCon, senhas do `serverDZ.cfg` e segredos TOTP em repouso. Fontes aceitas, em ordem:
-  1. **Windows:** arquivo `config/master.key.dpapi`, protegido via DPAPI no escopo da conta de serviço (padrão, criado por `ordd secrets init`).
+  1. **Windows:** arquivo `config/master.key.dpapi`, protegido via DPAPI no escopo da **máquina** e com ACL restrita a Administrators, SYSTEM, o dono e `NT SERVICE\ToxicLoopZDaemon` (leitura). É o padrão, criado por `ordd secrets init`. O escopo da conta de serviço deixaria de fora os comandos de administrador que precisam da chave (`ordd auth`, `ordd secrets`); ver §15.2.
   2. **Linux [F4]:** `LoadCredential=` do systemd (`$CREDENTIALS_DIRECTORY/master.key`).
   3. `ORD_MASTER_KEY_FILE` (arquivo com ACL restrita a `0600` ou equivalente).
   4. `ORD_MASTER_KEY` (hex). **Permitido apenas com `ORD_ENV=development`.** Em produção o daemon recusa a inicialização (exit `3`).
@@ -1982,6 +1982,54 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
 * **A confirmar na rodada real (fatia 4), com o S-3:**
   * Os nomes do BattlEye no Linux (`beserver_x64.so` e `beserver_x64.cfg`, assumidos em minúsculas).
   * Se o servidor Linux aceita os arquivos gerados com CRLF (`serverDZ.cfg`, `launch_params.txt`). Hoje eles continuam com CRLF em todas as plataformas.
+* **F4 interrompida (2026-11-26), por decisão do usuário, para fechar o Windows (§15).** A fatia 2 (systemd) ficou quase pronta num stash local (`git stash list`):
+  * Template `ord-instance@.service` com o launcher `ordd instance-exec`.
+  * Regra do polkit.
+  * `ordd service install` no Linux.
+  * `LoadCredential`.
+  * `--system-shutdown --main-pid` no `ExecStop`.
+  * Teste com systemd real para o CI.
+
+---
+
+## 15. Finalização da versão Windows
+
+### 15.1 Plano (2026-11-26)
+
+* **W1:** chave mestra pela DPAPI (`ordd secrets init`), rotação (`ordd secrets rotate-master-key`, T-30) e `ordd service install` completo, com acesso da conta virtual à pasta de dados e regras de firewall.
+* **W2:** `ord mod check`, `ord mod sync` e `ord instance stop --force-after`.
+* **W3:** `.goreleaser.yaml` (binários com versão e commit) e guia de instalação no Windows.
+* **W4:** validações reais, com o operador:
+  * Serviço instalado e reboot com instâncias rodando (T-9, T-18).
+  * `firewall sync` elevado.
+  * SteamCMD e Workshop com a conta Steam do operador (fecha o S-5).
+  * Webhook do Discord e acesso remoto por HTTPS.
+
+### 15.2 Implementação (W1): chave mestra e serviço
+
+* **Fontes da chave (§3.6), em ordem:** `<ORD_DATA_DIR>/config/master.key.dpapi`, `ORD_MASTER_KEY_FILE` e `ORD_MASTER_KEY`. O `ordd run`, o `ordd auth` e o `ordd doctor` usam a mesma ordem. O `doctor` mostra a fonte e avisa quando a chave não está na DPAPI.
+* **Escopo da DPAPI: máquina, e não a conta de serviço** (desvio consciente da redação original):
+  * No escopo da conta, só o serviço abriria a chave, e os comandos de administrador que precisam dela (`ordd auth init-owner`, `ordd secrets`) deixariam de funcionar.
+  * No escopo da máquina, o blob não abre em outro computador. Quem o lê aqui é decidido pela ACL do arquivo: Administrators, SYSTEM e o dono com controle total, e `NT SERVICE\ToxicLoopZDaemon` só lendo. Uma entropia própria amarra o blob ao ToxicLoopZ.
+* **SID da conta virtual:** é calculado (S-1-5-80 mais o SHA-1 do nome em maiúsculas), então a ACL vale antes de o serviço existir. O teste confere com o vetor do próprio Windows (`TrustedInstaller`).
+* **`ordd secrets init`:**
+  * Se já há chave em uso (arquivo ou variável), protege essa mesma chave. Antes, confere que ela abre todos os segredos do banco.
+  * Sem chave e sem segredos no banco, gera uma nova.
+  * Sem chave e com segredos cifrados, recusa (exit 9), porque uma chave nova os perderia.
+  * Nunca sobrescreve um `master.key.dpapi` existente (exit 6).
+* **`ordd secrets rotate-master-key --yes`:**
+  * Exige o daemon parado, porque ele guarda a chave na memória (exit 9 se a API local responde). As instâncias continuam rodando.
+  * Recifra as quatro colunas `*_enc` (`instances.rcon_password_enc`, `instance_server_cfg.password_enc` e `admin_password_enc`, `users.totp_secret_enc`) numa transação. Um valor que não abra cancela tudo.
+  * Ordem sem janela de perda: grava `<fonte>.new` já com a ACL, confirma a transação e troca o arquivo.
+  * Com um `.new` presente, `Load` recusa abrir (`ErrRotationPending`). O `--resume` conclui ou desfaz conforme a chave que abre o banco.
+  * Fica auditado (`secrets.rotate_master_key`).
+* **`ordd service install`:**
+  * Exige console elevado.
+  * Antes de registrar, recusa se não houver chave (ou se ela só estiver na variável), reaplica a ACL do arquivo da chave e dá à conta virtual controle herdável de `ORD_DATA_DIR` e das pastas configuradas fora dela (depot, instâncias, banco).
+  * Reaplica a ACL restrita em `configs/` e `battleye/` das instâncias existentes. Essa ACL passou a incluir a conta do serviço, para o caso de as pastas terem sido criadas por outra conta.
+  * Depois de registrar, roda o `firewall sync`.
+* **Verificado:** testes de DPAPI, ACL, rotação (inclusive a queda antes e depois do commit) e dos comandos de ponta a ponta. Com o binário real, `secrets init` gerou a chave e o `doctor` a encontrou pela DPAPI. O arquivo ficou com exatamente as quatro entradas de ACL esperadas, e `service install` sem elevação recusou (exit 9).
+* **Falta validar no W4:** o serviço instalado de verdade abrindo o banco e a chave como `NT SERVICE\ToxicLoopZDaemon`.
 
 ---
 

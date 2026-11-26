@@ -52,10 +52,17 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opt Options) 
 		out = append(out, Finding{Level: level, Check: check, Instance: inst, Message: fmt.Sprintf(format, a...)})
 	}
 
-	if _, err := secrets.LoadKey(cfg.MasterKeyFile, cfg.MasterKey); err != nil {
+	if _, src, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey)); err != nil {
 		add(Error, "master_key", "", "%v", err)
 	} else {
-		add(OK, "master_key", "", "chave mestra carregada")
+		where := src.Kind
+		if src.Path != "" {
+			where += " " + src.Path
+		}
+		add(OK, "master_key", "", "chave mestra carregada (%s)", where)
+		if src.Kind != secrets.SourceDPAPI && secrets.DPAPIAvailable {
+			add(Warn, "master_key", "", "a chave nao esta protegida pela DPAPI: rode 'ordd secrets init' para migrar (spec 3.6)")
+		}
 	}
 
 	pending := 0

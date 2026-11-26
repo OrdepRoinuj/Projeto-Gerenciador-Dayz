@@ -75,26 +75,27 @@ func (b *Box) Decrypt(enc string) (string, error) {
 	return string(plain), nil
 }
 
-// LoadKey le a chave mestra: primeiro o arquivo, depois a variavel (o config ja recusou a variavel em producao).
-// O arquivo pode conter 64 caracteres hex ou 32 bytes brutos.
+// LoadKey le a chave mestra sem a DPAPI: primeiro o arquivo, depois a variavel (o config ja recusou
+// a variavel em producao). Quem tem a pasta de dados usa Load com Sources.DPAPIFile.
 func LoadKey(keyFile, keyHex string) ([]byte, error) {
-	if keyFile != "" {
-		b, err := os.ReadFile(keyFile)
-		if err != nil {
-			return nil, fmt.Errorf("secrets: lendo %s: %w", keyFile, err)
-		}
-		if len(b) == KeySize {
-			return b, nil
-		}
-		return decodeHex(strings.TrimSpace(string(b)), keyFile)
+	k, _, err := Load(Sources{KeyFile: keyFile, KeyHex: keyHex})
+	return k, err
+}
+
+// readKeyFile le um arquivo com 64 caracteres hex ou 32 bytes brutos.
+func readKeyFile(p string) ([]byte, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("secrets: lendo %s: %w", p, err)
 	}
-	if keyHex != "" {
-		return decodeHex(strings.TrimSpace(keyHex), "ORD_MASTER_KEY")
+	if len(b) == KeySize {
+		return b, nil
 	}
-	return nil, ErrNoKey
+	return decodeHex(string(b), p)
 }
 
 func decodeHex(s, src string) ([]byte, error) {
+	s = strings.TrimSpace(s)
 	k, err := hex.DecodeString(s)
 	if err != nil || len(k) != KeySize {
 		return nil, fmt.Errorf("secrets: %s precisa ter %d caracteres hex", src, KeySize*2)

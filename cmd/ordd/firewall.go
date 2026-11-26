@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/spf13/cobra"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 )
@@ -23,40 +27,12 @@ func newFirewall(load loader) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if !dryRun && !firewall.Elevated() {
-				return cli.WithCode(cli.ExitPrecondition, firewall.ErrNotElevated)
-			}
-			st, err := store.Open(cmd.Context(), cfg.DBPath)
+			n, err := firewallSync(cmd.Context(), cfg, dryRun, cmd.OutOrStdout())
 			if err != nil {
-				return cli.WithCode(cli.ExitConfig, err)
-			}
-			defer func() { _ = st.Close() }()
-			insts, err := st.R.ListInstances(cmd.Context())
-			if err != nil {
-				return err
-			}
-			ids, err := st.R.ListDeletedInstanceIDs(cmd.Context())
-			if err != nil {
-				return err
-			}
-			var deleted []string
-			for _, id := range ids {
-				if id != nil {
-					deleted = append(deleted, *id)
-				}
-			}
-			lines, err := firewall.Sync(cmd.Context(), insts, deleted, firewall.Netsh, dryRun)
-			for _, l := range lines {
-				fmt.Fprintln(cmd.OutOrStdout(), l)
-			}
-			if err != nil {
-				if errors.Is(err, firewall.ErrNotElevated) {
-					return cli.WithCode(cli.ExitPrecondition, err)
-				}
 				return err
 			}
 			if !dryRun {
-				fmt.Fprintf(cmd.ErrOrStderr(), "regras de %d instancia(s) aplicadas\n", len(insts))
+				fmt.Fprintf(cmd.ErrOrStderr(), "regras de %d instancia(s) aplicadas\n", n)
 			}
 			return nil
 		},
@@ -64,4 +40,45 @@ func newFirewall(load loader) *cobra.Command {
 	sync.Flags().BoolVar(&dryRun, "dry-run", false, "so mostra os comandos netsh")
 	fw.AddCommand(sync)
 	return fw
+}
+
+// firewallSync alinha as regras das instancias do banco (usado por "firewall sync" e por
+// "service install"). Devolve quantas instancias foram tratadas; sem banco, nada a fazer.
+func firewallSync(ctx context.Context, cfg *config.Config, dryRun bool, out io.Writer) (int, error) {
+	if !dryRun && !firewall.Elevated() {
+		return 0, cli.WithCode(cli.ExitPrecondition, firewall.ErrNotElevated)
+	}
+	if _, err := os.Stat(cfg.DBPath); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return 0, cli.WithCode(cli.ExitConfig, err)
+	}
+	defer func() { _ = st.Close() }()
+	insts, err := st.R.ListInstances(ctx)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := st.R.ListDeletedInstanceIDs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var deleted []string
+	for _, id := range ids {
+		if id != nil {
+			deleted = append(deleted, *id)
+		}
+	}
+	lines, err := firewall.Sync(ctx, insts, deleted, firewall.Netsh, dryRun)
+	for _, l := range lines {
+		fmt.Fprintln(out, l)
+	}
+	if err != nil {
+		if errors.Is(err, firewall.ErrNotElevated) {
+			return 0, cli.WithCode(cli.ExitPrecondition, err)
+		}
+		return 0, err
+	}
+	return len(insts), nil
 }

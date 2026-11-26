@@ -58,7 +58,7 @@ func newRoot(out io.Writer) *cobra.Command {
 		}
 		return c, nil
 	}
-	root.AddCommand(newRun(load), newMigrate(load, &asJSON), newService(load), newDoctor(load, &asJSON), newFirewall(load), newAuthCmd(load, &asJSON))
+	root.AddCommand(newRun(load), newMigrate(load, &asJSON), newService(load), newDoctor(load, &asJSON), newFirewall(load), newAuthCmd(load, &asJSON), newSecrets(load))
 	return root
 }
 

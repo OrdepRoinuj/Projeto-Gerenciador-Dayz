@@ -1,6 +1,7 @@
 //go:build !windows
 
-// Package acl restringe as pastas com segredos em texto puro (configs/ e battleye/, spec §3.6).
+// Package acl restringe as pastas com segredos em texto puro (configs/ e battleye/, spec §3.6) e o
+// arquivo da chave mestra.
 package acl
 
 import (
@@ -11,9 +12,15 @@ import (
 // Restrict deixa a pasta acessivel so ao dono (usuario ord) no Linux [F4].
 func Restrict(dir string) error { return os.Chmod(dir, 0o700) } //nolint:gosec // pasta: o dono precisa de x para entrar
 
+// RestrictKeyFile deixa o arquivo da chave legivel so pelo dono.
+func RestrictKeyFile(path string) error { return os.Chmod(path, 0o600) }
+
+// GrantService nao se aplica fora do Windows: no Linux a pasta de dados e do usuario ord.
+func GrantService(string) error { return nil }
+
 // Describe devolve as permissoes atuais.
-func Describe(dir string) (string, error) {
-	st, err := os.Stat(dir)
+func Describe(path string) (string, error) {
+	st, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
