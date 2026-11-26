@@ -24,6 +24,14 @@ type ContentControl interface {
 	Revert(ctx context.Context, id, revisionID, batchID, by string) (int64, []string, error)
 	ApplyFixes(ctx context.Context, id string, ids []string, expectRev int64, by string) (int64, []string, error)
 	Catalog(ctx context.Context, id, q string) ([]content.Item, error)
+	Types(ctx context.Context, id string) (content.TypesView, error)
+	PatchTypes(ctx context.Context, id string, changes []content.TypeChange, expectRev int64, by string) (int64, []string, error)
+}
+
+// TypesPatch e o corpo de PATCH .../content/types.
+type TypesPatch struct {
+	DraftRev int64                `json:"draft_rev"`
+	Changes  []content.TypeChange `json:"changes"`
 }
 
 // ContentFix e o corpo de POST .../content/fix.
@@ -79,6 +87,43 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/content/revert", s.contentRevert)
 	mux.HandleFunc("POST /v1/instances/{id}/content/fix", s.contentFix)
 	mux.HandleFunc("GET /v1/instances/{id}/content/catalog", s.contentCatalog)
+	mux.HandleFunc("GET /v1/instances/{id}/content/types", s.contentTypes)
+	mux.HandleFunc("PATCH /v1/instances/{id}/content/types", s.contentPatchTypes)
+}
+
+func (s *Server) contentTypes(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.Types(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentPatchTypes(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req TypesPatch
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	id := r.PathValue("id")
+	names := make([]string, 0, len(req.Changes))
+	for _, c := range req.Changes {
+		names = append(names, c.Name)
+	}
+	rev, files, err := s.Content.PatchTypes(s.opCtx(), id, req.Changes, req.DraftRev, actorOf(r))
+	s.record(r, id, "content.types_edit", err, map[string]any{"types": names, "files": files})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ContentReverted{DraftRev: rev, Files: files})
 }
 
 // contentFix aplica correcoes automaticas do validador ao rascunho (nunca ao disco, spec §13.5).

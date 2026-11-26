@@ -36,7 +36,7 @@ describe("MenuOverlay (spec §12.2)", () => {
   it("Tab fica preso no painel", async () => {
     setup();
     const user = userEvent.setup();
-    screen.getByRole("link", { name: "Configurações" }).focus();
+    screen.getByRole("link", { name: "Rascunho e publicação" }).focus();
     await user.tab();
     expect(document.activeElement?.getAttribute("aria-label")).toBe("Fechar menu");
   });

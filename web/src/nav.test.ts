@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Me } from "./api";
-import { locate, visibleAreas } from "./nav";
+import { locate, screenPath, visibleAreas } from "./nav";
 import { roleFor } from "./roles";
 
 const me = (global_role: Me["global_role"], instance_roles: Me["instance_roles"] = {}): Me => {
@@ -13,10 +13,10 @@ const ids = (m: Me) => visibleAreas(m).flatMap((a) => a.screens.map((s) => s.id)
 
 describe("menu por papel (spec §3.5, §12.2)", () => {
   it("owner ve todas as telas de Infra & Operacoes", () => {
-    expect(ids(me("owner"))).toEqual(["overview", "instances", "mods", "queue", "backups", "rcon", "audit", "settings"]);
+    expect(ids(me("owner"))).toEqual(["overview", "instances", "mods", "queue", "backups", "rcon", "audit", "settings", "types", "validate", "publish"]);
   });
   it("viewer nao ve RCon, Auditoria nem Configuracoes", () => {
-    expect(ids(me("viewer"))).toEqual(["overview", "instances", "mods", "queue", "backups"]);
+    expect(ids(me("viewer"))).toEqual(["overview", "instances", "mods", "queue", "backups", "types", "validate", "publish"]);
   });
   it("moderador de uma instancia ve RCon, mas nao a auditoria global", () => {
     const v = ids(me("none", { chernarus_1: "moderator" }));
@@ -37,5 +37,13 @@ describe("menu por papel (spec §3.5, §12.2)", () => {
   it("locate acha a tela por prefixo de rota", () => {
     expect(locate("/ops/instances/chernarus_1").screen?.id).toBe("instances");
     expect(locate("/qualquer").area.id).toBe("ops");
+  });
+  it("rotas do Editor carregam a instancia (spec §12.4)", () => {
+    const l = locate("/content/deerisle_1/types");
+    expect(l.area.id).toBe("content");
+    expect(l.screen?.id).toBe("types");
+    expect(l.slug).toBe("deerisle_1");
+    const loot = visibleAreas(me("owner")).find((a) => a.id === "content")!.screens[0];
+    expect(screenPath(loot, "chernarus_1")).toBe("/content/chernarus_1/types");
   });
 });

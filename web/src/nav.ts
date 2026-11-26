@@ -6,6 +6,7 @@ export type AreaId = "ops" | "content";
 export interface Screen {
   id: string;
   label: string;
+  /** Rota; ":slug" e trocado pela instancia selecionada (area Editor). */
   path: string;
   /** Papel minimo (em qualquer escopo) para a tela aparecer no menu. */
   min: RoleName;
@@ -17,10 +18,13 @@ export interface Screen {
 export interface Area {
   id: AreaId;
   label: string;
+  /** A area trabalha sobre uma instancia escolhida (seletor no menu). */
+  perInstance?: boolean;
   screens: Screen[];
 }
 
-// Spec §12.2. O Editor de Conteudo entra na F3; ate la a area nao aparece.
+// Spec §12.2. As demais telas do Editor (Eventos, Anexos, Globais, Clima, Gameplay, Loadout,
+// Spawns no mapa) entram nas fatias 5 e 6 da F3.
 export const areas: Area[] = [
   {
     id: "ops",
@@ -36,7 +40,22 @@ export const areas: Area[] = [
       { id: "settings", label: "Configurações", path: "/ops/settings", min: "owner", scope: "global", icon: "sliders" },
     ],
   },
+  {
+    id: "content",
+    label: "Editor de Conteúdo",
+    perInstance: true,
+    screens: [
+      { id: "types", label: "Loot (types.xml)", path: "/content/:slug/types", min: "viewer", scope: "any", icon: "box" },
+      { id: "validate", label: "Validador", path: "/content/:slug/validate", min: "viewer", scope: "any", icon: "shield" },
+      { id: "publish", label: "Rascunho e publicação", path: "/content/:slug/publish", min: "viewer", scope: "any", icon: "archive" },
+    ],
+  },
 ];
+
+/** Rota da tela para a instancia. */
+export function screenPath(s: Screen, slug: string): string {
+  return s.path.replace(":slug", encodeURIComponent(slug || "_"));
+}
 
 /** Telas de cada area que o usuario pode ver; areas sem tela visivel somem (spec §12.2). */
 export function visibleAreas(me: Me | null): Area[] {
@@ -49,11 +68,19 @@ export function visibleAreas(me: Me | null): Area[] {
     .filter((a) => a.screens.length > 0);
 }
 
-/** Area e tela da rota atual. */
-export function locate(pathname: string): { area: Area; screen?: Screen } {
+function matches(template: string, pathname: string): boolean {
+  const re = new RegExp("^" + template.replace(":slug", "[^/]+") + "(/.*)?$");
+  return re.test(pathname);
+}
+
+/** Area e tela da rota atual (e a instancia, nas rotas /content/:slug/...). */
+export function locate(pathname: string): { area: Area; screen?: Screen; slug?: string } {
   for (const a of areas) {
-    const screen = a.screens.find((s) => pathname === s.path || pathname.startsWith(s.path + "/"));
-    if (screen) return { area: a, screen };
+    const screen = a.screens.find((s) => matches(s.path, pathname));
+    if (screen) {
+      const m = pathname.match(/^\/content\/([^/]+)/);
+      return { area: a, screen, slug: m ? decodeURIComponent(m[1]) : undefined };
+    }
   }
   return { area: areas[0] };
 }

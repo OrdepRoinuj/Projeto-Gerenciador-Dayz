@@ -308,6 +308,85 @@ export interface KeyView {
   last_used_at: number | null;
 }
 
+// ---------- Editor de Conteudo [F3] ----------
+
+export interface TypeRow {
+  file: string;
+  name: string;
+  line: number;
+  numbers: Record<string, number | null | undefined>;
+  flags: Record<string, string>;
+  category: string;
+  usage: string[];
+  value: string[];
+  tag: string[];
+}
+
+export interface TypesView {
+  draft_rev: number;
+  files: Array<{ path: string; in_draft: boolean; count: number; error?: string }>;
+  types: TypeRow[];
+}
+
+export interface TypeChange {
+  file: string;
+  name: string;
+  delete?: boolean;
+  numbers?: Record<string, number | null>;
+  flags?: Record<string, string>;
+  category?: string;
+  usage?: string[];
+  value?: string[];
+  tag?: string[];
+}
+
+export interface Problem {
+  rule: string;
+  path: string;
+  line?: number;
+  severity: "error" | "warning";
+  message: string;
+  fix?: { id: string; description: string };
+}
+
+export interface DraftStatus {
+  draft_rev: number;
+  status: "editing" | "pending_publish" | "conflict";
+  updated_by: string | null;
+  updated_at: number;
+  files: Array<{ path: string; base_sha256: string | null; size: number; updated_by: string; updated_at: number }>;
+}
+
+export interface ThreeWay {
+  path: string;
+  base: string;
+  disk: string;
+  draft: string;
+  base_to_disk: string;
+  disk_to_draft: string;
+  conflict: boolean;
+}
+
+export interface PublishResult {
+  batch_id?: string;
+  files: string[];
+  pending: boolean;
+  restarted: boolean;
+  conflicts?: string[];
+  problems?: Problem[];
+}
+
+export interface ContentRevision {
+  id: string;
+  batch_id: string;
+  path: string;
+  removed: boolean;
+  published_by: string;
+  published_at: number;
+  status: string;
+  trigger: string;
+}
+
 export interface DepotVersion {
   workshop_id: string;
   name: string;

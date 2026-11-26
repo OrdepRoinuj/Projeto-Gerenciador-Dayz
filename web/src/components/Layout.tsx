@@ -1,9 +1,10 @@
 import { useRef, useState } from "react";
-import { NavLink, Outlet, useLocation } from "react-router";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { useAuth } from "../auth";
-import { locate, visibleAreas } from "../nav";
+import { locate, screenPath, visibleAreas } from "../nav";
+import { useContentSlug } from "../contentSlug";
 import { Icon } from "./Icon";
 import { MenuOverlay } from "./MenuOverlay";
 import { useLiveEvents } from "../live";
@@ -16,8 +17,15 @@ export function Layout() {
   const live = useLiveEvents();
   const menuButton = useRef<HTMLButtonElement>(null);
   const areas = visibleAreas(me);
-  const { area } = locate(location.pathname);
+  const { area, screen } = locate(location.pathname);
   const current = areas.find((a) => a.id === area.id) ?? areas[0];
+  const navigate = useNavigate();
+  const [slug, setSlug, instances] = useContentSlug();
+  // trocar de instancia no Editor mantem a tela (spec §12.2)
+  const changeSlug = (s: string) => {
+    setSlug(s);
+    if (current?.perInstance && screen) navigate(screenPath(screen, s));
+  };
   const health = useQuery({
     queryKey: ["health"],
     queryFn: () => api<{ version: string }>("/v1/health"),
@@ -56,9 +64,22 @@ export function Layout() {
           <Icon name="chevron" size={16} color="var(--muted)" />
         </button>
 
+        {current?.perInstance && (
+          <label className="side-picker">
+            <span>Instância</span>
+            <select value={slug} onChange={(e) => changeSlug(e.target.value)} aria-label="Instância do editor">
+              {instances.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {i.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
         <nav className="side-nav" aria-label="Navegação principal">
           {current?.screens.map((s) => (
-            <NavLink key={s.id} to={s.path}>
+            <NavLink key={s.id} to={screenPath(s, slug)}>
               <Icon name={s.icon} />
               {s.label}
             </NavLink>
@@ -82,7 +103,9 @@ export function Layout() {
         </div>
       </aside>
 
-      {open && <MenuOverlay id="menu-principal" areas={areas} currentArea={current?.id ?? "ops"} onClose={close} />}
+      {open && (
+        <MenuOverlay id="menu-principal" areas={areas} currentArea={current?.id ?? "ops"} onClose={close} slug={slug} instances={instances} onSlug={changeSlug} />
+      )}
 
       <main className="content">
         <Outlet />

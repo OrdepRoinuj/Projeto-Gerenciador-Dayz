@@ -1853,6 +1853,21 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
 * **Teste sobre o vanilla:** as missões vanilla dos quatro mapas oficiais não têm nenhum erro, só avisos. Missões de servidor, com arquivos próprios registrados, entram só no log do teste.
 * **Bug corrigido no `store.Open`:** `#`, `%` e `?` no caminho do banco agora são escapados na URI do SQLite. Antes, um `#` cortava o caminho, e uma pasta como `C:\Servidores\DayZ #1` abriria outro arquivo.
 
+### 13.7e Implementação (F3, fatia 4): área Editor na web
+
+* **API de tipos:**
+  * `GET .../content/types` lista os `<type>` de todos os arquivos de tipos (disco com o rascunho por cima), com números, flags, categoria, usos, tiers e tags. Grupos aparecem como `user:<nome>`.
+  * `PATCH .../content/types {draft_rev, changes:[{file, name, numbers?, flags?, category?, usage?, value?, tag?, delete?}]}` aplica edições mínimas com `xmlpatch` no rascunho. Listas são substituídas inteiras, e um número `null` remove o campo.
+* **Navegação:**
+  * A área Editor de Conteúdo aparece no menu hambúrguer com seletor de instância. As rotas são `/content/:slug/types|validate|publish`.
+  * A instância escolhida fica no `localStorage`, junto com a do seletor das telas de operação, e é mantida ao trocar de área ou de tela.
+* **Loot:** tabela virtualizada (`@tanstack/react-virtual`) com os 2.382 tipos do vanilla de Chernarus, busca, filtros por arquivo e categoria e marcação dos arquivos no rascunho. O painel de edição tem números, flags, categoria, usos, tiers e tags, avisa quando `min > nominal` e permite remover o tipo. Só Admin edita.
+* **Validador:** contagem de erros, avisos e correções, lista com seleção e "Aplicar N correções no rascunho".
+* **Rascunho e publicação:**
+  * Mostra os arquivos com o diff colorido (com conflito, também base → disco), "tirar do rascunho", publicar (no próximo boot, se a instância estiver rodando), publicar e reiniciar com aviso, descartar (com confirmação pelo slug) e o histórico com "Reverter lote".
+* **Verificação de ponta a ponta (2026-11-26):** com o `ordd` real e uma cópia da missão vanilla de Chernarus, editar o `nominal` do AKM na web e publicar gerou um `types.xml` de 1.057.471 bytes que difere do original em um único byte.
+* As demais telas do Editor (Eventos, Anexos e cargas, Presets, Globais, Clima, Gameplay, Loadout e Spawns no mapa) ficam para as fatias 5 e 6.
+
 ### 13.7 CLI do Editor
 
 ```bash

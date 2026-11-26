@@ -12,6 +12,9 @@ import { Rcon } from "./pages/Rcon";
 import { Audit } from "./pages/Audit";
 import { Settings } from "./pages/Settings";
 import { Account } from "./pages/Account";
+import { ContentLoot } from "./pages/ContentLoot";
+import { ContentValidate } from "./pages/ContentValidate";
+import { ContentPublish } from "./pages/ContentPublish";
 
 export function App() {
   const { status } = useAuth();
@@ -48,6 +51,9 @@ export function App() {
         <Route path="/ops/audit" element={<Audit />} />
         <Route path="/ops/settings" element={<Settings />} />
         <Route path="/ops/account" element={<Account />} />
+        <Route path="/content/:slug/types" element={<ContentLoot />} />
+        <Route path="/content/:slug/validate" element={<ContentValidate />} />
+        <Route path="/content/:slug/publish" element={<ContentPublish />} />
         <Route path="*" element={<Navigate to="/ops/overview" replace />} />
       </Route>
     </Routes>

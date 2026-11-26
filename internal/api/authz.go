@@ -91,6 +91,8 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/content/revert":  inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/content/fix":     inst(auth.RoleAdmin),
 	"GET /v1/instances/{id}/content/catalog":  inst(auth.RoleViewer),
+	"GET /v1/instances/{id}/content/types":    inst(auth.RoleViewer),
+	"PATCH /v1/instances/{id}/content/types":  inst(auth.RoleAdmin),
 	// identidade e acesso: so Owner
 	"GET /v1/auth/users":                 global(auth.RoleOwner),
 	"POST /v1/auth/users":                global(auth.RoleOwner),
