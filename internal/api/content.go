@@ -17,6 +17,28 @@ type ContentControl interface {
 	Save(ctx context.Context, id, rel string, data []byte, expectRev int64, by string) (int64, error)
 	Drop(ctx context.Context, id, rel string, expectRev int64, by string) (int64, error)
 	Discard(ctx context.Context, id string) (int64, error)
+	Validate(ctx context.Context, id string) ([]content.Problem, error)
+	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
+	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
+	History(ctx context.Context, id, rel string) ([]content.Revision, error)
+	Revert(ctx context.Context, id, revisionID, batchID, by string) (int64, []string, error)
+}
+
+// ContentPublish e o corpo de POST .../content/publish.
+type ContentPublish struct {
+	Restart bool `json:"restart"`
+}
+
+// ContentRevert e o corpo de POST .../content/revert.
+type ContentRevert struct {
+	RevisionID string `json:"revision_id,omitempty"`
+	BatchID    string `json:"batch_id,omitempty"`
+}
+
+// ContentReverted e a resposta da reversao.
+type ContentReverted struct {
+	DraftRev int64    `json:"draft_rev"`
+	Files    []string `json:"files"`
 }
 
 // ContentFile e a resposta de GET .../content/file.
@@ -42,6 +64,99 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/instances/{id}/content/file", s.contentRead)
 	mux.HandleFunc("PUT /v1/instances/{id}/content/file", s.contentSave)
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/file", s.contentDrop)
+	mux.HandleFunc("GET /v1/instances/{id}/content/validate", s.contentValidate)
+	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
+	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
+	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
+	mux.HandleFunc("POST /v1/instances/{id}/content/revert", s.contentRevert)
+}
+
+func (s *Server) contentValidate(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	ps, err := s.Content.Validate(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if ps == nil {
+		ps = []content.Problem{}
+	}
+	writeJSON(w, http.StatusOK, ps)
+}
+
+// contentPublish publica pela fila instance (job content_publish, spec §13.3).
+func (s *Server) contentPublish(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req ContentPublish
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	id, by := r.PathValue("id"), actorOf(r)
+	var res content.PublishResult
+	run := func(ctx context.Context) error {
+		var err error
+		res, err = s.Content.Publish(ctx, id, by, req.Restart)
+		return err
+	}
+	var err error
+	if s.Jobs != nil {
+		err = s.Jobs.Track(s.opCtx(), "content_publish", id, by, req, run)
+	} else {
+		err = run(s.opCtx())
+	}
+	s.record(r, id, "content.publish", err, map[string]any{"batch_id": res.BatchID, "files": res.Files, "pending": res.Pending,
+		"restart": req.Restart, "conflicts": res.Conflicts})
+	if err != nil {
+		writeErrDetails(w, err, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDiff(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	tw, err := s.Content.Diff(r.Context(), r.PathValue("id"), r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tw)
+}
+
+func (s *Server) contentHistory(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	h, err := s.Content.History(r.Context(), r.PathValue("id"), r.URL.Query().Get("path"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h)
+}
+
+func (s *Server) contentRevert(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req ContentRevert
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	rev, files, err := s.Content.Revert(s.opCtx(), id, req.RevisionID, req.BatchID, actorOf(r))
+	s.record(r, id, "content.revert", err, map[string]any{"revision_id": req.RevisionID, "batch_id": req.BatchID, "files": files})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ContentReverted{DraftRev: rev, Files: files})
 }
 
 func (s *Server) contentOrErr(w http.ResponseWriter) bool {

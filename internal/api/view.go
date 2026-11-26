@@ -151,8 +151,9 @@ type AuditVerify struct {
 
 // Error e o corpo de toda resposta de erro.
 type Error struct {
-	Message  string `json:"error"`
-	ExitCode int    `json:"exit_code"`
+	Message  string          `json:"error"`
+	ExitCode int             `json:"exit_code"`
+	Details  json.RawMessage `json:"details,omitempty"` // ex.: problemas de validacao, conflitos
 }
 
 func b2(v int64) bool { return v != 0 }

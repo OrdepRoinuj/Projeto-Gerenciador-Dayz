@@ -59,7 +59,9 @@ type Options struct {
 	// OnEvent recebe acontecimentos que nao viram mudanca de status (ex.: restart por memoria),
 	// para auditoria e alertas. Opcional.
 	OnEvent func(id, action string, meta map[string]any)
-	Now     func() time.Time
+	// BeforeBoot roda com a trava da instancia, logo antes de gerar as configs de cada boot.
+	BeforeBoot func(ctx context.Context, inst dbq.Instance)
+	Now        func() time.Time
 }
 
 // Supervisor coordena todas as instancias de um host.

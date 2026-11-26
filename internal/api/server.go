@@ -397,6 +397,34 @@ func writeErr(w http.ResponseWriter, err error) {
 	writeJSON(w, status, Error{Message: err.Error(), ExitCode: code})
 }
 
+// writeErrDetails responde o erro com dados extras (o cliente recebe em Error.Details).
+func writeErrDetails(w http.ResponseWriter, err error, details any) {
+	rec := &statusRecorder{}
+	writeErr(rec, err)
+	var e Error
+	_ = json.Unmarshal(rec.body, &e)
+	e.Details, _ = json.Marshal(details)
+	writeJSON(w, rec.status, e)
+}
+
+type statusRecorder struct {
+	status int
+	body   []byte
+	h      http.Header
+}
+
+func (r *statusRecorder) Header() http.Header {
+	if r.h == nil {
+		r.h = http.Header{}
+	}
+	return r.h
+}
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	r.body = append(r.body, b...)
+	return len(b), nil
+}
+func (r *statusRecorder) WriteHeader(s int) { r.status = s }
+
 func (s *Server) restart(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req RestartRequest

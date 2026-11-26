@@ -45,6 +45,9 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("instancia %s: %w", inst.ID, err))
 	}
 
+	if s.opt.BeforeBoot != nil {
+		s.opt.BeforeBoot(ctx, *inst) // ex.: publicacao de conteudo pendente (spec §13.3); nunca impede o boot
+	}
 	prep, diag, err := s.prepare(ctx, *inst)
 	if err != nil {
 		inst.Status = StatusStopped

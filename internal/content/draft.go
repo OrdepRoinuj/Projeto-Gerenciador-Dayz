@@ -25,7 +25,16 @@ var ErrStaleDraft = errors.New("content: o rascunho mudou desde a leitura; recar
 type Service struct {
 	Cfg   *config.Config
 	Store *store.Store
+	Life  Lifecycle // supervisor (publicacao)
 	Now   func() time.Time
+	// OnEvent recebe acontecimentos para auditoria e alertas (conflito, recuperacao, publicacao no boot).
+	OnEvent func(id, action string, meta map[string]any)
+	// EnableGameplay grava enableCfgGameplayFile = 1 na publicacao (spec 13.2, Gameplay).
+	EnableGameplay func(ctx context.Context, id, by string) error
+	// Validator e o validador completo (fatia 3); a sintaxe XML/JSON e sempre conferida.
+	Validator func(ctx context.Context, id string) ([]Problem, error)
+
+	faultAfterSwap func(i int) error // testes: simula falha entre as trocas
 }
 
 func (s *Service) now() time.Time {
@@ -197,13 +206,14 @@ func (s *Service) Save(ctx context.Context, id, rel string, content []byte, expe
 			return err
 		}
 		var base *string
+		var baseContent []byte
 		switch {
 		case inDraft:
-			base = prev.BaseSha256 // o hash de quando a edicao comecou
+			base, baseContent = prev.BaseSha256, prev.BaseContent // o disco de quando a edicao comecou
 		case exists:
-			base = ptr(sha(disk))
+			base, baseContent = ptr(sha(disk)), gz(disk)
 		}
-		return q.UpsertDraftFile(ctx, dbq.UpsertDraftFileParams{InstanceID: id, RelPath: key, BaseSha256: base,
+		return q.UpsertDraftFile(ctx, dbq.UpsertDraftFileParams{InstanceID: id, RelPath: key, BaseSha256: base, BaseContent: baseContent,
 			NewContent: content, UpdatedBy: by, UpdatedAt: s.now().UnixMilli()})
 	})
 }

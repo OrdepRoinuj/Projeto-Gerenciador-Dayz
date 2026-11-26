@@ -50,12 +50,13 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 2)
+	require.Len(t, st, 3)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
 	assert.Equal(t, "00001_init.sql", st[0].Source)
 	assert.Equal(t, "00002_auth.sql", st[1].Source)
+	assert.Equal(t, "00003_content_base.sql", st[2].Source)
 }
 
 func TestPragmasApplyToEveryConnection(t *testing.T) {

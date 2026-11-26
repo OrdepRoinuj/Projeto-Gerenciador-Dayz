@@ -47,6 +47,24 @@ func (q *Queries) CountDraftFiles(ctx context.Context, instanceID string) (int64
 	return count, err
 }
 
+const deleteBatch = `-- name: DeleteBatch :exec
+DELETE FROM content_batches WHERE batch_id = ?
+`
+
+func (q *Queries) DeleteBatch(ctx context.Context, batchID string) error {
+	_, err := q.db.ExecContext(ctx, deleteBatch, batchID)
+	return err
+}
+
+const deleteBatchRevisions = `-- name: DeleteBatchRevisions :exec
+DELETE FROM content_revisions WHERE batch_id = ?
+`
+
+func (q *Queries) DeleteBatchRevisions(ctx context.Context, batchID string) error {
+	_, err := q.db.ExecContext(ctx, deleteBatchRevisions, batchID)
+	return err
+}
+
 const deleteDraft = `-- name: DeleteDraft :exec
 DELETE FROM content_drafts WHERE instance_id = ?
 `
@@ -87,6 +105,46 @@ func (q *Queries) EnsureDraft(ctx context.Context, arg EnsureDraftParams) error 
 	return err
 }
 
+const finishBatch = `-- name: FinishBatch :exec
+UPDATE content_batches SET status = ?, finished_at = ? WHERE batch_id = ?
+`
+
+type FinishBatchParams struct {
+	Status     string
+	FinishedAt *int64
+	BatchID    string
+}
+
+func (q *Queries) FinishBatch(ctx context.Context, arg FinishBatchParams) error {
+	_, err := q.db.ExecContext(ctx, finishBatch, arg.Status, arg.FinishedAt, arg.BatchID)
+	return err
+}
+
+const getBatch = `-- name: GetBatch :one
+SELECT batch_id, instance_id, status, "trigger", file_count, published_by, created_at, finished_at FROM content_batches WHERE batch_id = ? AND instance_id = ?
+`
+
+type GetBatchParams struct {
+	BatchID    string
+	InstanceID string
+}
+
+func (q *Queries) GetBatch(ctx context.Context, arg GetBatchParams) (ContentBatch, error) {
+	row := q.db.QueryRowContext(ctx, getBatch, arg.BatchID, arg.InstanceID)
+	var i ContentBatch
+	err := row.Scan(
+		&i.BatchID,
+		&i.InstanceID,
+		&i.Status,
+		&i.Trigger,
+		&i.FileCount,
+		&i.PublishedBy,
+		&i.CreatedAt,
+		&i.FinishedAt,
+	)
+	return i, err
+}
+
 const getDraft = `-- name: GetDraft :one
 SELECT instance_id, draft_rev, status, validation_json, enable_gameplay_file, updated_by, updated_at FROM content_drafts WHERE instance_id = ?
 `
@@ -107,7 +165,7 @@ func (q *Queries) GetDraft(ctx context.Context, instanceID string) (ContentDraft
 }
 
 const getDraftFile = `-- name: GetDraftFile :one
-SELECT instance_id, rel_path, base_sha256, new_content, updated_by, updated_at FROM content_draft_files WHERE instance_id = ? AND rel_path = ?
+SELECT instance_id, rel_path, base_sha256, new_content, updated_by, updated_at, base_content FROM content_draft_files WHERE instance_id = ? AND rel_path = ?
 `
 
 type GetDraftFileParams struct {
@@ -125,8 +183,246 @@ func (q *Queries) GetDraftFile(ctx context.Context, arg GetDraftFileParams) (Con
 		&i.NewContent,
 		&i.UpdatedBy,
 		&i.UpdatedAt,
+		&i.BaseContent,
 	)
 	return i, err
+}
+
+const getRevision2 = `-- name: GetRevision2 :one
+SELECT id, batch_id, instance_id, rel_path, content_encoding, previous_content, published_sha256, published_by, published_at FROM content_revisions WHERE id = ? AND instance_id = ?
+`
+
+type GetRevision2Params struct {
+	ID         string
+	InstanceID string
+}
+
+func (q *Queries) GetRevision2(ctx context.Context, arg GetRevision2Params) (ContentRevision, error) {
+	row := q.db.QueryRowContext(ctx, getRevision2, arg.ID, arg.InstanceID)
+	var i ContentRevision
+	err := row.Scan(
+		&i.ID,
+		&i.BatchID,
+		&i.InstanceID,
+		&i.RelPath,
+		&i.ContentEncoding,
+		&i.PreviousContent,
+		&i.PublishedSha256,
+		&i.PublishedBy,
+		&i.PublishedAt,
+	)
+	return i, err
+}
+
+const insertBatch = `-- name: InsertBatch :exec
+INSERT INTO content_batches (batch_id, instance_id, status, trigger, file_count, published_by, created_at)
+VALUES (?, ?, 'applying', ?, ?, ?, ?)
+`
+
+type InsertBatchParams struct {
+	BatchID     string
+	InstanceID  string
+	Trigger     string
+	FileCount   int64
+	PublishedBy string
+	CreatedAt   int64
+}
+
+func (q *Queries) InsertBatch(ctx context.Context, arg InsertBatchParams) error {
+	_, err := q.db.ExecContext(ctx, insertBatch,
+		arg.BatchID,
+		arg.InstanceID,
+		arg.Trigger,
+		arg.FileCount,
+		arg.PublishedBy,
+		arg.CreatedAt,
+	)
+	return err
+}
+
+const insertRevision2 = `-- name: InsertRevision2 :exec
+INSERT INTO content_revisions (id, batch_id, instance_id, rel_path, content_encoding, previous_content, published_sha256, published_by, published_at)
+VALUES (?, ?, ?, ?, 'gzip', ?, ?, ?, ?)
+`
+
+type InsertRevision2Params struct {
+	ID              string
+	BatchID         string
+	InstanceID      string
+	RelPath         string
+	PreviousContent []byte
+	PublishedSha256 *string
+	PublishedBy     string
+	PublishedAt     int64
+}
+
+func (q *Queries) InsertRevision2(ctx context.Context, arg InsertRevision2Params) error {
+	_, err := q.db.ExecContext(ctx, insertRevision2,
+		arg.ID,
+		arg.BatchID,
+		arg.InstanceID,
+		arg.RelPath,
+		arg.PreviousContent,
+		arg.PublishedSha256,
+		arg.PublishedBy,
+		arg.PublishedAt,
+	)
+	return err
+}
+
+const listAppliedBatchIDs = `-- name: ListAppliedBatchIDs :many
+SELECT batch_id FROM content_batches WHERE instance_id = ? AND status = 'applied' ORDER BY created_at DESC, batch_id DESC
+`
+
+func (q *Queries) ListAppliedBatchIDs(ctx context.Context, instanceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listAppliedBatchIDs, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var batch_id string
+		if err := rows.Scan(&batch_id); err != nil {
+			return nil, err
+		}
+		items = append(items, batch_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listApplyingBatches = `-- name: ListApplyingBatches :many
+SELECT batch_id, instance_id, status, "trigger", file_count, published_by, created_at, finished_at FROM content_batches WHERE status = 'applying' ORDER BY created_at
+`
+
+func (q *Queries) ListApplyingBatches(ctx context.Context) ([]ContentBatch, error) {
+	rows, err := q.db.QueryContext(ctx, listApplyingBatches)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContentBatch{}
+	for rows.Next() {
+		var i ContentBatch
+		if err := rows.Scan(
+			&i.BatchID,
+			&i.InstanceID,
+			&i.Status,
+			&i.Trigger,
+			&i.FileCount,
+			&i.PublishedBy,
+			&i.CreatedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBatchRevisions = `-- name: ListBatchRevisions :many
+SELECT id, batch_id, instance_id, rel_path, content_encoding, previous_content, published_sha256, published_by, published_at FROM content_revisions WHERE batch_id = ? ORDER BY rel_path
+`
+
+func (q *Queries) ListBatchRevisions(ctx context.Context, batchID string) ([]ContentRevision, error) {
+	rows, err := q.db.QueryContext(ctx, listBatchRevisions, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContentRevision{}
+	for rows.Next() {
+		var i ContentRevision
+		if err := rows.Scan(
+			&i.ID,
+			&i.BatchID,
+			&i.InstanceID,
+			&i.RelPath,
+			&i.ContentEncoding,
+			&i.PreviousContent,
+			&i.PublishedSha256,
+			&i.PublishedBy,
+			&i.PublishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContentHistory = `-- name: ListContentHistory :many
+SELECT r.id, r.batch_id, r.rel_path, r.published_sha256, r.published_by, r.published_at, b.status, b.trigger
+FROM content_revisions r JOIN content_batches b ON b.batch_id = r.batch_id
+WHERE r.instance_id = ?1 AND (CAST(?2 AS TEXT) = '' OR r.rel_path = CAST(?2 AS TEXT))
+ORDER BY r.published_at DESC, r.rel_path LIMIT 500
+`
+
+type ListContentHistoryParams struct {
+	InstanceID string
+	RelPath    string
+}
+
+type ListContentHistoryRow struct {
+	ID              string
+	BatchID         string
+	RelPath         string
+	PublishedSha256 *string
+	PublishedBy     string
+	PublishedAt     int64
+	Status          string
+	Trigger         string
+}
+
+func (q *Queries) ListContentHistory(ctx context.Context, arg ListContentHistoryParams) ([]ListContentHistoryRow, error) {
+	rows, err := q.db.QueryContext(ctx, listContentHistory, arg.InstanceID, arg.RelPath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListContentHistoryRow{}
+	for rows.Next() {
+		var i ListContentHistoryRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.BatchID,
+			&i.RelPath,
+			&i.PublishedSha256,
+			&i.PublishedBy,
+			&i.PublishedAt,
+			&i.Status,
+			&i.Trigger,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listDraftFiles = `-- name: ListDraftFiles :many
@@ -171,20 +467,118 @@ func (q *Queries) ListDraftFiles(ctx context.Context, instanceID string) ([]List
 	return items, nil
 }
 
+const listDraftFilesFull = `-- name: ListDraftFilesFull :many
+SELECT instance_id, rel_path, base_sha256, new_content, updated_by, updated_at, base_content FROM content_draft_files WHERE instance_id = ? ORDER BY rel_path
+`
+
+func (q *Queries) ListDraftFilesFull(ctx context.Context, instanceID string) ([]ContentDraftFile, error) {
+	rows, err := q.db.QueryContext(ctx, listDraftFilesFull, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContentDraftFile{}
+	for rows.Next() {
+		var i ContentDraftFile
+		if err := rows.Scan(
+			&i.InstanceID,
+			&i.RelPath,
+			&i.BaseSha256,
+			&i.NewContent,
+			&i.UpdatedBy,
+			&i.UpdatedAt,
+			&i.BaseContent,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOldRolledBack = `-- name: ListOldRolledBack :many
+SELECT batch_id FROM content_batches WHERE status = 'rolled_back' AND created_at < ?
+`
+
+func (q *Queries) ListOldRolledBack(ctx context.Context, createdAt int64) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listOldRolledBack, createdAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var batch_id string
+		if err := rows.Scan(&batch_id); err != nil {
+			return nil, err
+		}
+		items = append(items, batch_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const setDraftGameplay = `-- name: SetDraftGameplay :exec
+UPDATE content_drafts SET enable_gameplay_file = ? WHERE instance_id = ?
+`
+
+type SetDraftGameplayParams struct {
+	EnableGameplayFile int64
+	InstanceID         string
+}
+
+func (q *Queries) SetDraftGameplay(ctx context.Context, arg SetDraftGameplayParams) error {
+	_, err := q.db.ExecContext(ctx, setDraftGameplay, arg.EnableGameplayFile, arg.InstanceID)
+	return err
+}
+
+const setDraftStatus = `-- name: SetDraftStatus :exec
+UPDATE content_drafts SET status = ?, validation_json = ?, updated_at = ? WHERE instance_id = ?
+`
+
+type SetDraftStatusParams struct {
+	Status         string
+	ValidationJson *string
+	UpdatedAt      int64
+	InstanceID     string
+}
+
+func (q *Queries) SetDraftStatus(ctx context.Context, arg SetDraftStatusParams) error {
+	_, err := q.db.ExecContext(ctx, setDraftStatus,
+		arg.Status,
+		arg.ValidationJson,
+		arg.UpdatedAt,
+		arg.InstanceID,
+	)
+	return err
+}
+
 const upsertDraftFile = `-- name: UpsertDraftFile :exec
-INSERT INTO content_draft_files (instance_id, rel_path, base_sha256, new_content, updated_by, updated_at)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO content_draft_files (instance_id, rel_path, base_sha256, base_content, new_content, updated_by, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (instance_id, rel_path) DO UPDATE SET new_content = excluded.new_content,
     updated_by = excluded.updated_by, updated_at = excluded.updated_at
 `
 
 type UpsertDraftFileParams struct {
-	InstanceID string
-	RelPath    string
-	BaseSha256 *string
-	NewContent []byte
-	UpdatedBy  string
-	UpdatedAt  int64
+	InstanceID  string
+	RelPath     string
+	BaseSha256  *string
+	BaseContent []byte
+	NewContent  []byte
+	UpdatedBy   string
+	UpdatedAt   int64
 }
 
 // base_sha256 fica o da primeira gravacao: o hash do disco quando a edicao comecou.
@@ -193,6 +587,7 @@ func (q *Queries) UpsertDraftFile(ctx context.Context, arg UpsertDraftFileParams
 		arg.InstanceID,
 		arg.RelPath,
 		arg.BaseSha256,
+		arg.BaseContent,
 		arg.NewContent,
 		arg.UpdatedBy,
 		arg.UpdatedAt,

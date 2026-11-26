@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 )
@@ -122,6 +123,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		if json.Unmarshal(data, &e) == nil && e.Message != "" {
 			if e.ExitCode == 0 {
 				e.ExitCode = cli.ExitError
+			}
+			if len(e.Details) > 0 {
+				return cli.WithCode(e.ExitCode, &RemoteError{Msg: e.Message, Details: e.Details})
 			}
 			return cli.Codef(e.ExitCode, "%s", e.Message)
 		}
@@ -436,4 +440,48 @@ func (c *Client) where() string {
 		return "o pipe local (o daemon esta rodando?)"
 	}
 	return c.base
+}
+
+// RemoteError e um erro do daemon com dados extras (ex.: problemas de validacao, conflitos).
+type RemoteError struct {
+	Msg     string
+	Details json.RawMessage
+}
+
+func (e *RemoteError) Error() string { return e.Msg }
+
+// ---------- editor de conteudo [F3] ----------
+
+func (c *Client) ContentStatus(ctx context.Context, id string) (content.Status, error) {
+	var out content.Status
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/content", nil, &out)
+}
+
+func (c *Client) ContentValidate(ctx context.Context, id string) ([]content.Problem, error) {
+	var out []content.Problem
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/content/validate", nil, &out)
+}
+
+func (c *Client) ContentPublish(ctx context.Context, id string, restart bool) (content.PublishResult, error) {
+	var out content.PublishResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/publish", ContentPublish{Restart: restart}, &out)
+}
+
+func (c *Client) ContentDiff(ctx context.Context, id, rel string) (content.ThreeWay, error) {
+	var out content.ThreeWay
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/content/diff?path="+url.QueryEscape(rel), nil, &out)
+}
+
+func (c *Client) ContentHistory(ctx context.Context, id, rel string) ([]content.Revision, error) {
+	var out []content.Revision
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id+"/content/history?path="+url.QueryEscape(rel), nil, &out)
+}
+
+func (c *Client) ContentRevert(ctx context.Context, id string, req ContentRevert) (ContentReverted, error) {
+	var out ContentReverted
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/revert", req, &out)
+}
+
+func (c *Client) ContentDiscard(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/instances/"+id+"/content", nil, nil)
 }

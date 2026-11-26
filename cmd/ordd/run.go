@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/updates"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
@@ -50,6 +52,7 @@ type daemon struct {
 	set  *settings.Service
 	auth *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
 	al   *alerts.Service
+	cs   *content.Service
 	pipe string
 }
 
@@ -142,7 +145,10 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		al.Event(id, action, meta)
 	}
 	bk := &backup.Service{Cfg: cfg, Store: st, Log: log}
-	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot, OnEvent: onEvent})
+	cs := &content.Service{Cfg: cfg, Store: st, OnEvent: onEvent}
+	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot, OnEvent: onEvent,
+		BeforeBoot: cs.ApplyPending})
+	cs.Life = contentLife{sup: sup, st: st}
 	bk.Lock = sup
 	q := jobs.New(st, log)
 	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, Log: log.With("component", "steamcmd")}
@@ -151,7 +157,11 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
-	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe, al: al}
+	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe, al: al, cs: cs}
+	cs.EnableGameplay = func(ctx context.Context, id, by string) error {
+		_, err := d.set.Set(ctx, id, []string{"extra.enableCfgGameplayFile=1"}, "conteudo: cfggameplay.json publicado", by)
+		return err
+	}
 	if cfg.JWTSecret != "" {
 		d.auth = newAuth(cfg, st, box)
 	}
@@ -161,6 +171,10 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
 func (d *daemon) body(ctx context.Context) error {
 	d.log.Info("ordd iniciando", "version", version, "data_dir", d.cfg.DataDir, "db", d.cfg.DBPath, "env", d.cfg.Env)
+	// §13.3: lotes de conteudo interrompidos por uma queda sao resolvidos antes de qualquer start.
+	if err := d.cs.Recover(ctx); err != nil {
+		d.log.Error("recuperacao de publicacao de conteudo falhou", "err", err)
+	}
 	// §3.2.1: reconciliar antes de aceitar comandos.
 	if err := d.sup.Reconcile(ctx); err != nil {
 		return err
@@ -211,7 +225,7 @@ func (d *daemon) body(ctx context.Context) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st),
-		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: &content.Service{Cfg: d.cfg, Store: d.st}, ContentMaxMB: d.cfg.ContentMaxFileMB, Log: d.log, Version: version}
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, Log: d.log, Version: version}
 	// [F2] API HTTP: so com ORD_JWT_SECRET. Escuta em 127.0.0.1 por padrao (spec §3.4).
 	rdone := make(chan struct{})
 	if d.auth != nil {
@@ -303,4 +317,22 @@ func newService(load loader) *cobra.Command {
 
 func newAuth(cfg *config.Config, st *store.Store, box *secrets.Box) *auth.Service {
 	return &auth.Service{Store: st, Box: box, Secret: []byte(cfg.JWTSecret), AccessTTL: cfg.JWTAccessTTL, RefreshTTL: cfg.JWTRefreshTTL}
+}
+
+// contentLife adapta o supervisor ao que a publicacao de conteudo precisa.
+type contentLife struct {
+	sup *supervisor.Supervisor
+	st  *store.Store
+}
+
+func (c contentLife) WithStopped(ctx context.Context, id string, fn func(dbq.Instance) error) error {
+	return c.sup.WithStopped(ctx, id, fn)
+}
+
+func (c contentLife) RestartBefore(ctx context.Context, id, reason string, before func(context.Context) error) error {
+	var warn []int
+	if inst, err := c.st.R.GetInstance(ctx, id); err == nil {
+		_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
+	}
+	return c.sup.Restart(ctx, id, supervisor.RestartOptions{WarnMins: warn, Reason: reason, BeforeStart: before})
 }

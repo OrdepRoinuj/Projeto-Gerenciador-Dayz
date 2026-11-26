@@ -112,9 +112,18 @@ func (s *Service) Notify(m Message) {
 
 // Event adapta supervisor.Options.OnEvent.
 func (s *Service) Event(id, action string, meta map[string]any) {
-	if action == "instance.mem_restart" {
+	switch action {
+	case "instance.mem_restart":
 		s.Notify(Message{Title: "Restart por memória", Instance: id, Color: colorWarn,
 			Text: fmt.Sprintf("Uso de memória %v MB acima do limite de %v MB; restart seguro com avisos.", meta["private_mb"], meta["limit_mb"])})
+	case "content.publish_conflict":
+		s.Notify(Message{Title: "Conflito na publicação de conteúdo", Instance: id, Color: colorWarn,
+			Text: fmt.Sprintf("Arquivos alterados em disco depois que a edição começou: %v. O servidor seguiu com os arquivos do disco; resolva o rascunho no editor.", meta["paths"])})
+	case "content.publish_recovered":
+		s.Notify(Message{Title: "Publicação de conteúdo recuperada", Instance: id, Color: colorWarn,
+			Text: fmt.Sprintf("O daemon caiu no meio da publicação do lote %v; resultado da recuperação: %v.", meta["batch_id"], meta["result"])})
+	case "content.publish_failed":
+		s.Notify(Message{Title: "Publicação de conteúdo falhou", Instance: id, Color: colorBad, Text: fmt.Sprintf("%v", meta["error"])})
 	}
 }
 

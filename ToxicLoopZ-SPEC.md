@@ -1813,7 +1813,27 @@ O `db/messages.xml` é tratado só pelo `doctor` (§4.4), por conflitar com os r
   * `base_sha256` é o hash do disco na primeira gravação.
   * API: `GET|DELETE /v1/instances/{id}/content` e `GET|PUT|DELETE /v1/instances/{id}/content/file?path=`. Ler pede Viewer; editar e descartar pedem Admin. Tudo auditado.
   * Novas variáveis: `ORD_CONTENT_MAX_FILE_MB` (padrão 50) e `ORD_CONTENT_HISTORY_MAX` (padrão 50).
-* **Pendente para a fatia 2:** no Windows a chave do rascunho fica em minúsculas. A publicação vai precisar descobrir a grafia real do arquivo no disco para preservá-la na troca.
+* **Grafia dos nomes (resolvido na fatia 2):** no Windows a chave do rascunho fica em minúsculas. A publicação descobre a grafia real de cada segmento existente no disco (`Types.xml` continua `Types.xml`). Arquivos novos são criados com o nome em minúsculas, o que não muda nada para o DayZ no Windows, porque o NTFS não diferencia.
+
+### 13.7c Implementação (F3, fatia 2): publicação
+
+* **Fila e trava:** `POST /v1/instances/{id}/content/publish {"restart":bool}` roda como job `content_publish` da fila `instance` (`jobs.Track`). Com a instância parada, aplica sob a trava dela (`WithStopped`).
+* **Instância rodando:**
+  * Sem `restart`: o rascunho fica `pending_publish`, e o supervisor o aplica pelo gancho `BeforeBoot`, logo antes de gerar as configs de cada boot.
+  * Com `restart`: confere os conflitos antes de parar e aplica dentro do `BeforeStart` do restart, que usa os avisos da instância.
+* **Diário (§13.3, passo 4):**
+  1. A transação 1 grava `content_batches` (`applying`) e as `content_revisions` (`previous_content` com gzip e `published_sha256`).
+  2. Escreve todos os `.ord.tmp` com `fsync`.
+  3. Troca cada arquivo com `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)`. Remoções apagam o arquivo. Um erro no meio restaura os arquivos já trocados, e o lote vira `rolled_back`.
+  4. A transação 2 marca `applied` e apaga o rascunho. Se `enable_gameplay_file = 1`, grava `extra.enableCfgGameplayFile=1` por `config set`, com revisão.
+* **Recuperação (§13.3, passo 5):** `content.Recover` roda no boot do daemon antes da reconciliação. Ele conclui ou reverte cada lote em `applying` e apaga os `.ord.tmp` órfãos com `os.Root`, preso à pasta da missão.
+* **Conflito:**
+  * Manual: exit `6`, rascunho `conflict` e diff de três vias por `GET .../content/diff?path=`. A migração `00003_content_base.sql` guarda o conteúdo-base com gzip em `content_draft_files.base_content`.
+  * Boot automático ou restart: o rascunho vira `conflict`, sai o alerta `content.publish_conflict` (Discord) e o boot segue com o disco.
+* **Validação:** sem o validador completo (fatia 3), a publicação já recusa XML ou JSON malformado, com exit `9`, a linha do erro e os detalhes no JSON da resposta (`details`).
+* **Reversão e retenção:** `POST .../content/revert {"revision_id"|"batch_id"}` cria um rascunho com o conteúdo anterior; um arquivo que não existia vira remoção. A retenção remove lotes inteiros além de `ORD_CONTENT_HISTORY_MAX`, e os `rolled_back` depois de 7 dias.
+* **CLI:** `ord content status|validate|diff|publish [--restart]|discard --yes|history|revert (<rev> | --batch <id>)`. O diff unificado usa o algoritmo de Myers (`internal/content/diff`).
+* **Testes:** T-27, T-28 (manual, boot e restart sem downtime), T-31, T-32 (queda simulada entre a primeira e a segunda troca, e depois da última) e T-34, além da CLI de ponta a ponta.
 
 ### 13.7 CLI do Editor
 

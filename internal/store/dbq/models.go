@@ -78,12 +78,13 @@ type ContentDraft struct {
 }
 
 type ContentDraftFile struct {
-	InstanceID string
-	RelPath    string
-	BaseSha256 *string
-	NewContent []byte
-	UpdatedBy  string
-	UpdatedAt  int64
+	InstanceID  string
+	RelPath     string
+	BaseSha256  *string
+	NewContent  []byte
+	UpdatedBy   string
+	UpdatedAt   int64
+	BaseContent []byte
 }
 
 type ContentRevision struct {

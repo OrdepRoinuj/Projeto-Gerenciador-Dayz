@@ -22,6 +22,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli/ordcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
@@ -29,6 +30,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/testutil/fakesteamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
@@ -45,6 +47,18 @@ type harness struct {
 	pipe string
 	st   *store.Store
 	box  *secrets.Box
+	cs   *content.Service
+}
+
+// testLife adapta o supervisor real a content.Lifecycle (o daemon usa contentLife).
+type testLife struct{ sup *supervisor.Supervisor }
+
+func (l testLife) WithStopped(ctx context.Context, id string, fn func(dbq.Instance) error) error {
+	return l.sup.WithStopped(ctx, id, fn)
+}
+
+func (l testLife) RestartBefore(ctx context.Context, id, reason string, before func(context.Context) error) error {
+	return l.sup.Restart(ctx, id, supervisor.RestartOptions{Reason: reason, BeforeStart: before})
 }
 
 func newHarness(t *testing.T) *harness {
@@ -61,7 +75,7 @@ func newHarness(t *testing.T) *harness {
 	require.NoError(t, err)
 	key, _ := secrets.GenerateKey()
 	box, _ := secrets.NewBox(key)
-	cfg := &config.Config{InstancesDir: filepath.Join(dir, "instances"), DepotDir: filepath.Join(dir, "depot"), SteamUser: "dono_dayz", ShutdownTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
+	cfg := &config.Config{ContentMaxFileMB: 5, ContentHistoryMax: 50, InstancesDir: filepath.Join(dir, "instances"), DepotDir: filepath.Join(dir, "depot"), SteamUser: "dono_dayz", ShutdownTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
 		LivenessInterval: time.Hour, LivenessFailures: 2, CrashLoopMax: 3,
 		Ports: config.Ports{BaseGame: 2302, StrideGame: 100, BaseQuery: 27016, StrideQuery: 10, RConOffset: 8, MaxSlots: 5}}
 	q := jobs.New(st, nil)
@@ -102,10 +116,12 @@ func newHarness(t *testing.T) *harness {
 	sctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{}, 2)
 	go func() { q.Run(sctx); done <- struct{}{} }()
-	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Backups: bk, Settings: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm}, Audit: audit.New(st), Version: "teste"}
+	cs := &content.Service{Cfg: cfg, Store: st, Life: testLife{sup: sup}}
+	srv := &api.Server{Store: st, Sup: sup, Prov: prov, Jobs: q, Mods: mm, Backups: bk, Settings: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm}, Audit: audit.New(st),
+		Content: cs, ContentMaxMB: 5, Version: "teste"}
 	go func() { _ = srv.Serve(sctx, ln); done <- struct{}{} }()
 	t.Cleanup(func() { cancel(); <-done; <-done; sup.Close() })
-	return &harness{pipe: pipe, st: st, box: box}
+	return &harness{pipe: pipe, st: st, box: box, cs: cs}
 }
 
 // ord roda o comando com saida redirecionada (JSON, como num script).
@@ -453,4 +469,78 @@ func TestConfigHistoryLogsAndRCon(t *testing.T) {
 
 	_, errOut, code = h.ord(t, "", "rcon", "send", "cfg_1", "players")
 	assert.Equal(t, cli.ExitPrecondition, code, "instancia parada: %s", errOut)
+}
+
+func TestContentCommands(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	_, errOut, code := h.ord(t, "", "instance", "create", "ct_1", "--name", "C", "--map", "chernarusplus", "--wait")
+	require.Zero(t, code, errOut)
+	inst, _ := h.st.R.GetInstance(ctx, "ct_1")
+	mission := content.MissionDir(inst)
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "db"), 0o750))
+	orig := "<types>\n    <type name=\"AKM\">\n        <nominal>10</nominal>\n    </type>\n</types>\n"
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "types.xml"), []byte(orig), 0o640))
+
+	// a web grava no rascunho; aqui o teste usa o servico direto
+	edited := strings.Replace(orig, "<nominal>10</nominal>", "<nominal>25</nominal>", 1)
+	_, err := h.cs.Save(ctx, "ct_1", "db/types.xml", []byte(edited), 0, "dono")
+	require.NoError(t, err)
+
+	out, errOut, code := h.ord(t, "", "content", "status", "ct_1", "--json")
+	require.Zero(t, code, errOut)
+	assert.Contains(t, out, `"db/types.xml"`)
+	_, _, code = h.ord(t, "", "content", "validate", "ct_1")
+	assert.Zero(t, code)
+	out, _, code = h.ord(t, "", "content", "diff", "ct_1")
+	require.Zero(t, code)
+	var tws []content.ThreeWay
+	require.NoError(t, json.Unmarshal([]byte(out), &tws))
+	require.Len(t, tws, 1)
+	assert.Contains(t, tws[0].DiskToDraft, "-        <nominal>10</nominal>\n+        <nominal>25</nominal>")
+
+	out, errOut, code = h.ord(t, "", "content", "publish", "ct_1", "--json")
+	require.Zero(t, code, errOut)
+	var res content.PublishResult
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	require.NotEmpty(t, res.BatchID)
+	disk, _ := os.ReadFile(filepath.Join(mission, "db", "types.xml"))
+	assert.Equal(t, edited, string(disk))
+
+	out, _, code = h.ord(t, "", "content", "history", "ct_1", "--json")
+	require.Zero(t, code)
+	var hist []content.Revision
+	require.NoError(t, json.Unmarshal([]byte(out), &hist))
+	require.Len(t, hist, 1)
+
+	_, errOut, code = h.ord(t, "", "content", "revert", "ct_1", "--batch", res.BatchID)
+	require.Zero(t, code, errOut)
+	_, errOut, code = h.ord(t, "", "content", "publish", "ct_1")
+	require.Zero(t, code, errOut)
+	disk, _ = os.ReadFile(filepath.Join(mission, "db", "types.xml"))
+	assert.Equal(t, orig, string(disk), "revertido")
+
+	// erro de sintaxe: publish recusa com exit 9 e mostra a linha
+	st, _ := h.cs.Status(ctx, "ct_1")
+	_, err = h.cs.Save(ctx, "ct_1", "db/types.xml", []byte("<types>\n<type>\n</types>\n"), st.DraftRev, "dono")
+	require.NoError(t, err)
+	out, _, code = h.ord(t, "", "content", "publish", "ct_1")
+	assert.Equal(t, cli.ExitPrecondition, code)
+	var bad content.PublishResult
+	require.NoError(t, json.Unmarshal([]byte(out), &bad), "problemas no JSON")
+	require.Len(t, bad.Problems, 1)
+	assert.Equal(t, 3, bad.Problems[0].Line)
+	_, _, code = h.ord(t, "", "content", "discard", "ct_1")
+	assert.Equal(t, cli.ExitUsage, code, "discard sem --yes fora de TTY")
+	_, errOut, code = h.ord(t, "", "content", "discard", "ct_1", "--yes")
+	require.Zero(t, code, errOut)
+
+	rows, _ := h.st.R.ListAuditChain(ctx)
+	var actions []string
+	for _, r := range rows {
+		actions = append(actions, r.Action)
+	}
+	assert.Contains(t, actions, "content.publish")
+	assert.Contains(t, actions, "content.revert")
+	assert.Contains(t, actions, "content.discard")
 }
