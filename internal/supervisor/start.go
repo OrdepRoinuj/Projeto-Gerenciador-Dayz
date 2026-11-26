@@ -152,9 +152,12 @@ func (s *Supervisor) awaitReady(ctx context.Context, inst dbq.Instance, p *proc.
 		}
 		if !a2sOK {
 			qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_, err := a2s.Info(qctx, queryAddr)
+			info, err := a2s.Info(qctx, queryAddr)
 			cancel()
 			a2sOK = err == nil
+			if a2sOK {
+				s.setLive(inst.ID, info)
+			}
 			continue // o RCon sempre sobe depois do A2S (S-6)
 		}
 		dctx, cancel := context.WithTimeout(ctx, 3*time.Second)

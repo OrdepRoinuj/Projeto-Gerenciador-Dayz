@@ -123,3 +123,53 @@ func (q *Queries) ListDeletedInstanceIDs(ctx context.Context) ([]*string, error)
 	}
 	return items, nil
 }
+
+const listRecentAudit = `-- name: ListRecentAudit :many
+SELECT id, created_at, actor_type, actor_id, actor_ip, instance_id, action, result, metadata_json FROM audit_logs
+ORDER BY id DESC LIMIT ?
+`
+
+type ListRecentAuditRow struct {
+	ID           int64
+	CreatedAt    int64
+	ActorType    string
+	ActorID      string
+	ActorIp      string
+	InstanceID   *string
+	Action       string
+	Result       string
+	MetadataJson string
+}
+
+func (q *Queries) ListRecentAudit(ctx context.Context, limit int64) ([]ListRecentAuditRow, error) {
+	rows, err := q.db.QueryContext(ctx, listRecentAudit, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentAuditRow{}
+	for rows.Next() {
+		var i ListRecentAuditRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CreatedAt,
+			&i.ActorType,
+			&i.ActorID,
+			&i.ActorIp,
+			&i.InstanceID,
+			&i.Action,
+			&i.Result,
+			&i.MetadataJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

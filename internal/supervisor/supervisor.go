@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/a2s"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
@@ -72,6 +73,38 @@ type Supervisor struct {
 	mu       sync.Mutex
 	locks    map[string]*sync.Mutex
 	watchers map[string]*watcher
+	live     map[string]LiveInfo // ultimo A2S bem-sucedido de cada instancia vigiada
+}
+
+// LiveInfo e o ultimo A2S_INFO respondido pela instancia.
+type LiveInfo struct {
+	Players    int
+	MaxPlayers int
+	At         time.Time
+}
+
+// Live devolve o ultimo A2S da instancia, se ela esta vigiada e a leitura e recente.
+func (s *Supervisor) Live(id string) (LiveInfo, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.watchers[id] == nil {
+		return LiveInfo{}, false
+	}
+	li, ok := s.live[id]
+	if !ok || s.opt.Now().Sub(li.At) > 3*s.cfg.LivenessInterval+10*time.Second {
+		return LiveInfo{}, false
+	}
+	return li, true
+}
+
+func (s *Supervisor) setLive(id string, info *a2s.ServerInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if info == nil {
+		delete(s.live, id)
+		return
+	}
+	s.live[id] = LiveInfo{Players: info.Players, MaxPlayers: info.MaxPlayers, At: s.opt.Now()}
 }
 
 type watcher struct {
@@ -100,7 +133,7 @@ func New(o Options) *Supervisor {
 	return &Supervisor{
 		cfg: o.Config, st: o.Store, box: o.Box, log: o.Logger.With("component", "supervisor"), opt: o,
 		ctx: ctx, cancel: cancel,
-		locks: map[string]*sync.Mutex{}, watchers: map[string]*watcher{},
+		locks: map[string]*sync.Mutex{}, watchers: map[string]*watcher{}, live: map[string]LiveInfo{},
 	}
 }
 

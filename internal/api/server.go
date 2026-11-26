@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/robfig/cron/v3"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
@@ -49,6 +53,7 @@ type Server struct {
 	Version  string
 
 	CORSOrigins []string // ORD_CORS_ORIGINS (so desenvolvimento)
+	Web         fs.FS    // build do ord-web (web.Dist()); nil = sem interface web
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -72,6 +77,7 @@ func (s *Server) mux() *http.ServeMux {
 	mux.HandleFunc("POST /v1/instances/{id}/restart", s.restart)
 	mux.HandleFunc("POST /v1/instances/{id}/relink", s.relink)
 	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
+	mux.HandleFunc("GET /v1/audit", s.listAudit)
 	s.routesJobs(mux)
 	s.routesMods(mux)
 	s.routesBackups(mux)
@@ -157,7 +163,24 @@ func (s *Server) instanceView(ctx context.Context, id string) (Instance, error) 
 	if err != nil {
 		return Instance{}, err
 	}
-	return toInstance(inst, cfg, mods), nil
+	v := toInstance(inst, cfg, mods)
+	if ls, ok := s.Sup.(liveSource); ok {
+		if li, ok := ls.Live(id); ok {
+			v.Runtime.Live = &Live{Players: li.Players, MaxPlayers: li.MaxPlayers, At: li.At.UnixMilli()}
+		}
+	}
+	if inst.RestartCron != nil && *inst.RestartCron != "" && inst.Status == "running" {
+		if sched, err := cron.ParseStandard(*inst.RestartCron); err == nil {
+			next := sched.Next(time.Now()).UnixMilli()
+			v.Runtime.NextRestartAt = &next
+		}
+	}
+	return v, nil
+}
+
+// liveSource e o supervisor real (os fakes dos testes podem nao implementar).
+type liveSource interface {
+	Live(id string) (supervisor.LiveInfo, bool)
 }
 
 func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
@@ -296,6 +319,37 @@ func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
 	out := AuditVerify{Rows: n, OK: err == nil}
 	if err != nil {
 		out.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// AuditEvent e uma linha da auditoria (metadata_json nunca tem segredos).
+type AuditEvent struct {
+	ID         int64           `json:"id"`
+	CreatedAt  int64           `json:"created_at"`
+	ActorType  string          `json:"actor_type"`
+	ActorID    string          `json:"actor_id"`
+	ActorIP    string          `json:"actor_ip"`
+	InstanceID *string         `json:"instance_id"`
+	Action     string          `json:"action"`
+	Result     string          `json:"result"`
+	Metadata   json.RawMessage `json:"metadata"`
+}
+
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := s.Store.R.ListRecentAudit(r.Context(), int64(limit))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]AuditEvent, 0, len(rows))
+	for _, e := range rows {
+		out = append(out, AuditEvent{ID: e.ID, CreatedAt: e.CreatedAt, ActorType: e.ActorType, ActorID: e.ActorID, ActorIP: e.ActorIp,
+			InstanceID: e.InstanceID, Action: e.Action, Result: e.Result, Metadata: json.RawMessage(e.MetadataJson)})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

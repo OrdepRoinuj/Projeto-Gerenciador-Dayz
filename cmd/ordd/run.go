@@ -31,6 +31,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/updates"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/web"
 )
 
 // daemon junta o que o ordd run monta, para o modo console e o modo servico usarem o mesmo codigo.
@@ -186,7 +187,7 @@ func (d *daemon) body(ctx context.Context) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st),
-		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Log: d.log, Version: version}
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Log: d.log, Version: version}
 	// [F2] API HTTP: so com ORD_JWT_SECRET. Escuta em 127.0.0.1 por padrao (spec §3.4).
 	rdone := make(chan struct{})
 	if d.auth != nil {

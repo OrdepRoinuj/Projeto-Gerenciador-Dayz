@@ -1,0 +1,41 @@
+export const statusLabel: Record<string, string> = {
+  stopped: "parada",
+  starting: "iniciando",
+  running: "rodando",
+  stopping: "parando",
+  updating: "atualizando",
+  crashed: "caiu",
+  crash_loop: "crash loop",
+  frozen: "travada",
+};
+
+export type Tone = "ok" | "warn" | "bad" | "idle";
+
+export function statusTone(s: string): Tone {
+  if (s === "running") return "ok";
+  if (s === "crashed" || s === "crash_loop" || s === "frozen") return "bad";
+  if (s === "stopped") return "idle";
+  return "warn";
+}
+
+/** Duracao curta: "4h 47m", "12m", "45s". */
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m`;
+  return `${s}s`;
+}
+
+/** Contagem regressiva "01:12:40". */
+export function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(Math.floor(s / 3600))}:${p(Math.floor((s % 3600) / 60))}:${p(s % 60)}`;
+}
+
+export function hhmm(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}

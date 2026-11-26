@@ -12,3 +12,7 @@ SELECT * FROM audit_logs ORDER BY id;
 -- name: ListDeletedInstanceIDs :many
 SELECT DISTINCT instance_id FROM audit_logs
 WHERE action = 'instance.delete' AND result = 'success' AND instance_id IS NOT NULL;
+
+-- name: ListRecentAudit :many
+SELECT id, created_at, actor_type, actor_id, actor_ip, instance_id, action, result, metadata_json FROM audit_logs
+ORDER BY id DESC LIMIT ?;

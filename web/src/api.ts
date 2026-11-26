@@ -1,0 +1,200 @@
+// Cliente da API do ordd. O access token fica so em memoria; o refresh token vive no cookie
+// HttpOnly (Path=/api/auth), que o JavaScript nao le (spec §3.4).
+
+export class ApiError extends Error {
+  status: number;
+  exitCode: number;
+  constructor(status: number, message: string, exitCode: number) {
+    super(message);
+    this.status = status;
+    this.exitCode = exitCode;
+  }
+  /** A acao pede o codigo TOTP (cabecalho X-Ord-OTP). */
+  get needsOTP(): boolean {
+    return this.status === 403 && this.message.includes("TOTP");
+  }
+}
+
+export interface Session {
+  access_token: string;
+  expires_at: string;
+  user_id: string;
+  username: string;
+}
+
+export type RoleName = "none" | "viewer" | "moderator" | "admin" | "owner";
+
+export interface Me {
+  kind: "user" | "api_key" | "local";
+  id: string;
+  name: string;
+  has_totp: boolean;
+  global_role: RoleName;
+  max_role: RoleName;
+  instance_roles: Record<string, RoleName>;
+}
+
+export interface Live {
+  players: number;
+  max_players: number;
+  at: number;
+}
+
+export interface Mod {
+  workshop_id: string;
+  name: string;
+  type: "mod" | "servermod";
+  enabled: boolean;
+  active_version: string | null;
+  latest_version: string | null;
+  sync_status: string;
+}
+
+export interface Instance {
+  id: string;
+  name: string;
+  runtime: {
+    status: string;
+    desired_state: string;
+    restart_paused: boolean;
+    crash_count: number;
+    config_pending_restart: boolean;
+    last_boot_failure: { code?: string; message?: string } | null;
+    pid: number | null;
+    pid_started_at: number | null;
+    last_ready_ms: number | null;
+    server_branch: string;
+    server_build_id: string | null;
+    live: Live | null;
+    next_restart_at: number | null;
+  };
+  network: { port_slot: number; game_port: number; query_port: number; rcon_port: number; rcon_bind_ip: string };
+  server_cfg: { hostname: string; max_players: number };
+  resources: { cpu_count: number; limit_fps: number };
+  mods: Mod[];
+}
+
+export interface Job {
+  id: string;
+  queue: string;
+  instance_id: string | null;
+  type: string;
+  status: string;
+  progress_pct: number | null;
+  error: string | null;
+  requested_by: string;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export interface AuditEvent {
+  id: number;
+  created_at: number;
+  actor_type: string;
+  actor_id: string;
+  instance_id: string | null;
+  action: string;
+  result: "success" | "failure" | "denied";
+  metadata: Record<string, unknown>;
+}
+
+let accessToken: string | null = null;
+let refreshing: Promise<boolean> | null = null;
+
+export function setAccessToken(t: string | null) {
+  accessToken = t;
+}
+
+async function parseError(resp: Response): Promise<ApiError> {
+  let message = resp.statusText;
+  let exitCode = 1;
+  try {
+    const body = await resp.json();
+    if (body?.error) message = body.error;
+    if (typeof body?.exit_code === "number") exitCode = body.exit_code;
+  } catch {
+    /* corpo sem JSON */
+  }
+  return new ApiError(resp.status, message, exitCode);
+}
+
+/** Troca o refresh token (cookie) por um access token novo. Chamadas simultaneas compartilham a troca. */
+export function refresh(): Promise<boolean> {
+  if (!refreshing) {
+    refreshing = (async () => {
+      try {
+        const resp = await fetch("/api/auth/refresh", { method: "POST", credentials: "same-origin" });
+        if (!resp.ok) {
+          accessToken = null;
+          return false;
+        }
+        const s: Session = await resp.json();
+        accessToken = s.access_token;
+        return true;
+      } catch {
+        return false;
+      } finally {
+        refreshing = null;
+      }
+    })();
+  }
+  return refreshing;
+}
+
+export interface CallOptions {
+  method?: string;
+  body?: unknown;
+  otp?: string;
+}
+
+/** Chama a API com o Bearer atual; num 401 tenta um refresh e repete uma vez. */
+export async function api<T>(path: string, opt: CallOptions = {}): Promise<T> {
+  const send = () => {
+    const headers: Record<string, string> = {};
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    if (opt.body !== undefined) headers["Content-Type"] = "application/json";
+    if (opt.otp) headers["X-Ord-OTP"] = opt.otp;
+    return fetch(path, {
+      method: opt.method ?? "GET",
+      headers,
+      body: opt.body === undefined ? undefined : JSON.stringify(opt.body),
+      credentials: "same-origin",
+    });
+  };
+  let resp = await send();
+  if (resp.status === 401 && (await refresh())) {
+    resp = await send();
+  }
+  if (!resp.ok) {
+    if (resp.status === 401) onUnauthenticated?.();
+    throw await parseError(resp);
+  }
+  if (resp.status === 204) return undefined as T;
+  return (await resp.json()) as T;
+}
+
+let onUnauthenticated: (() => void) | null = null;
+
+/** Registra o que fazer quando a sessao acabou de vez (volta para o login). */
+export function setUnauthenticatedHandler(fn: (() => void) | null) {
+  onUnauthenticated = fn;
+}
+
+export async function login(username: string, password: string): Promise<Session> {
+  const resp = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const s: Session = await resp.json();
+  accessToken = s.access_token;
+  return s;
+}
+
+export async function logout(): Promise<void> {
+  accessToken = null;
+  await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+}

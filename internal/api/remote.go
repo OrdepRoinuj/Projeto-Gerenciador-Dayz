@@ -30,6 +30,7 @@ func (s *Server) RemoteHandler() http.Handler {
 	root.Handle("POST /api/auth/password", s.authenticated(http.HandlerFunc(s.changeOwnPassword)))
 	root.Handle("POST /api/auth/totp", s.authenticated(http.HandlerFunc(s.enrollOwnTOTP)))
 	root.Handle("/v1/", s.guard(inner))
+	root.Handle("/", s.spa())
 	return s.secure(root)
 }
 

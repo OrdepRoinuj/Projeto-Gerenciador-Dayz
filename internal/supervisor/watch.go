@@ -90,7 +90,8 @@ func (s *Supervisor) probeA2S(ctx context.Context, id string) bool {
 	}
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_, err = a2s.Info(qctx, fmt.Sprintf("127.0.0.1:%d", inst.QueryPort))
+	info, err := a2s.Info(qctx, fmt.Sprintf("127.0.0.1:%d", inst.QueryPort))
+	s.setLive(id, info)
 	return err == nil
 }
 

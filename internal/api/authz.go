@@ -44,6 +44,7 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/stop":                  inst(auth.RoleModerator), // --force pede MFA no handler
 	"POST /v1/instances/{id}/restart":               inst(auth.RoleModerator),
 	"POST /v1/instances/{id}/relink":                inst(auth.RoleAdmin),
+	"GET /v1/audit":                                 global(auth.RoleAdmin),
 	"GET /v1/audit/verify":                          global(auth.RoleAdmin),
 	"POST /v1/instances":                            global(auth.RoleOwner),
 	"POST /v1/instances/{id}/deploy":                inst(auth.RoleAdmin),

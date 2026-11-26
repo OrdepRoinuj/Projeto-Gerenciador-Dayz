@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/pquerna/otp/totp"
@@ -223,4 +224,51 @@ func TestRemoteRBACAndMFA(t *testing.T) {
 		}
 	}
 	assert.GreaterOrEqual(t, denied, 5, "acessos negados ficam na auditoria")
+}
+
+func TestSPA(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	web := fstest.MapFS{
+		"index.html":           {Data: []byte("<!doctype html><div id=root></div>")},
+		"assets/app-abc123.js": {Data: []byte("console.log(1)")},
+		"logo.svg":             {Data: []byte("<svg/>")},
+	}
+	srv := &api.Server{Store: st, Web: web, Version: "teste"}
+	hs := httptest.NewServer(srv.RemoteHandler())
+	t.Cleanup(hs.Close)
+	get := func(path string) (*http.Response, string) {
+		resp, err := http.Get(hs.URL + path)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+	resp, body := get("/ops/instances/chernarus_1")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, "id=root", "rota do app devolve o index.html")
+	assert.Contains(t, resp.Header.Get("Content-Security-Policy"), "default-src 'self'")
+	assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"))
+	assert.Equal(t, "DENY", resp.Header.Get("X-Frame-Options"))
+
+	resp, _ = get("/assets/app-abc123.js")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, resp.Header.Get("Cache-Control"), "immutable")
+
+	resp, _ = get("/assets/nao-existe.js")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "arquivo inexistente nao vira index.html")
+	resp, _ = get("/api/qualquer")
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	resp, _ = get("/v1/instances")
+	assert.NotEqual(t, http.StatusOK, resp.StatusCode, "/v1 nao cai na SPA e continua exigindo autenticacao")
+
+	empty := &api.Server{Store: st, Web: fstest.MapFS{".gitkeep": {}}}
+	hs2 := httptest.NewServer(empty.RemoteHandler())
+	t.Cleanup(hs2.Close)
+	r2, err := http.Get(hs2.URL + "/")
+	require.NoError(t, err)
+	_ = r2.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, r2.StatusCode, "sem build: mensagem clara")
 }

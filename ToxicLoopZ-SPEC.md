@@ -84,7 +84,7 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 
 ### 2.4 Bibliotecas, Layout e Skills de Desenvolvimento
 
-**Princípio:** preferir a biblioteca padrão do Go. Dependências externas só entram quando resolvem um problema que a stdlib não cobre bem. A lista abaixo é **fechada para o backend e a CLI em Go**: adicionar uma dependência Go fora dela exige atualizar esta seção primeiro. As bibliotecas do frontend `web/` (roteador, tabelas virtualizadas para arquivos `types.xml` grandes, canvas/zoom de mapa da F3) serão fechadas em uma atualização desta seção antes do início da **F2**.
+**Princípio:** preferir a biblioteca padrão do Go. Dependências externas só entram quando resolvem um problema que a stdlib não cobre bem. A lista abaixo é **fechada para o backend e a CLI em Go**: adicionar uma dependência Go fora dela exige atualizar esta seção primeiro. As bibliotecas do frontend `web/` estão na tabela "Dependências do frontend", abaixo. Canvas e zoom de mapa da F3 serão decididos antes da F3.
 
 #### Dependências Go aprovadas
 
@@ -108,6 +108,19 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 | JWT | `github.com/golang-jwt/jwt/v5` | F2 | Só HMAC-SHA256; algoritmo fixado na validação. |
 | TOTP | `github.com/pquerna/otp` | F2 | MFA. |
 | Testes | `github.com/stretchr/testify`, `go.uber.org/goleak` | F1 | `goleak` é obrigatório nos pacotes com goroutines (fila, supervisor, tail). |
+
+#### Dependências do frontend (`web/`, decididas em 2026-11-26)
+
+| Finalidade | Biblioteca | Fase | Observações |
+| :--- | :--- | :--- | :--- |
+| UI | `react`, `react-dom` + TypeScript (`strict`) | F2 | Componentes funcionais. |
+| Build e servidor de desenvolvimento | `vite` + `@vitejs/plugin-react` | F2 | O build vai para `web/dist/` e é embarcado no `ordd` (`go:embed`). Em desenvolvimento, o Vite (`localhost:5173`) faz proxy de `/api` e `/v1` para o `ordd`. |
+| Rotas | `react-router` | F2 | Rotas da §12.4. |
+| Dados da API | `@tanstack/react-query` | F2 | Cache, revalidação e *polling*. O access token fica só em memória; o refresh fica no cookie `HttpOnly`. |
+| Tabelas grandes | `@tanstack/react-virtual` | F3 | Lista de `types.xml` com milhares de itens. |
+| Fontes | `@fontsource/chakra-petch`, `@fontsource/inter`, `@fontsource/jetbrains-mono` | F2 | Servidas pelo próprio `ordd`. Nenhuma requisição a CDN, o que permite a CSP `default-src 'self'`. |
+| Testes | `vitest`, `@testing-library/react`, `jsdom` | F2 | Testes de componentes e da lógica do menu. |
+| Estilo | CSS próprio, com variáveis seguindo o protótipo | F2 | Sem biblioteca de componentes nem framework de CSS. |
 
 #### Implementações próprias (sem biblioteca)
 
@@ -1602,6 +1615,28 @@ Comportamento:
 * Rotas estáveis para links diretos: `/ops/overview`, `/ops/instances/:slug`, `/ops/mods`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/events`, ..., `/content/:slug/publish`.
 * A preferência de interface (última instância usada no Editor) fica no `localStorage` do navegador; nada de autorização depende dela.
 * Abaixo de 768 px a coluna lateral vira uma barra superior com a identidade e o botão do menu; tabelas largas rolam na horizontal.
+
+### 12.5 Implementação (F2, fatia 2)
+
+* **Build:** `web/` (Vite + React + TypeScript) gera `web/dist/`, embarcado no `ordd` pelo pacote Go `web` (`go:embed all:dist`). Para gerar o pacote: rode `npm ci && npm run build` em `web/` e depois `go build ./cmd/ordd`.
+  * Sem o build, só existe `dist/.gitkeep` e a raiz responde 503 com essa instrução. A API continua funcionando.
+  * Em desenvolvimento, `npm run dev` em `web/` faz proxy de `/api` e `/v1` para o `ordd` (`ORD_DEV_API`, padrão `http://127.0.0.1:8740`).
+* **Servido pela API HTTP:**
+  * Rotas do app (`/ops/...`, `/login`) devolvem o `index.html` sem cache, com CSP `default-src 'self'` (só `style-src` aceita `'unsafe-inline'`) e `frame-ancestors 'none'`.
+  * `/assets/*` (nomes com hash) vai com cache de um ano.
+  * Arquivo inexistente responde 404 e não vira `index.html`.
+  * As fontes são só o subconjunto latino, empacotado, sem CDN. O build todo tem cerca de 650 KB.
+* **Sessão:** o access token fica só em memória. Ao abrir a página, o app tenta `POST /api/auth/refresh` pelo cookie. Num 401, o cliente faz um refresh e repete a chamada uma vez; se falhar de novo, volta para o login guardando o link direto.
+* **Menu:** cada tela tem papel mínimo e escopo (`any` = papel em qualquer instância; `global`):
+  * RCon e Jogadores: Moderator;
+  * Auditoria: Admin global;
+  * Configurações: Owner.
+  * A área Editor de Conteúdo fica oculta até a F3.
+* **Dados novos da API para a Visão geral:**
+  * `runtime.live`: último A2S lido pelo supervisor (readiness e liveness), com jogadores, máximo e horário. Fica `null` com a instância parada ou se a leitura passou de 3 intervalos de liveness.
+  * `runtime.next_restart_at`: próximo disparo do `restart_cron`, com a instância rodando.
+  * `GET /v1/audit?limit=N`: Admin global.
+* **Telas desta fatia:** login, layout com menu e Visão geral. As outras telas mostram um aviso até as próximas fatias.
 
 ---
 

@@ -37,6 +37,15 @@ type Runtime struct {
 	ServerAppID          int64           `json:"server_app_id"`
 	ServerBranch         string          `json:"server_branch"`
 	ServerBuildID        *string         `json:"server_build_id"`
+	Live                 *Live           `json:"live"`            // ultimo A2S (null se parada ou sem leitura recente)
+	NextRestartAt        *int64          `json:"next_restart_at"` // proximo disparo do restart_cron (ms), se houver
+}
+
+// Live e o ultimo A2S_INFO da instancia.
+type Live struct {
+	Players    int   `json:"players"`
+	MaxPlayers int   `json:"max_players"`
+	At         int64 `json:"at"`
 }
 
 type Paths struct {

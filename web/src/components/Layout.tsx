@@ -1,0 +1,88 @@
+import { useRef, useState } from "react";
+import { NavLink, Outlet, useLocation } from "react-router";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../api";
+import { useAuth } from "../auth";
+import { locate, visibleAreas } from "../nav";
+import { Icon } from "./Icon";
+import { MenuOverlay } from "./MenuOverlay";
+import logo from "../assets/logo-die.jpg";
+
+export function Layout() {
+  const { me, logout } = useAuth();
+  const location = useLocation();
+  const [open, setOpen] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const areas = visibleAreas(me);
+  const { area } = locate(location.pathname);
+  const current = areas.find((a) => a.id === area.id) ?? areas[0];
+  const health = useQuery({
+    queryKey: ["health"],
+    queryFn: () => api<{ version: string }>("/v1/health"),
+    refetchInterval: 15_000,
+  });
+
+  const close = () => {
+    setOpen(false);
+    menuButton.current?.focus(); // devolve o foco ao botao (spec §12.2)
+  };
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <img src={logo} alt="Logo do DIE" width={150} height={150} />
+          <div className="brand-name">
+            TOXICLOOP<span>Z</span>
+          </div>
+          <div className="brand-sub">DIE · DIVISÃO ADM</div>
+        </div>
+
+        <button
+          ref={menuButton}
+          type="button"
+          className="area-btn"
+          aria-expanded={open}
+          aria-controls="menu-principal"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <Icon name="menu" size={22} color="var(--red)" />
+          <span className="area-text">
+            <span className="area-kicker">ÁREA</span>
+            <span className="area-name">{current?.label.toUpperCase()}</span>
+          </span>
+          <Icon name="chevron" size={16} color="var(--muted)" />
+        </button>
+
+        <nav className="side-nav" aria-label="Navegação principal">
+          {current?.screens.map((s) => (
+            <NavLink key={s.id} to={s.path}>
+              <Icon name={s.icon} />
+              {s.label}
+            </NavLink>
+          ))}
+        </nav>
+
+        <div className="side-footer">
+          <div className="daemon">
+            <span className={health.isSuccess ? "dot ok" : "dot bad"} />
+            <strong>{health.isSuccess ? "ordd online" : "ordd sem resposta"}</strong>
+          </div>
+          <div className="mono small">{health.data ? `${/^\d/.test(health.data.version) ? "v" : ""}${health.data.version} · API HTTP` : "—"}</div>
+          <div className="user-row">
+            <span className="mono small">{me?.name}</span>
+            <button type="button" className="link-btn" onClick={() => void logout()}>
+              <Icon name="logout" size={14} /> Sair
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {open && <MenuOverlay id="menu-principal" areas={areas} currentArea={current?.id ?? "ops"} onClose={close} />}
+
+      <main className="content">
+        <Outlet />
+      </main>
+    </div>
+  );
+}
