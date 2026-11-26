@@ -46,6 +46,7 @@ type Server struct {
 	Prov     Provisioning // opcional nos testes
 	Jobs     JobControl
 	Mods     ModControl
+	Updates  UpdateControl // opcional nos testes (mod check / sync)
 	Backups  BackupControl
 	Settings SettingsControl
 	Audit    *audit.Logger
@@ -289,12 +290,17 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err := s.Sup.Stop(s.opCtx(), id, supervisor.StopOptions{Force: req.Force, WarnMins: req.WarnMins, Reason: req.Reason})
+	if req.ForceAfterSec < 0 {
+		writeErr(w, cli.Codef(cli.ExitUsage, "force_after_sec negativo"))
+		return
+	}
+	err := s.Sup.Stop(s.opCtx(), id, supervisor.StopOptions{Force: req.Force, WarnMins: req.WarnMins, Reason: req.Reason,
+		ForceAfter: time.Duration(req.ForceAfterSec) * time.Second})
 	action := "instance.stop"
 	if req.Force {
 		action = "instance.force_kill"
 	}
-	s.record(r, id, action, err, map[string]any{"force": req.Force})
+	s.record(r, id, action, err, map[string]any{"force": req.Force, "force_after_sec": req.ForceAfterSec})
 	s.respondInstance(w, r, id, err)
 }
 

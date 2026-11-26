@@ -55,6 +55,9 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/mods":                  inst(auth.RoleAdmin),
 	"DELETE /v1/instances/{id}/mods/{mod}":          inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/mods/reorder":          inst(auth.RoleAdmin),
+	"POST /v1/mods/check":                           global(auth.RoleAdmin), // consulta o Workshop sem baixar
+	"POST /v1/instances/{id}/mods/check":            inst(auth.RoleModerator),
+	"POST /v1/instances/{id}/mods/sync":             inst(auth.RoleAdmin), // baixa e reinicia
 	"POST /v1/instances/{id}/mods/{mod}/pin":        inst(auth.RoleAdmin),
 	"DELETE /v1/instances/{id}/mods/{mod}/pin":      inst(auth.RoleAdmin),
 	"GET /v1/mods/{mod}/versions":                   anyRole,

@@ -164,7 +164,7 @@ func (s *Supervisor) resumeStop(id string, p *proc.Process) {
 		defer func() { _ = client.Close() }()
 		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.ShutdownTimeout+30*time.Second)
 		defer cancel()
-		if err := s.shutdownAndWait(ctx, &inst, nil, p, client); err != nil {
+		if err := s.shutdownAndWait(ctx, &inst, nil, p, client, 0); err != nil {
 			s.log.Warn("parada retomada terminou com erro", "instance", id, "err", err)
 		}
 	}()

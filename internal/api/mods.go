@@ -9,6 +9,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/updates"
 )
 
 // ModControl e o que a API usa do gerenciador de mods.
@@ -24,6 +25,17 @@ type ModControl interface {
 	DepotStatus(ctx context.Context) ([]mods.VersionInfo, error)
 	GC(ctx context.Context, dryRun bool) ([]mods.VersionInfo, error)
 	Collection(ctx context.Context, ref string) ([]mods.CollectionItem, bool, error)
+}
+
+// UpdateControl e o que a API usa do servico de updates (ord mod check / sync, spec §6.3).
+type UpdateControl interface {
+	Check(ctx context.Context, slug string) ([]updates.ModCheck, error)
+	Sync(ctx context.Context, id string, immediate bool, by string) (updates.SyncResult, error)
+}
+
+// SyncRequest e o corpo de POST /v1/instances/{id}/mods/sync.
+type SyncRequest struct {
+	Immediate bool `json:"immediate"`
 }
 
 // ModVersion e uma versao publicada no deposito.
@@ -81,6 +93,49 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/depot", s.depotStatus)
 	mux.HandleFunc("GET /v1/workshop/{ref}/collection", s.collection)
 	mux.HandleFunc("POST /v1/depot/gc", s.depotGC)
+	mux.HandleFunc("POST /v1/mods/check", s.modCheck)
+	mux.HandleFunc("POST /v1/instances/{id}/mods/check", s.modCheck)
+	mux.HandleFunc("POST /v1/instances/{id}/mods/sync", s.modSync)
+}
+
+func (s *Server) updatesOrErr(w http.ResponseWriter) bool {
+	if s.Updates == nil {
+		writeErr(w, cli.Codef(cli.ExitError, "servico de updates indisponivel"))
+		return false
+	}
+	return true
+}
+
+// modCheck consulta a Steam Web API sem baixar: todos os mods em uso ou os de uma instancia.
+func (s *Server) modCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.updatesOrErr(w) {
+		return
+	}
+	out, err := s.Updates.Check(s.opCtx(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// modSync baixa as versoes novas da instancia e aplica com restart seguro.
+func (s *Server) modSync(w http.ResponseWriter, r *http.Request) {
+	if !s.updatesOrErr(w) {
+		return
+	}
+	id := r.PathValue("id")
+	var req SyncRequest
+	if r.ContentLength != 0 && !decode(w, r, &req) {
+		return
+	}
+	res, err := s.Updates.Sync(s.opCtx(), id, req.Immediate, actorOf(r))
+	s.record(r, id, "mod.sync", err, map[string]any{"immediate": req.Immediate, "downloads": len(res.Downloads), "apply": res.Apply})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {

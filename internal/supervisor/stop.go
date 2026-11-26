@@ -24,11 +24,18 @@ type StopOptions struct {
 	WarnMins []int
 	// Reason aparece nos avisos e nos logs.
 	Reason string
+	// ForceAfter estende a espera depois do #shutdown antes de encerrar a forca (spec §5.6
+	// --force-after). Zero usa ORD_SHUTDOWN_TIMEOUT_SEC; menor que ele e recusado (exit 2).
+	ForceAfter time.Duration
 }
 
 // Stop faz a parada graciosa: avisos (say -1), #lock, #shutdown e espera ate ORD_SHUTDOWN_TIMEOUT_SEC.
 // Sem RCon e sem Force, recusa (exit 9) e deixa a instancia rodando.
 func (s *Supervisor) Stop(ctx context.Context, id string, opt StopOptions) error {
+	if opt.ForceAfter != 0 && opt.ForceAfter < s.cfg.ShutdownTimeout {
+		return cli.Codef(cli.ExitUsage, "--force-after %s e menor que ORD_SHUTDOWN_TIMEOUT_SEC (%s): o servidor precisa desse tempo para salvar",
+			opt.ForceAfter, s.cfg.ShutdownTimeout)
+	}
 	unlock := s.lock(id)
 	defer unlock()
 	inst, err := s.load(ctx, id)
@@ -140,7 +147,7 @@ func (s *Supervisor) stopLocked(ctx context.Context, inst *dbq.Instance, opt Sto
 	if err := s.save(ctx, inst); err != nil {
 		return err
 	}
-	err = s.shutdownAndWait(ctx, inst, w, p, client)
+	err = s.shutdownAndWait(ctx, inst, w, p, client, opt.ForceAfter)
 	if inst.DesiredState != desired {
 		inst.DesiredState = desired
 		s.saveBG(inst)
@@ -212,7 +219,12 @@ func (s *Supervisor) warn(ctx context.Context, inst dbq.Instance, client *rcon.C
 
 // shutdownAndWait envia #lock e #shutdown e espera o processo sair; esgotado o prazo, mata
 // (permitido porque o servidor aceitou o #shutdown) e devolve exit 8.
-func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w *watcher, p *proc.Process, client *rcon.Client) error {
+// shutdownAndWait manda #lock e #shutdown e espera o processo sair; depois de wait (0 = o
+// ORD_SHUTDOWN_TIMEOUT_SEC) encerra a forca.
+func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w *watcher, p *proc.Process, client *rcon.Client, wait time.Duration) error {
+	if wait < s.cfg.ShutdownTimeout {
+		wait = s.cfg.ShutdownTimeout
+	}
 	if _, err := client.Command(ctx, "#lock"); err != nil {
 		s.log.Warn("#lock sem resposta", "instance", inst.ID, "err", err)
 	}
@@ -220,7 +232,7 @@ func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w 
 	if _, err := client.Command(ctx, "#shutdown"); err != nil && !errors.Is(err, rcon.ErrTimeout) {
 		s.log.Warn("#shutdown com erro", "instance", inst.ID, "err", err)
 	}
-	wctx, cancel := context.WithTimeout(ctx, s.cfg.ShutdownTimeout)
+	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	_, err := p.Wait(wctx)
 	switch {
@@ -233,10 +245,10 @@ func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w 
 		return ctx.Err()
 	default:
 		s.log.Error("ALERTA anomalous_shutdown: o servidor nao encerrou apos o #shutdown; encerrando a forca",
-			"alert", "anomalous_shutdown", "instance", inst.ID, "timeout", s.cfg.ShutdownTimeout)
+			"alert", "anomalous_shutdown", "instance", inst.ID, "timeout", wait)
 		s.killAndWait(p)
 		s.markStopped(inst, w)
-		return cli.Codef(cli.ExitShutdownTimeout, "instancia %s nao encerrou em %s apos o #shutdown e foi encerrada a forca", inst.ID, s.cfg.ShutdownTimeout)
+		return cli.Codef(cli.ExitShutdownTimeout, "instancia %s nao encerrou em %s apos o #shutdown e foi encerrada a forca", inst.ID, wait)
 	}
 }
 

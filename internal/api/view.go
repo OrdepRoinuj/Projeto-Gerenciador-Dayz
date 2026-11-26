@@ -130,6 +130,9 @@ type StopRequest struct {
 	Force    bool   `json:"force"`
 	WarnMins []int  `json:"warn_mins,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	// ForceAfterSec e o --force-after: espera ate N s depois do #shutdown antes de encerrar a forca
+	// (minimo ORD_SHUTDOWN_TIMEOUT_SEC, spec §5.6).
+	ForceAfterSec int `json:"force_after_sec,omitempty"`
 }
 
 // RestartRequest e o corpo de POST /v1/instances/{id}/restart. Sem warn_mins usa os da instancia.

@@ -69,6 +69,7 @@ type Service struct {
 	nextRestart map[string]time.Time // instancia -> proxima janela do restart_cron
 	deferSince  map[string]time.Time // restart_when_empty: desde quando o restart agendado espera
 	busy        map[string]bool
+	runCtx      context.Context // contexto do Run: trabalho pedido pela API continua apos a requisicao
 	wg          sync.WaitGroup
 }
 
@@ -98,6 +99,9 @@ func (s *Service) log() *slog.Logger {
 // Run executa checagens e o planejador ate ctx acabar.
 func (s *Service) Run(ctx context.Context) {
 	s.init()
+	s.mu.Lock()
+	s.runCtx = ctx
+	s.mu.Unlock()
 	every := s.TickEvery
 	if every <= 0 {
 		every = 30 * time.Second
@@ -134,42 +138,28 @@ func (s *Service) Wait() { s.wg.Wait() }
 
 // CheckMods consulta a Web API em lote e enfileira download das versoes novas (spec §5.1).
 func (s *Service) CheckMods(ctx context.Context) error {
+	s.init()
 	ids, err := s.Store.R.ListLinkedSteamMods(ctx)
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	for start := 0; start < len(ids); start += 100 {
-		batch := ids[start:min(start+100, len(ids))]
-		items, err := s.Workshop.Details(ctx, batch)
+	items, status, err := s.remote(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if status[id] != "ok" {
+			s.log().Warn("ALERTA mod_remote_"+status[id]+": a versao local continua utilizavel", "alert", "mod_remote_"+status[id], "workshop_id", id)
+			continue
+		}
+		if _, newer := s.newerRemote(ctx, id, items[id]); !newer {
+			continue
+		}
+		jid, err := s.Mods.EnqueueDownload(ctx, id, "system")
 		if err != nil {
 			return err
 		}
-		now := s.now().UnixMilli()
-		for _, id := range batch {
-			it, ok := items[id]
-			status := "error"
-			if ok {
-				status = it.RemoteStatus()
-			}
-			if err := s.Store.W.UpdateRemoteState(ctx, dbq.UpdateRemoteStateParams{UpdatedMs: it.TimeUpdated * 1000,
-				Status: status, CheckedAt: &now, WorkshopID: id}); err != nil {
-				return err
-			}
-			if status != "ok" {
-				s.log().Warn("ALERTA mod_remote_"+status+": a versao local continua utilizavel", "alert", "mod_remote_"+status, "workshop_id", id)
-				continue
-			}
-			latest, err := s.Store.R.LatestReadyVersion(ctx, id)
-			cur, _ := strconv.ParseInt(latest, 10, 64)
-			if err == nil && it.TimeUpdated <= cur {
-				continue
-			}
-			jid, err := s.Mods.EnqueueDownload(ctx, id, "system")
-			if err != nil {
-				return err
-			}
-			s.log().Info("versao nova no Workshop; download enfileirado", "workshop_id", id, "time_updated", it.TimeUpdated, "job", jid)
-		}
+		s.log().Info("versao nova no Workshop; download enfileirado", "workshop_id", id, "time_updated", items[id].TimeUpdated, "job", jid)
 	}
 	return nil
 }
@@ -376,6 +366,13 @@ func (s *Service) players(ctx context.Context, inst dbq.Instance) (int, error) {
 
 // apply roda o restart (com avisos) em segundo plano; o servidor e atualizado com a instancia parada.
 func (s *Service) apply(ctx context.Context, inst dbq.Instance, p Pending, reason string) {
+	var warn []int
+	_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
+	s.applyWith(ctx, inst, p, reason, warn, "system")
+}
+
+// applyWith e o apply com avisos e solicitante explicitos (mod sync).
+func (s *Service) applyWith(ctx context.Context, inst dbq.Instance, p Pending, reason string, warn []int, by string) {
 	s.mu.Lock()
 	if s.busy[inst.ID] {
 		s.mu.Unlock()
@@ -384,8 +381,6 @@ func (s *Service) apply(ctx context.Context, inst dbq.Instance, p Pending, reaso
 	s.busy[inst.ID] = true
 	s.mu.Unlock()
 
-	var warn []int
-	_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
 	jobType, msg := "restart", "reinicio agendado"
 	if p.Any() {
 		jobType, msg = "apply_update", "atualizacao"
@@ -418,7 +413,7 @@ func (s *Service) apply(ctx context.Context, inst dbq.Instance, p Pending, reaso
 		}
 		var err error
 		if s.Queue != nil {
-			err = s.Queue.Track(ctx, jobType, inst.ID, "system", map[string]any{"reason": reason, "mods": p.Mods, "server": p.Server}, run)
+			err = s.Queue.Track(ctx, jobType, inst.ID, by, map[string]any{"reason": reason, "mods": p.Mods, "server": p.Server}, run)
 		} else {
 			err = run(ctx)
 		}

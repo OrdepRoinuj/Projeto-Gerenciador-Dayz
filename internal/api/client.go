@@ -18,6 +18,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/updates"
 )
 
 // Client fala com o daemon pelo pipe local.
@@ -244,6 +245,22 @@ func (c *Client) ReorderMods(ctx context.Context, instance string, req ReorderRe
 func (c *Client) PinMod(ctx context.Context, instance, mod, version string) (string, error) {
 	var out PinRequest
 	return out.Version, c.do(ctx, http.MethodPost, "/v1/instances/"+instance+"/mods/"+mod+"/pin", PinRequest{Version: version}, &out)
+}
+
+// CheckMods consulta o Workshop sem baixar (instance vazio = todos os mods em uso).
+func (c *Client) CheckMods(ctx context.Context, instance string) ([]updates.ModCheck, error) {
+	var out []updates.ModCheck
+	path := "/v1/mods/check"
+	if instance != "" {
+		path = "/v1/instances/" + instance + "/mods/check"
+	}
+	return out, c.do(ctx, http.MethodPost, path, nil, &out)
+}
+
+// SyncMods baixa e aplica as versoes novas da instancia.
+func (c *Client) SyncMods(ctx context.Context, instance string, immediate bool) (updates.SyncResult, error) {
+	var out updates.SyncResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+instance+"/mods/sync", SyncRequest{Immediate: immediate}, &out)
 }
 
 func (c *Client) UnpinMod(ctx context.Context, instance, mod string) error {

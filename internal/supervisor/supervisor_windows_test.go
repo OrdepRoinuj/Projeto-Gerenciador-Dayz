@@ -254,6 +254,23 @@ func TestShutdownTimeoutKills(t *testing.T) {
 	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
 }
 
+func TestStopForceAfter(t *testing.T) {
+	e := newEnv(t, "hang_shutdown", func(c *config.Config) { c.ShutdownTimeout = 2 * time.Second })
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+
+	err := e.sup.Stop(ctxT(t, 5*time.Second), e.id, supervisor.StopOptions{ForceAfter: time.Second})
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err), "--force-after abaixo de ORD_SHUTDOWN_TIMEOUT_SEC e recusado (spec 5.6)")
+	assert.Equal(t, supervisor.StatusRunning, e.inst().Status, "nada foi feito")
+
+	start := time.Now()
+	err = e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{ForceAfter: 4 * time.Second})
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitShutdownTimeout, cli.Code(err))
+	assert.GreaterOrEqual(t, time.Since(start), 4*time.Second, "esperou o --force-after, nao so o timeout padrao")
+	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
+}
+
 func TestBootFailureIsDiagnosed(t *testing.T) {
 	e := newEnv(t, "missing_addon", func(c *config.Config) { c.CrashLoopMax = 10 })
 	// desired_state volta para stopped logo depois, para o reinicio automatico nao interferir

@@ -2031,6 +2031,24 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
 * **Verificado:** testes de DPAPI, ACL, rotação (inclusive a queda antes e depois do commit) e dos comandos de ponta a ponta. Com o binário real, `secrets init` gerou a chave e o `doctor` a encontrou pela DPAPI. O arquivo ficou com exatamente as quatro entradas de ACL esperadas, e `service install` sem elevação recusou (exit 9).
 * **Falta validar no W4:** o serviço instalado de verdade abrindo o banco e a chave como `NT SERVICE\ToxicLoopZDaemon`.
 
+### 15.3 Implementação (W2): mod check, mod sync e --force-after
+
+* **`ord mod check [--slug]`** (`POST /v1/mods/check`, Admin global; `POST /v1/instances/{id}/mods/check`, Moderator da instância):
+  * Consulta a Steam Web API e atualiza `remote_status`/`remote_updated_at`, **sem enfileirar download**.
+  * Por mod mostra: Workshop (data ou `removed`/`private`/`error`), versão mais recente do depósito e se há versão nova a baixar. Com `--slug`, também a versão ativa, o pin e se uma versão do depósito entra no próximo boot.
+  * A checagem automática (`CheckMods`) passou a usar a mesma consulta e continua enfileirando.
+* **`ord mod sync <slug> [--immediate]`** (`POST /v1/instances/{id}/mods/sync`, Admin da instância, auditado como `mod.sync`):
+  * Vale para os mesmos mods que o boot avança (`auto_update` ligado e sem pin). Os demais saem em `skipped` com o motivo: fixado, `auto_update` desligado ou Workshop `removed`/`private`.
+  * Enfileira só os downloads necessários e responde na hora. Em segundo plano, espera os jobs e aplica pelo mesmo caminho do rollout: backup `pre_update`, restart seguro com os avisos da instância e job `apply_update` com o solicitante.
+  * `--immediate` dispensa os avisos (só `#lock` e `#shutdown`).
+  * Instância parada: as versões novas entram no próximo boot, sem restart. Download que falha gera o alerta `mod_sync_download_failed` e só o que baixou é aplicado.
+  * O sync é só de mods; o servidor continua seguindo o `update_mode`.
+* **`ord instance stop --force-after <dur>`** (`force_after_sec` no `StopRequest`):
+  * Estende a espera depois do `#shutdown` antes de encerrar à força.
+  * Abaixo de `ORD_SHUTDOWN_TIMEOUT_SEC` é recusado (exit 2) sem tocar na instância. O mínimo é conferido no daemon, que conhece a configuração.
+  * Sem a flag vale o timeout padrão (o comportamento anterior).
+* **Testes:** check sem download, sync com download simulado e restart com avisos, `--immediate`, instância parada ou já atualizada, mods ignorados. Com o DayZ falso que trava no `#shutdown`: recusa abaixo do mínimo e espera estendida, conferida pelo tempo.
+
 ---
 
 ## Apêndice A — Histórico de Revisões

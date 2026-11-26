@@ -19,7 +19,7 @@ import (
 func modCmd(g *globals) *cobra.Command {
 	m := &cobra.Command{Use: "mod", Short: "Mods das instancias e deposito versionado"}
 	m.AddCommand(modListCmd(g), modAddCmd(g), modRemoveCmd(g), modReorderCmd(g), modPinCmd(g), modUnpinCmd(g),
-		modVersionsCmd(g), modImportLocalCmd(g), modAttachLocalCmd(g))
+		modVersionsCmd(g), modImportLocalCmd(g), modAttachLocalCmd(g), modCheckCmd(g), modSyncCmd(g))
 	return m
 }
 

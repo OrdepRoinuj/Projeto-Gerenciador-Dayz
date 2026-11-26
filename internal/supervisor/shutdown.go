@@ -71,7 +71,7 @@ func (s *Supervisor) shutdownForHost(ctx context.Context, id string) {
 	}
 	defer func() { _ = client.Close() }()
 	_, _ = client.Command(ctx, "say -1 O servidor esta sendo desligado para manutencao do host.")
-	if err := s.shutdownAndWait(ctx, &inst, w, p, client); err != nil {
+	if err := s.shutdownAndWait(ctx, &inst, w, p, client, 0); err != nil {
 		s.log.Warn("desligamento do host terminou com erro", "instance", id, "err", err)
 	}
 	inst.DesiredState = desired // shutdownAndWait marca stopped/stopped; o desejo do operador continua

@@ -234,6 +234,7 @@ func startCmd(g *globals) *cobra.Command {
 func stopCmd(g *globals) *cobra.Command {
 	var force, yes bool
 	var warn string
+	var forceAfter time.Duration
 	c := &cobra.Command{
 		Use:   "stop <slug>",
 		Short: "Para a instancia com #lock e #shutdown",
@@ -256,6 +257,11 @@ func stopCmd(g *globals) *cobra.Command {
 			}
 			g.info("parando %s (#lock, #shutdown)...", slug)
 			req := api.StopRequest{Force: force}
+			if forceAfter < 0 {
+				return cli.Codef(cli.ExitUsage, "--force-after negativo")
+			}
+			// o minimo (ORD_SHUTDOWN_TIMEOUT_SEC) e conferido no daemon, que conhece a configuracao
+			req.ForceAfterSec = int(forceAfter.Round(time.Second) / time.Second)
 			if warn != "" {
 				mins, err := parseMins(warn)
 				if err != nil {
@@ -274,6 +280,7 @@ func stopCmd(g *globals) *cobra.Command {
 	c.Flags().BoolVar(&force, "force", false, "encerra a forca se o RCon estiver indisponivel (auditado)")
 	c.Flags().BoolVar(&yes, "yes", false, "confirma operacoes destrutivas sem perguntar")
 	c.Flags().StringVar(&warn, "warn-mins", "", "avisos em minutos antes do #shutdown, ex.: 10,5,1")
+	c.Flags().DurationVar(&forceAfter, "force-after", 0, "espera ate esse tempo depois do #shutdown antes de encerrar a forca (minimo ORD_SHUTDOWN_TIMEOUT_SEC), ex.: 180s")
 	return c
 }
 
