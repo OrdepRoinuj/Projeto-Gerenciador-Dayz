@@ -74,6 +74,14 @@ export interface Instance {
   mods: Mod[];
 }
 
+export interface ModFull extends Mod {
+  source: string;
+  load_order: number;
+  copy_keys: boolean;
+  auto_update: boolean;
+  pinned_version: string | null;
+}
+
 export interface Job {
   id: string;
   queue: string;
@@ -104,6 +112,10 @@ let refreshing: Promise<boolean> | null = null;
 
 export function setAccessToken(t: string | null) {
   accessToken = t;
+}
+
+export function getAccessToken(): string | null {
+  return accessToken;
 }
 
 async function parseError(resp: Response): Promise<ApiError> {
@@ -179,6 +191,44 @@ let onUnauthenticated: (() => void) | null = null;
 /** Registra o que fazer quando a sessao acabou de vez (volta para o login). */
 export function setUnauthenticatedHandler(fn: (() => void) | null) {
   onUnauthenticated = fn;
+}
+
+/** Como api(), mas devolve texto (logs). */
+export async function apiText(path: string): Promise<string> {
+  const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin" });
+  let resp = await send();
+  if (resp.status === 401 && (await refresh())) resp = await send();
+  if (!resp.ok) throw await parseError(resp);
+  return resp.text();
+}
+
+export interface Settings {
+  snapshot: {
+    instance: Record<string, unknown>;
+    server_cfg: Record<string, unknown>;
+    secrets: { has_password: boolean; password_ver: number; admin_password_ver: number; rcon_password_ver: number };
+  };
+  pending_restart: boolean;
+  keys: string[];
+}
+
+export interface Revision {
+  rev: number;
+  reason: string | null;
+  restored_from_rev: number | null;
+  created_by: string;
+  created_at: number;
+}
+
+export interface DepotVersion {
+  workshop_id: string;
+  name: string;
+  source: string;
+  version: string;
+  path: string;
+  size_bytes: number;
+  used_by: string[] | null;
+  collect: boolean;
 }
 
 export async function login(username: string, password: string): Promise<Session> {

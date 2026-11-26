@@ -1638,6 +1638,26 @@ Comportamento:
   * `GET /v1/audit?limit=N`: Admin global.
 * **Telas desta fatia:** login, layout com menu e Visão geral. As outras telas mostram um aviso até as próximas fatias.
 
+### 12.6 Implementação (F2, fatia 3)
+
+* **WebSocket `GET /api/events`:**
+  * **Autenticação:** pela primeira mensagem (`{"type":"auth","token":"<access>"}`, prazo de 5 s). O navegador não manda `Authorization` no handshake, e token em query string iria parar em log de proxy.
+  * **Origem:** a mesma do host, ou uma de `ORD_CORS_ORIGINS`; outras são recusadas no handshake.
+  * **Expiração:** o servidor fecha a conexão quando o access token venceria, e o cliente reconecta com um token novo. Um usuário desabilitado cai em até 15 minutos.
+* **De onde vêm os eventos:** um *hub* lê o banco a cada 1 s e envia `job` (status e `progress_pct`, mais o estado final quando o job sai da fila) e `instance` (mudança de status, ou `deleted`). Cada evento vai só para quem vê a instância. Assim `jobs` e `supervisor` continuam sem importar `api`.
+* **No cliente:**
+  * Os eventos atualizam o cache do TanStack Query. Quando um job termina, o cliente relê a fila, as instâncias e o depósito. O polling de 15 s não roda enquanto chegam eventos.
+  * A cada reconexão (`hello`), tudo é relido.
+  * O rodapé mostra "ao vivo" ou "sem eventos".
+* **MFA na web:** se a API responde 403 pedindo TOTP, um diálogo pede o código e a ação é repetida com `X-Ord-OTP`. A exclusão de instância ainda pede que se digite o slug antes (§6.1).
+* **Telas:**
+  * **Instâncias:** lista com busca e "Nova instância" (Owner). O detalhe tem as abas Resumo, Mods, Configuração e Logs.
+    * **Mods:** reordenar, fixar ou desafixar, remover e adicionar por ID ou link.
+    * **Configuração:** valores do banco, edição por chave com motivo, e histórico de revisões.
+    * **Logs:** tail de RPT, script, crash ou ADM.
+  * **Fila SteamCMD:** progresso ao vivo, cancelar job na fila (Admin global) e histórico com erros.
+  * **Mods e Depósito:** versões por mod, quem usa cada uma, tamanho e "coletar sem uso" (GC, Admin global).
+
 ---
 
 ## 13. Editor de Conteúdo [F3]

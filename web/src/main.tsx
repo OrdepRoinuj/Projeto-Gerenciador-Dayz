@@ -10,6 +10,7 @@ import "@fontsource/chakra-petch/latin-700.css";
 import "@fontsource/jetbrains-mono/latin-400.css";
 import "./styles.css";
 import { AuthProvider } from "./auth";
+import { DialogsProvider } from "./components/Dialogs";
 import { App } from "./App";
 import { ApiError } from "./api";
 
@@ -27,7 +28,9 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <AuthProvider>
-          <App />
+          <DialogsProvider>
+            <App />
+          </DialogsProvider>
         </AuthProvider>
       </BrowserRouter>
     </QueryClientProvider>

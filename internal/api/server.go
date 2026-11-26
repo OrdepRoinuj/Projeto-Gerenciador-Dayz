@@ -59,6 +59,7 @@ type Server struct {
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
 	ctxOnce sync.Once
 	ctx     context.Context
+	events  hub // WebSocket /api/events
 }
 
 // Handler e a API do pipe local: toda chamada e do Owner local (spec §3.4).

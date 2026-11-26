@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError, type AuditEvent, type Instance, type Job } from "../api";
+import { useQuery } from "@tanstack/react-query";
+import { api, type AuditEvent, type Instance, type Job } from "../api";
+import { useLifecycle } from "../actions";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { clock, duration, hhmm, statusLabel, statusTone } from "../format";
@@ -19,8 +20,8 @@ function useNow(intervalMs: number) {
 export function Overview() {
   const { me } = useAuth();
   const now = useNow(1000);
-  const instances = useQuery({ queryKey: ["instances"], queryFn: () => api<Instance[]>("/v1/instances"), refetchInterval: 5_000 });
-  const jobs = useQuery({ queryKey: ["jobs", "steamcmd"], queryFn: () => api<Job[]>("/v1/jobs?queue=steamcmd&limit=20"), refetchInterval: 3_000 });
+  const instances = useQuery({ queryKey: ["instances"], queryFn: () => api<Instance[]>("/v1/instances"), refetchInterval: 15_000 });
+  const jobs = useQuery({ queryKey: ["jobs", "steamcmd"], queryFn: () => api<Job[]>("/v1/jobs?queue=steamcmd&limit=20"), refetchInterval: 15_000 }); // o WebSocket atualiza antes
   const canAudit = atLeast(me?.global_role, "admin");
   const audit = useQuery({
     queryKey: ["audit", 8],
@@ -158,18 +159,11 @@ function Ring({ frac }: { frac: number }) {
 }
 
 function InstanceCard({ inst, now, role }: { inst: Instance; now: number; role: ReturnType<typeof roleFor> }) {
-  const qc = useQueryClient();
   const rt = inst.runtime;
   const tone = statusTone(rt.status);
   const canOperate = atLeast(role, "moderator");
-  const act = useMutation({
-    mutationFn: (op: "start" | "stop" | "restart") => api<Instance>(`/v1/instances/${inst.id}/${op}`, { method: "POST" }),
-    onSettled: () => qc.invalidateQueries({ queryKey: ["instances"] }),
-  });
-  const run = (op: "start" | "stop" | "restart") => {
-    if (op !== "start" && !window.confirm(`${op === "stop" ? "Parar" : "Reiniciar"} ${inst.name}? Os jogadores recebem os avisos configurados.`)) return;
-    act.mutate(op);
-  };
+  const act = useLifecycle(inst);
+  const run = (op: "start" | "stop" | "restart") => void act.run(op);
   const live = rt.live;
   const maxP = live?.max_players ?? inst.server_cfg.max_players;
   const pending = inst.mods.filter((m) => m.latest_version && m.active_version && m.latest_version !== m.active_version).length;
@@ -242,24 +236,24 @@ function InstanceCard({ inst, now, role }: { inst: Instance; now: number; role: 
           Detalhes
         </Link>
         {canOperate && !isRunning && rt.status !== "starting" && (
-          <button type="button" className="btn icon" aria-label={`Iniciar ${inst.name}`} title="Iniciar" disabled={act.isPending} onClick={() => run("start")}>
+          <button type="button" className="btn icon" aria-label={`Iniciar ${inst.name}`} title="Iniciar" disabled={act.pending} onClick={() => run("start")}>
             <Icon name="play" />
           </button>
         )}
         {canOperate && isRunning && (
           <>
-            <button type="button" className="btn icon" aria-label={`Reiniciar ${inst.name}`} title="Reiniciar" disabled={act.isPending} onClick={() => run("restart")}>
+            <button type="button" className="btn icon" aria-label={`Reiniciar ${inst.name}`} title="Reiniciar" disabled={act.pending} onClick={() => run("restart")}>
               <Icon name="restart" />
             </button>
-            <button type="button" className="btn icon" aria-label={`Parar ${inst.name}`} title="Parar" disabled={act.isPending} onClick={() => run("stop")}>
+            <button type="button" className="btn icon" aria-label={`Parar ${inst.name}`} title="Parar" disabled={act.pending} onClick={() => run("stop")}>
               <Icon name="stop" />
             </button>
           </>
         )}
       </footer>
-      {act.isError && (
+      {act.error && (
         <p className="form-error" role="alert">
-          {act.error instanceof ApiError ? act.error.message : "falha"}
+          {act.error}
         </p>
       )}
     </article>

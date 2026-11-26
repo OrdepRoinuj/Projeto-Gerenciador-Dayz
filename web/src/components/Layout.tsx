@@ -6,12 +6,14 @@ import { useAuth } from "../auth";
 import { locate, visibleAreas } from "../nav";
 import { Icon } from "./Icon";
 import { MenuOverlay } from "./MenuOverlay";
+import { useLiveEvents } from "../live";
 import logo from "../assets/logo-die.jpg";
 
 export function Layout() {
   const { me, logout } = useAuth();
   const location = useLocation();
   const [open, setOpen] = useState(false);
+  const live = useLiveEvents();
   const menuButton = useRef<HTMLButtonElement>(null);
   const areas = visibleAreas(me);
   const { area } = locate(location.pathname);
@@ -68,7 +70,7 @@ export function Layout() {
             <span className={health.isSuccess ? "dot ok" : "dot bad"} />
             <strong>{health.isSuccess ? "ordd online" : "ordd sem resposta"}</strong>
           </div>
-          <div className="mono small">{health.data ? `${/^\d/.test(health.data.version) ? "v" : ""}${health.data.version} · API HTTP` : "—"}</div>
+          <div className="mono small">{health.data ? `${/^\d/.test(health.data.version) ? "v" : ""}${health.data.version} · ${live ? "ao vivo" : "sem eventos"}` : "—"}</div>
           <div className="user-row">
             <span className="mono small">{me?.name}</span>
             <button type="button" className="link-btn" onClick={() => void logout()}>
