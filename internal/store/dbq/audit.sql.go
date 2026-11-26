@@ -96,6 +96,78 @@ func (q *Queries) ListAuditChain(ctx context.Context) ([]AuditLog, error) {
 	return items, nil
 }
 
+const listAuditFiltered = `-- name: ListAuditFiltered :many
+SELECT id, created_at, actor_type, actor_id, actor_ip, instance_id, action, result, metadata_json FROM audit_logs
+WHERE (CAST(?1 AS TEXT) = '' OR action LIKE CAST(?1 AS TEXT) || '%')
+  AND (CAST(?2 AS TEXT) = '' OR instance_id = CAST(?2 AS TEXT))
+  AND (CAST(?3 AS TEXT) = '' OR actor_id = CAST(?3 AS TEXT))
+  AND (CAST(?4 AS TEXT) = '' OR result = CAST(?4 AS TEXT))
+  AND (CAST(?5 AS INTEGER) = 0 OR id < CAST(?5 AS INTEGER))
+ORDER BY id DESC LIMIT CAST(?6 AS INTEGER)
+`
+
+type ListAuditFilteredParams struct {
+	Action   string
+	Instance string
+	Actor    string
+	Result   string
+	BeforeID int64
+	Lim      int64
+}
+
+type ListAuditFilteredRow struct {
+	ID           int64
+	CreatedAt    int64
+	ActorType    string
+	ActorID      string
+	ActorIp      string
+	InstanceID   *string
+	Action       string
+	Result       string
+	MetadataJson string
+}
+
+// Filtros opcionais (texto vazio = sem filtro); before_id = 0 comeca do fim.
+func (q *Queries) ListAuditFiltered(ctx context.Context, arg ListAuditFilteredParams) ([]ListAuditFilteredRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAuditFiltered,
+		arg.Action,
+		arg.Instance,
+		arg.Actor,
+		arg.Result,
+		arg.BeforeID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAuditFilteredRow{}
+	for rows.Next() {
+		var i ListAuditFilteredRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CreatedAt,
+			&i.ActorType,
+			&i.ActorID,
+			&i.ActorIp,
+			&i.InstanceID,
+			&i.Action,
+			&i.Result,
+			&i.MetadataJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDeletedInstanceIDs = `-- name: ListDeletedInstanceIDs :many
 SELECT DISTINCT instance_id FROM audit_logs
 WHERE action = 'instance.delete' AND result = 'success' AND instance_id IS NOT NULL

@@ -72,7 +72,9 @@ export function Layout() {
           </div>
           <div className="mono small">{health.data ? `${/^\d/.test(health.data.version) ? "v" : ""}${health.data.version} · ${live ? "ao vivo" : "sem eventos"}` : "—"}</div>
           <div className="user-row">
-            <span className="mono small">{me?.name}</span>
+            <NavLink to="/ops/account" className="mono small account-link" title="Minha conta">
+              {me?.name}
+            </NavLink>
             <button type="button" className="link-btn" onClick={() => void logout()}>
               <Icon name="logout" size={14} /> Sair
             </button>

@@ -56,7 +56,12 @@ func (f *fakeSup) Stop(_ context.Context, _ string, opt supervisor.StopOptions) 
 
 func (f *fakeSup) Restart(context.Context, string, supervisor.RestartOptions) error { return nil }
 
-func (f *fakeSup) RCon(_ context.Context, _, cmd string) (string, error) { return "eco: " + cmd, nil }
+func (f *fakeSup) RCon(_ context.Context, _, cmd string) (string, error) {
+	if cmd == "players" {
+		return "Players on server:\n0   192.168.1.10:2304  47   0123456789abcdef0123456789abcdef(OK) Fulano\n(1 players in total)", nil
+	}
+	return "eco: " + cmd, nil
+}
 
 func (f *fakeSup) Relink(context.Context, string) ([]depot.Change, error) {
 	return []depot.Change{{Link: `C:\x\server\@1`, Action: "created", Target: `C:\depot\mods\1\10`}}, nil

@@ -69,6 +69,8 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/wipe":                  inst(auth.RoleAdmin).withMFA(),
 	"POST /v1/instances/{id}/wipe-undo":             inst(auth.RoleAdmin).withMFA(),
 	"POST /v1/instances/{id}/cleanup":               inst(auth.RoleAdmin),
+	"GET /v1/instances/{id}/wipes":                  inst(auth.RoleViewer),
+	"GET /v1/instances/{id}/players":                inst(auth.RoleViewer), // IP e GUID so para Moderator+
 	"GET /v1/instances/{id}/config":                 inst(auth.RoleViewer), // senhas sempre mascaradas
 	"POST /v1/instances/{id}/config":                inst(auth.RoleAdmin),  // chaves de senha pedem MFA no handler
 	"GET /v1/instances/{id}/config/history":         inst(auth.RoleViewer),

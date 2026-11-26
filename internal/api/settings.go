@@ -196,8 +196,8 @@ func (s *Server) rconSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if req.Command == "" {
-		writeErr(w, cli.Codef(cli.ExitUsage, "comando vazio"))
+	if err := checkRConCommand(req.Command); err != nil {
+		writeErr(w, err)
 		return
 	}
 	out, err := s.Sup.RCon(s.opCtx(), id, req.Command)
@@ -250,4 +250,25 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	}
 	flush()
 	_ = logtail.Follow(r.Context(), dir, kind, path, offset, w, flush, 500*time.Millisecond)
+}
+
+// checkRConCommand recusa comandos vazios, longos ou com caracteres de controle (uma quebra de
+// linha nao pode virar um segundo comando) e o RConPassword do BattlEye: a senha RCon e gerenciada
+// pelo ToxicLoopZ (config set rcon_password, com MFA) e o comando a gravaria na auditoria.
+func checkRConCommand(c string) error {
+	if strings.TrimSpace(c) == "" {
+		return cli.Codef(cli.ExitUsage, "comando vazio")
+	}
+	if len(c) > 512 {
+		return cli.Codef(cli.ExitUsage, "comando com mais de 512 caracteres")
+	}
+	for _, r := range c {
+		if r < 0x20 || r == 0x7f {
+			return cli.Codef(cli.ExitUsage, "comando com caracteres de controle (quebra de linha, tab)")
+		}
+	}
+	if f := strings.Fields(c); strings.EqualFold(f[0], "rconpassword") {
+		return cli.Codef(cli.ExitUsage, "use 'config set rcon_password' para trocar a senha RCon")
+	}
+	return nil
 }

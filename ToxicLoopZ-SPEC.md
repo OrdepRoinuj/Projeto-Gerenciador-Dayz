@@ -1658,6 +1658,30 @@ Comportamento:
   * **Fila SteamCMD:** progresso ao vivo, cancelar job na fila (Admin global) e histórico com erros.
   * **Mods e Depósito:** versões por mod, quem usa cada uma, tamanho e "coletar sem uso" (GC, Admin global).
 
+### 12.7 Implementação (F2, fatia 4)
+
+* **API nova:**
+  * `GET /v1/instances/{id}/players` (Viewer): saída de `players` do BattlEye, interpretada. IP e GUID só aparecem para Moderator ou acima.
+  * `GET /v1/instances/{id}/wipes` (Viewer): marca `undoable` só no wipe mais recente que não teve boot depois nem foi desfeito.
+  * `GET /v1/audit`: filtros `action` (prefixo), `instance`, `actor`, `result` e paginação por `before=<id>`.
+  * O TOTP recém-criado vem com `qr_png`, uma *data URL* que a CSP permite (`img-src data:`).
+* **`POST /v1/instances/{id}/rcon` agora recusa:**
+  * comando vazio ou com mais de 512 caracteres;
+  * caracteres de controle (uma quebra de linha não pode virar um segundo comando);
+  * `RConPassword`: a senha RCon é gerenciada (`config set rcon_password`, com MFA), e o comando a gravaria na auditoria.
+  * A tela também limpa o texto antes de montar `kick`, `ban` e `say -1`.
+* **Telas:**
+  * **Backups e Wipes:**
+    * criar backup (com opção online, *best effort*);
+    * restaurar, com o slug digitado e TOTP;
+    * wipe do mundo ou completo, com o slug e TOTP;
+    * desfazer wipe, com TOTP;
+    * limpeza de disco com prévia antes de apagar.
+  * **RCon e Jogadores:** lista de jogadores (atualiza a cada 10 s), expulsar e banir, mensagem para todos, console RCon e log ao vivo (RPT, ADM ou script) por `logs?follow=1` em *streaming* com `fetch`.
+  * **Auditoria:** filtros, "carregar mais", metadados ao clicar na linha e "Verificar cadeia".
+  * **Configurações (Owner):** usuários (criar, com QR do TOTP mostrado uma vez; papéis globais ou por instância; desabilitar; trocar senha e TOTP com MFA) e API keys (criar com MFA, com a key mostrada uma vez; revogar).
+  * **Minha conta** (todos, pelo nome no rodapé): trocar a própria senha (encerra todas as sessões) e configurar ou trocar o próprio TOTP.
+
 ---
 
 ## 13. Editor de Conteúdo [F3]

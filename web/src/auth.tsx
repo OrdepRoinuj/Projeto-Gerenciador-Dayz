@@ -8,6 +8,7 @@ interface AuthState {
   me: Me | null;
   login: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  reloadMe: () => Promise<void>;
 }
 
 const Ctx = createContext<AuthState | null>(null);
@@ -64,6 +65,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setMe(null);
         setStatus("anon");
       },
+      reloadMe: loadMe,
     }),
     [status, me, loadMe],
   );

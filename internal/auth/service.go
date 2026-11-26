@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image/png"
 	"regexp"
 	"strings"
 	"sync"
@@ -81,6 +83,7 @@ type Session struct {
 type Enrollment struct {
 	Secret string `json:"secret"`
 	URL    string `json:"otpauth_url"`
+	QR     string `json:"qr_png,omitempty"` // data:image/png;base64,... para o app autenticador ler
 }
 
 // ---------- usuarios ----------
@@ -153,7 +156,14 @@ func (s *Service) newTOTP(username string) (Enrollment, *string, error) {
 	if err != nil {
 		return Enrollment{}, nil, err
 	}
-	return Enrollment{Secret: key.Secret(), URL: key.URL()}, &enc, nil
+	enr := Enrollment{Secret: key.Secret(), URL: key.URL()}
+	if img, err := key.Image(220, 220); err == nil {
+		var buf bytes.Buffer
+		if png.Encode(&buf, img) == nil {
+			enr.QR = "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+		}
+	}
+	return enr, &enc, nil
 }
 
 // SetPassword troca a senha e derruba as sessoes abertas do usuario.

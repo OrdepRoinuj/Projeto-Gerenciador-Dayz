@@ -342,7 +342,10 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	rows, err := s.Store.R.ListRecentAudit(r.Context(), int64(limit))
+	q := r.URL.Query()
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	rows, err := s.Store.R.ListAuditFiltered(r.Context(), dbq.ListAuditFilteredParams{Action: q.Get("action"), Instance: q.Get("instance"),
+		Actor: q.Get("actor"), Result: q.Get("result"), BeforeID: before, Lim: int64(limit)})
 	if err != nil {
 		writeErr(w, err)
 		return

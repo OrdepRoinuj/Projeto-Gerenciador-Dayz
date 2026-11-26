@@ -3,9 +3,12 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
@@ -58,6 +61,8 @@ func (s *Server) routesBackups(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/wipe", s.wipe)
 	mux.HandleFunc("POST /v1/instances/{id}/wipe-undo", s.wipeUndo)
 	mux.HandleFunc("POST /v1/instances/{id}/cleanup", s.cleanup)
+	mux.HandleFunc("GET /v1/instances/{id}/wipes", s.listWipes)
+	mux.HandleFunc("GET /v1/instances/{id}/players", s.players)
 }
 
 func (s *Server) backupsOrErr(w http.ResponseWriter) bool {
@@ -158,4 +163,55 @@ func (s *Server) cleanup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// WipeItem e um snapshot de wipe (reversivel enquanto boots_after = 0 e nao desfeito).
+type WipeItem struct {
+	ID             string `json:"id"`
+	Mode           string `json:"mode"`
+	StorageRelPath string `json:"storage_rel_path"`
+	Path           string `json:"path"`
+	SizeBytes      int64  `json:"size_bytes"`
+	BootsAfter     int64  `json:"boots_after"`
+	UndoneAt       *int64 `json:"undone_at"`
+	Undoable       bool   `json:"undoable"`
+	CreatedBy      string `json:"created_by"`
+	CreatedAt      int64  `json:"created_at"`
+}
+
+func (s *Server) listWipes(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Store.R.ListWipes(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := make([]WipeItem, 0, len(list))
+	for i, x := range list {
+		out = append(out, WipeItem{ID: x.ID, Mode: x.Mode, StorageRelPath: x.StorageRelPath, Path: x.Path, SizeBytes: x.SizeBytes,
+			BootsAfter: x.BootsAfter, UndoneAt: x.UndoneAt, Undoable: i == 0 && x.BootsAfter == 0 && x.UndoneAt == nil,
+			CreatedBy: x.CreatedBy, CreatedAt: x.CreatedAt})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// PlayersResponse e a lista de jogadores via RCon. IP e GUID so aparecem para Moderator ou acima.
+type PlayersResponse struct {
+	Players []rcon.Player `json:"players"`
+	At      int64         `json:"at"`
+}
+
+func (s *Server) players(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	out, err := s.Sup.RCon(r.Context(), id, "players")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	ps := rcon.ParsePlayers(out)
+	if principalOf(r).RoleFor(id) < auth.RoleModerator {
+		for i := range ps {
+			ps[i].IP, ps[i].GUID = "", ""
+		}
+	}
+	writeJSON(w, http.StatusOK, PlayersResponse{Players: ps, At: time.Now().UnixMilli()})
 }

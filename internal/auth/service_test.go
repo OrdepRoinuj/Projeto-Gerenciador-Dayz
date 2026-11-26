@@ -3,6 +3,7 @@ package auth_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,6 +60,7 @@ func TestLoginRefreshAndReuse(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "dono", u.Username)
 	assert.Contains(t, enr.URL, "otpauth://totp/ToxicLoopZ:dono")
+	assert.True(t, strings.HasPrefix(enr.QR, "data:image/png;base64,"), "QR para o app autenticador")
 	_, _, err = s.InitOwner(ctx, "outro", pw)
 	assert.Equal(t, cli.ExitPrecondition, cli.Code(err), "so em banco vazio")
 

@@ -101,6 +101,7 @@ export interface AuditEvent {
   created_at: number;
   actor_type: string;
   actor_id: string;
+  actor_ip: string;
   instance_id: string | null;
   action: string;
   result: "success" | "failure" | "denied";
@@ -193,6 +194,23 @@ export function setUnauthenticatedHandler(fn: (() => void) | null) {
   onUnauthenticated = fn;
 }
 
+/**
+ * Segue um log (GET ...?follow=1, resposta em streaming) e entrega cada pedaco de texto.
+ * Termina quando o servidor fecha ou o signal e abortado.
+ */
+export async function follow(path: string, onChunk: (text: string) => void, signal: AbortSignal): Promise<void> {
+  const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin", signal });
+  let resp = await send();
+  if (resp.status === 401 && (await refresh())) resp = await send();
+  if (!resp.ok || !resp.body) throw await parseError(resp);
+  const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    onChunk(value);
+  }
+}
+
 /** Como api(), mas devolve texto (logs). */
 export async function apiText(path: string): Promise<string> {
   const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin" });
@@ -218,6 +236,71 @@ export interface Revision {
   restored_from_rev: number | null;
   created_by: string;
   created_at: number;
+}
+
+export interface Backup {
+  id: string;
+  kind: string;
+  consistency: string;
+  label: string | null;
+  path: string;
+  size_bytes: number;
+  sha256: string;
+  created_by: string;
+  created_at: number;
+}
+
+export interface Wipe {
+  id: string;
+  mode: string;
+  storage_rel_path: string;
+  path: string;
+  size_bytes: number;
+  boots_after: number;
+  undone_at: number | null;
+  undoable: boolean;
+  created_by: string;
+  created_at: number;
+}
+
+export interface Player {
+  number: number;
+  ip: string;
+  port: number;
+  ping: number;
+  guid: string;
+  verified: boolean;
+  name: string;
+  lobby: boolean;
+}
+
+export interface Enrollment {
+  secret: string;
+  otpauth_url: string;
+  qr_png?: string;
+}
+
+export interface UserView {
+  id: string;
+  username: string;
+  disabled: boolean;
+  has_totp: boolean;
+  created_at: number;
+  last_login_at: number | null;
+  roles: Array<{ instance_id?: string; role: RoleName }>;
+}
+
+export interface KeyView {
+  id: string;
+  name: string;
+  prefix: string;
+  role: RoleName;
+  instance_id: string | null;
+  created_by: string;
+  created_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
 }
 
 export interface DepotVersion {

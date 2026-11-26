@@ -8,6 +8,8 @@ interface Ask {
   typed?: string;
   /** Pede o codigo TOTP. */
   otp?: boolean;
+  /** Campo de texto livre com este valor inicial (a mensagem vira o rotulo). */
+  input?: string;
   confirmLabel?: string;
   danger?: boolean;
 }
@@ -62,10 +64,10 @@ export function useDialogs(): DialogsApi {
 }
 
 function Dialog({ ask, onDone }: { ask: Ask; onDone: (v: string | null) => void }) {
-  const [value, setValue] = useState("");
+  const [value, setValue] = useState(ask.input ?? "");
   const input = useRef<HTMLInputElement>(null);
   const ok = useRef<HTMLButtonElement>(null);
-  const needsInput = ask.otp || ask.typed !== undefined;
+  const needsInput = ask.otp || ask.typed !== undefined || ask.input !== undefined;
   const valid = ask.otp ? /^\d{6}$/.test(value) : ask.typed === undefined || value === ask.typed;
 
   useEffect(() => {
@@ -81,7 +83,13 @@ function Dialog({ ask, onDone }: { ask: Ask; onDone: (v: string | null) => void 
     <div className="menu-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onDone(null)}>
       <form className="dialog" role="dialog" aria-modal="true" aria-label={ask.title} onSubmit={submit} onKeyDown={(e) => e.key === "Escape" && onDone(null)}>
         <h2>{ask.title}</h2>
-        <p>{ask.message}</p>
+        {ask.input === undefined && <p>{ask.message}</p>}
+        {ask.input !== undefined && (
+          <label>
+            {ask.message}
+            <input ref={input} value={value} onChange={(e) => setValue(e.target.value)} autoComplete="off" />
+          </label>
+        )}
         {ask.typed !== undefined && (
           <label>
             <span>

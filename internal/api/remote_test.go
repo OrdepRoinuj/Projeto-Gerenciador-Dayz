@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -271,4 +272,59 @@ func TestSPA(t *testing.T) {
 	require.NoError(t, err)
 	_ = r2.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, r2.StatusCode, "sem build: mensagem clara")
+}
+
+func TestRemotePlayersWipesAndAuditFilters(t *testing.T) {
+	h := newRemote(t)
+	owner, _ := h.login("dono", ownerPW)
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, nil)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var created api.UserCreated
+	require.NoError(t, json.Unmarshal(body, &created))
+	resp, _ = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "viewer"}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	viewer, _ := h.login("olheiro", "senha-do-olheiro")
+
+	var pr api.PlayersResponse
+	resp, body = h.do("GET", "/v1/instances/chernarus_1/players", owner, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	require.NoError(t, json.Unmarshal(body, &pr))
+	require.Len(t, pr.Players, 1)
+	assert.Equal(t, "192.168.1.10", pr.Players[0].IP, "owner ve o IP")
+	resp, body = h.do("GET", "/v1/instances/chernarus_1/players", viewer, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, json.Unmarshal(body, &pr))
+	assert.Empty(t, pr.Players[0].IP, "viewer nao ve IP")
+	assert.Empty(t, pr.Players[0].GUID, "viewer nao ve GUID")
+	assert.Equal(t, "Fulano", pr.Players[0].Name)
+
+	resp, body = h.do("GET", "/v1/instances/chernarus_1/wipes", viewer, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	assert.JSONEq(t, "[]", string(body))
+
+	resp, body = h.do("GET", "/v1/audit?action=user.&limit=10", owner, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var evs []api.AuditEvent
+	require.NoError(t, json.Unmarshal(body, &evs))
+	require.Len(t, evs, 2, "user.create e user.role")
+	for _, e := range evs {
+		assert.Contains(t, e.Action, "user.")
+	}
+	resp, body = h.do("GET", "/v1/audit?actor=olheiro", owner, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, json.Unmarshal(body, &evs))
+	require.Len(t, evs, 1)
+	assert.Equal(t, "auth.login", evs[0].Action)
+	_, body = h.do("GET", "/v1/audit?limit=2", owner, nil, nil)
+	require.NoError(t, json.Unmarshal(body, &evs))
+	require.Len(t, evs, 2)
+	resp, body = h.do("GET", "/v1/audit?limit=50&before="+strconv.FormatInt(evs[1].ID, 10), owner, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var older []api.AuditEvent
+	require.NoError(t, json.Unmarshal(body, &older))
+	for _, e := range older {
+		assert.Less(t, e.ID, evs[1].ID, "paginacao por before")
+	}
+	resp, _ = h.do("GET", "/v1/audit", viewer, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 }

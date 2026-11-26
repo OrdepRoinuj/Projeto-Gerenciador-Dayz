@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,6 +30,14 @@ func TestEveryRouteHasPolicy(t *testing.T) {
 	require.NotEmpty(t, seen)
 	for p := range policies {
 		assert.True(t, seen[p], "politica sem rota: %s", p)
+	}
+}
+
+func TestCheckRConCommand(t *testing.T) {
+	assert.NoError(t, checkRConCommand("say -1 Reinicio em 5 min"))
+	assert.NoError(t, checkRConCommand("players"))
+	for _, bad := range []string{"", "   ", "kick 1 x\n#shutdown", "say -1 a\tb", "RConPassword nova123", "rconpassword x", strings.Repeat("a", 513)} {
+		assert.Error(t, checkRConCommand(bad), "%q", bad)
 	}
 }
 
