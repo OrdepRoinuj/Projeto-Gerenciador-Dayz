@@ -1,0 +1,59 @@
+# GoReleaser do ToxicLoopZ (spec 2 e 15.1, W3): ordd e ord com versao e commit embutidos.
+# Por enquanto so Windows: o Linux volta quando a F4 for retomada (spec 14).
+#   teste local/CI: goreleaser release --snapshot --clean
+#   release:        git tag v0.x.y && git push --tags (workflow release.yml)
+version: 2
+project_name: toxicloopz
+
+before:
+  hooks:
+    # o ordd embute web/dist (go:embed): a web precisa estar compilada antes do go build
+    - npm ci --prefix web
+    - npm run build --prefix web
+
+builds:
+  - id: ordd
+    main: ./cmd/ordd
+    binary: ordd
+    env: [CGO_ENABLED=0] # SQLite em Go puro (modernc.org/sqlite)
+    goos: [windows]
+    goarch: [amd64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .ShortCommit }}
+  - id: ord
+    main: ./cmd/ord
+    binary: ord
+    env: [CGO_ENABLED=0]
+    goos: [windows]
+    goarch: [amd64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .ShortCommit }}
+
+archives:
+  - id: toxicloopz
+    ids: [ordd, ord]
+    formats: [zip]
+    name_template: "toxicloopz_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - docs/instalacao-windows.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-dev+{{ .ShortCommit }}"
+
+changelog:
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - "^Merge "
+
+release:
+  # sai como rascunho: o operador revisa as notas e publica no GitHub
+  draft: true
+  prerelease: auto

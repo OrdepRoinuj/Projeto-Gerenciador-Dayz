@@ -1,0 +1,33 @@
+# Release do ToxicLoopZ: so roda ao enviar uma tag de versao (ex.: v0.1.0). Gera o zip do Windows
+# com ordd, ord e o guia de instalacao, mais o checksums.txt, como RASCUNHO de release no GitHub.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # criar o rascunho da release e anexar os arquivos
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # o changelog vem do historico do git
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

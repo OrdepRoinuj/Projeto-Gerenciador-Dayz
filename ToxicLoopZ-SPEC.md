@@ -2049,6 +2049,19 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * Sem a flag vale o timeout padrão (o comportamento anterior).
 * **Testes:** check sem download, sync com download simulado e restart com avisos, `--immediate`, instância parada ou já atualizada, mods ignorados. Com o DayZ falso que trava no `#shutdown`: recusa abaixo do mínimo e espera estendida, conferida pelo tempo.
 
+### 15.4 Implementação (W3): release e guia de instalação
+
+* **`.goreleaser.yaml` (v2):**
+  * Gera `ordd.exe` e `ord.exe` (windows/amd64, `CGO_ENABLED=0`, `-trimpath`, `-s -w`), com `main.version` e `main.commit` embutidos.
+  * Compila a web antes (hook `npm ci` + `npm run build` em `web/`), porque o `ordd` embute `web/dist`.
+  * Empacota `toxicloopz_<versão>_windows_amd64.zip` com os dois binários e `docs/instalacao-windows.md`, mais o `checksums.txt` (SHA-256).
+  * O Linux fica de fora até a F4 voltar.
+* **Release:** o workflow `release.yml` só roda com uma tag `v*` e cria a release como **rascunho**; o operador revisa e publica. Criar a tag é decisão do operador.
+* **CI:** o job `release-snapshot` roda `goreleaser check` e `release --snapshot --clean` a cada push, sem publicar. Ele confere que a versão do snapshot está dentro do `ordd.exe` (com `-trimpath` o `go version -m` não mostra o `-ldflags`) e que o zip tem os três arquivos.
+* **Verificado localmente:** com as mesmas `-ldflags`, `ordd --version` e `ord --version` respondem `0.1.0-teste (abc1234)`. Os binários têm 17,2 MB (`ordd`, com a web) e 11,7 MB (`ord`).
+* **`docs/instalacao-windows.md`:** requisitos, arquivos e SHA-256, `ord.toml`, `migrate up`, `secrets init`, `service install`, firewall, primeiro owner, primeira instância, atualização, backup e remoção. Cada comando foi conferido com o código.
+  * O guia registra o limite da DPAPI: a chave não abre em outro computador, e o caminho de recuperação é redefinir as senhas das instâncias com `config set` e recadastrar o TOTP.
+
 ---
 
 ## Apêndice A — Histórico de Revisões

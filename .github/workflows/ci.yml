@@ -66,3 +66,40 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+
+  # valida o .goreleaser.yaml e o build de release a cada push, sem publicar nada (spec 15.4)
+  release-snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean
+      - name: confere versao embutida e conteudo do zip
+        run: |
+          set -e
+          exe=$(find dist -name ordd.exe | head -1)
+          ver=$(jq -r .version dist/metadata.json)
+          echo "versao do snapshot: $ver"
+          # com -trimpath o go version -m nao mostra o -ldflags: confere a string no binario
+          grep -aq -- "$ver" "$exe"
+          zip=$(ls dist/toxicloopz_*_windows_amd64.zip)
+          unzip -l "$zip" | tee /tmp/zip
+          for f in ordd.exe ord.exe docs/instalacao-windows.md; do grep -q "$f" /tmp/zip; done

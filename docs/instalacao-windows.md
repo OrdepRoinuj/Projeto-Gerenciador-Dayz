@@ -1,0 +1,155 @@
+# ToxicLoopZ no Windows: instalação
+
+Guia da Divisão ADM do DIE para instalar o ToxicLoopZ (`ordd`, o daemon, e `ord`, a CLI) num servidor Windows. Os detalhes de cada regra estão na spec (`ToxicLoopZ-SPEC.md`). Este guia é o caminho prático.
+
+> **Console elevado.** Os passos marcados com 🛡 precisam de um PowerShell aberto como Administrador. A CLI `ord` também roda elevada: o pipe local do daemon só aceita Administrators, SYSTEM e a conta do serviço.
+
+## 1. Requisitos
+
+* Windows 10/11 ou Windows Server 2019+, 64 bits.
+* Espaço em disco: cerca de 3 GB por instalação do DayZ Server, mais os mods. As instâncias compartilham o depósito de mods, mas cada uma tem a sua cópia do servidor.
+* Uma conta Steam **dedicada** que possua o DayZ, para baixar o servidor e os mods do Workshop. A senha e o código do Steam Guard só passam pela memória no login (`ord steam auth`) e nunca são gravados.
+* Saída para a internet (Steam e Workshop). As portas UDP das instâncias são abertas pelo próprio ToxicLoopZ no Windows Firewall (passo 7).
+
+## 2. Arquivos
+
+1. Baixe `toxicloopz_<versão>_windows_amd64.zip` da página de releases do projeto e confira o SHA-256 com o `checksums.txt` da mesma release:
+
+   ```powershell
+   Get-FileHash .\toxicloopz_*_windows_amd64.zip -Algorithm SHA256
+   ```
+
+2. Extraia `ordd.exe` e `ord.exe` numa pasta só deles, por exemplo `C:\Program Files\ToxicLoopZ\`, e coloque essa pasta no `PATH` do sistema.
+3. Baixe o SteamCMD do site oficial da Valve e extraia em `C:\ToxicLoopZ\steamcmd\`. O ToxicLoopZ procura `C:\ToxicLoopZ\steamcmd\steamcmd.exe` por padrão (`ORD_STEAMCMD_PATH` muda o caminho).
+
+Pastas padrão (`ORD_DATA_DIR` muda a raiz):
+
+| Pasta | Conteúdo |
+| :--- | :--- |
+| `C:\ToxicLoopZ\config\` | `ord.toml` e a chave mestra (`master.key.dpapi`) |
+| `C:\ToxicLoopZ\data\` | banco `ord.db` |
+| `C:\ToxicLoopZ\depot\` | mods versionados |
+| `C:\ToxicLoopZ\instances\` | uma pasta por instância |
+| `C:\ToxicLoopZ\logs\` | `ordd.log` |
+
+## 3. Configuração (opcional)
+
+Sem `ord.toml` valem os padrões. Para mudar algo, crie `C:\ToxicLoopZ\config\ord.toml` com as chaves em minúsculas e sem o prefixo `ORD_`. Exemplo:
+
+```toml
+shutdown_timeout_sec = 120
+# API web (ord-web): sem jwt_secret a API HTTP nao sobe, so o pipe local
+jwt_secret = "troque-por-pelo-menos-32-caracteres-aleatorios"
+api_bind = "127.0.0.1:8740"
+# discord_webhook_url = "https://discord.com/api/webhooks/..."
+```
+
+O `ord.toml` pode conter segredos (`jwt_secret`, `discord_webhook_url`). A pasta `config\` recebe uma ACL restrita no passo 6.
+
+## 4. Banco 🛡
+
+```powershell
+ordd migrate up
+```
+
+Rode de novo a cada atualização do ToxicLoopZ (passo 10): o daemon não sobe com migrações pendentes.
+
+## 5. Chave mestra 🛡
+
+```powershell
+ordd secrets init
+```
+
+* Gera a chave que cifra as senhas RCon, as senhas do `serverDZ.cfg` e os segredos TOTP.
+* A chave fica em `C:\ToxicLoopZ\config\master.key.dpapi`, protegida pela DPAPI do Windows. Só Administrators, SYSTEM, quem rodou o comando e o serviço (só leitura) acessam o arquivo.
+* **A chave só abre neste computador.** Se você já usava `ORD_MASTER_KEY_FILE` ou `ORD_MASTER_KEY`, o `init` migra essa mesma chave. Depois de conferir com `ordd doctor`, tire a variável da configuração e apague o arquivo antigo.
+* Trocar a chave mais tarde: pare o serviço e rode `ordd secrets rotate-master-key --yes`. Faça um backup do `ord.db` antes.
+
+## 6. Serviço 🛡
+
+```powershell
+ordd service install
+Start-Service ToxicLoopZDaemon
+ordd service status
+```
+
+O `service install`:
+
+* registra o serviço `ToxicLoopZDaemon` com início automático, na conta virtual `NT SERVICE\ToxicLoopZDaemon` (nunca LocalSystem);
+* configura o PRESHUTDOWN, para desligar as instâncias com segurança quando o Windows reinicia;
+* dá à conta do serviço acesso a `C:\ToxicLoopZ` e reaplica a ACL restrita nas pastas com senhas das instâncias;
+* cria as regras de firewall das instâncias que já existem.
+
+Ele recusa a instalação se não houver chave mestra (passo 5).
+
+Parar ou reiniciar o serviço **não derruba as instâncias**: elas continuam rodando e o daemon retoma o monitoramento quando volta.
+
+## 7. Firewall 🛡
+
+Depois de criar ou excluir instâncias (passo 9):
+
+```powershell
+ordd firewall sync
+```
+
+Ele abre só as portas UDP do jogo de cada instância, amarradas ao `DayZServer_x64.exe` dela, e bloqueia a porta RCon de fora. O RCon só escuta em `127.0.0.1`.
+
+## 8. Usuários da web (se usar o `ord-web`) 🛡
+
+```powershell
+ordd auth init-owner --username seu_usuario
+```
+
+* A senha é pedida no console. O comando mostra a URI `otpauth://` do TOTP: cole no app autenticador. O QR também aparece na web, em Minha conta.
+* Outros usuários: `ordd auth user-add --username nome` seguido de `ordd auth role nome admin|moderator|viewer [--instance <slug>]`.
+* A web abre em `http://127.0.0.1:8740`. Para acesso remoto, configure HTTPS (`tls_cert_file`/`tls_key_file`) antes de mudar `api_bind`.
+
+## 9. Primeira instância 🛡
+
+```powershell
+ord steam auth --user sua_conta_steam
+ord instance create chernarus_1 --name "DIE Chernarus #1" --map chernarusplus --wait
+ordd firewall sync
+ord instance start chernarus_1
+ord instance inspect chernarus_1
+```
+
+* `steam auth` faz o login uma vez, com o Steam Guard. A sessão fica no cache do SteamCMD.
+* `create` baixa o DayZ Server (cerca de 3 GB) e clona a missão vanilla para `ord.chernarusplus`.
+* Mods: `ord mod add chernarus_1 <id ou link do Workshop> --type mod`. Depois, `ord mod check --slug chernarus_1` e `ord mod sync chernarus_1`.
+
+Confira tudo com:
+
+```powershell
+ordd doctor
+```
+
+## 10. Atualizar o ToxicLoopZ 🛡
+
+```powershell
+Stop-Service ToxicLoopZDaemon
+# troque ordd.exe e ord.exe pelos da versao nova
+ordd migrate up
+Start-Service ToxicLoopZDaemon
+ordd doctor
+```
+
+As instâncias continuam no ar durante a troca.
+
+## 11. Backup e recuperação
+
+* **Diário:** as instâncias têm backup próprio (`ord backup create <slug>`, `backup_cron`).
+* **O próprio ToxicLoopZ:** copie `C:\ToxicLoopZ\data\ord.db` e `C:\ToxicLoopZ\config\` com o serviço parado (ou use o backup do Windows).
+* **Limite da DPAPI:** o `master.key.dpapi` não abre em outro computador. Se o servidor for perdido, o banco restaurado abre, mas os segredos cifrados não. Nesse caso:
+  * Redefina as senhas de cada instância: `ord instance config set <slug> rcon_password=<nova> admin_password=<nova> [password=<nova>]`. Elas valem no próximo boot. Limpe o histórico do PowerShell depois, porque a senha fica na linha de comando.
+  * Os usuários da web recadastram o TOTP.
+
+## 12. Remover 🛡
+
+```powershell
+ordd service uninstall
+```
+
+* As instâncias continuam rodando. Pare cada uma antes (`ord instance stop <slug>`) se for remover tudo.
+* `ord instance delete <slug> --purge-files --yes` apaga uma instância.
+* As regras de firewall de instâncias excluídas saem no próximo `ordd firewall sync`.
