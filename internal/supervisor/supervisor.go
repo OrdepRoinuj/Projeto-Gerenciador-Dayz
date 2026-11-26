@@ -51,11 +51,15 @@ type Options struct {
 	Box    *secrets.Box
 	Logger *slog.Logger
 
-	RestartBackoff time.Duration // espera antes de um reinicio automatico; padrao 5 s
-	StableAfter    time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
-	WarnUnit       time.Duration // unidade dos avisos de restart; padrao 1 min (testes usam menos)
-	AfterBoot      AfterBootFunc // opcional; chamado depois de cada boot que chega a running
-	Now            func() time.Time
+	RestartBackoff  time.Duration // espera antes de um reinicio automatico; padrao 5 s
+	StableAfter     time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
+	WarnUnit        time.Duration // unidade dos avisos de restart; padrao 1 min (testes usam menos)
+	AfterBoot       AfterBootFunc // opcional; chamado depois de cada boot que chega a running
+	MetricsInterval time.Duration // amostragem de CPU/RAM; padrao 5 s
+	// OnEvent recebe acontecimentos que nao viram mudanca de status (ex.: restart por memoria),
+	// para auditoria e alertas. Opcional.
+	OnEvent func(id, action string, meta map[string]any)
+	Now     func() time.Time
 }
 
 // Supervisor coordena todas as instancias de um host.
@@ -80,7 +84,11 @@ type Supervisor struct {
 type LiveInfo struct {
 	Players    int
 	MaxPlayers int
-	At         time.Time
+	At         time.Time // ultimo A2S; zero = ainda sem leitura
+
+	CPUPercent float64 // uso de CPU do processo, em % do host (todos os nucleos = 100)
+	PrivateMB  int64   // PrivateUsage (spec §5.5.2)
+	MetricsAt  time.Time
 }
 
 // Live devolve o ultimo A2S da instancia, se ela esta vigiada e a leitura e recente.
@@ -91,7 +99,17 @@ func (s *Supervisor) Live(id string) (LiveInfo, bool) {
 		return LiveInfo{}, false
 	}
 	li, ok := s.live[id]
-	if !ok || s.opt.Now().Sub(li.At) > 3*s.cfg.LivenessInterval+10*time.Second {
+	if !ok {
+		return LiveInfo{}, false
+	}
+	now := s.opt.Now()
+	if now.Sub(li.At) > 3*s.cfg.LivenessInterval+10*time.Second {
+		li.Players, li.MaxPlayers, li.At = 0, 0, time.Time{} // A2S velho: so as metricas valem
+	}
+	if now.Sub(li.MetricsAt) > 3*s.opt.MetricsInterval {
+		li.CPUPercent, li.PrivateMB, li.MetricsAt = 0, 0, time.Time{}
+	}
+	if li.At.IsZero() && li.MetricsAt.IsZero() {
 		return LiveInfo{}, false
 	}
 	return li, true
@@ -100,16 +118,27 @@ func (s *Supervisor) Live(id string) (LiveInfo, bool) {
 func (s *Supervisor) setLive(id string, info *a2s.ServerInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	li := s.live[id]
 	if info == nil {
-		delete(s.live, id)
-		return
+		li.Players, li.MaxPlayers, li.At = 0, 0, time.Time{}
+	} else {
+		li.Players, li.MaxPlayers, li.At = info.Players, info.MaxPlayers, s.opt.Now()
 	}
-	s.live[id] = LiveInfo{Players: info.Players, MaxPlayers: info.MaxPlayers, At: s.opt.Now()}
+	s.live[id] = li
+}
+
+func (s *Supervisor) setMetrics(id string, cpu float64, privateMB int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	li := s.live[id]
+	li.CPUPercent, li.PrivateMB, li.MetricsAt = cpu, privateMB, s.opt.Now()
+	s.live[id] = li
 }
 
 type watcher struct {
-	cancel   context.CancelFunc
-	stopping atomic.Bool // marcado por Stop antes do #shutdown: a saida que vier e esperada
+	memRestart atomic.Bool // restart por memoria ja disparado
+	cancel     context.CancelFunc
+	stopping   atomic.Bool // marcado por Stop antes do #shutdown: a saida que vier e esperada
 }
 
 // New cria o Supervisor. Chame Reconcile (ou Run) antes de aceitar comandos.
@@ -122,6 +151,9 @@ func New(o Options) *Supervisor {
 	}
 	if o.WarnUnit <= 0 {
 		o.WarnUnit = time.Minute
+	}
+	if o.MetricsInterval <= 0 {
+		o.MetricsInterval = 5 * time.Second
 	}
 	if o.Now == nil {
 		o.Now = time.Now

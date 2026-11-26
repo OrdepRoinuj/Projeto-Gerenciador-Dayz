@@ -197,6 +197,14 @@ func TestDaemonUnreachableAndRemoteURL(t *testing.T) {
 	_, err = c.Health(ctxT(t))
 	assert.Equal(t, cli.ExitDaemonUnreachable, cli.Code(err))
 
+	t.Setenv(api.CLIKeyEnv, "")
 	_, err = api.NewClient("https://ord.exemplo.com")
+	assert.Equal(t, cli.ExitAuth, cli.Code(err), "remoto sem API key")
+	t.Setenv(api.CLIKeyEnv, "ord_sk_x_y")
+	_, err = api.NewClient("http://ord.exemplo.com")
+	assert.Equal(t, cli.ExitUsage, cli.Code(err), "http fora do loopback mandaria a key em texto puro")
+	_, err = api.NewClient("https://ord.exemplo.com/caminho")
 	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	_, err = api.NewClient("https://ord.exemplo.com")
+	require.NoError(t, err)
 }

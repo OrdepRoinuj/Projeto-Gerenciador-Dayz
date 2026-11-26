@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, apiText, type Instance, type ModFull, type Revision, type RoleName, type Settings } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
-import { duration, statusLabel, statusTone } from "../format";
+import { duration, memory, playersText, statusLabel, statusTone } from "../format";
 import { useLifecycle } from "../actions";
 import { useDialogs } from "../components/Dialogs";
 
@@ -163,7 +163,9 @@ function Summary({ inst }: { inst: Instance }) {
       <div className="card">
         <h2>Execução</h2>
         <dl className="facts">
-          <Fact k="Jogadores" v={rt.live ? `${rt.live.players} / ${rt.live.max_players}` : "—"} />
+          <Fact k="Jogadores" v={playersText(rt.live, inst.server_cfg.max_players)} />
+          <Fact k="CPU" v={rt.live?.metrics_at ? `${rt.live.cpu_percent.toLocaleString("pt-BR")}% do host` : "—"} />
+          <Fact k="RAM (privada)" v={rt.live?.metrics_at ? memory(rt.live.private_mb) : "—"} />
           <Fact k="Uptime" v={rt.pid_started_at ? duration(now - rt.pid_started_at) : "—"} />
           <Fact k="PID" v={rt.pid ?? "—"} mono />
           <Fact k="Readiness" v={rt.last_ready_ms ? duration(rt.last_ready_ms) : "—"} />

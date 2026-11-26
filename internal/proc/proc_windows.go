@@ -244,6 +244,16 @@ func (p *Process) PrivateBytes() (uint64, error) {
 	return uint64(m.privateUsage), nil
 }
 
+// CPUTime devolve o tempo de CPU acumulado (kernel + usuario) do processo.
+func (p *Process) CPUTime() (time.Duration, error) {
+	var created, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(p.h, &created, &exit, &kernel, &user); err != nil {
+		return 0, fmt.Errorf("proc: GetProcessTimes: %w", err)
+	}
+	ticks := func(f windows.Filetime) int64 { return int64(f.HighDateTime)<<32 | int64(f.LowDateTime) }
+	return time.Duration(ticks(kernel)+ticks(user)) * 100, nil // unidades de 100 ns
+}
+
 // Affinity devolve a mascara de CPU atual do processo.
 func (p *Process) Affinity() (uint64, error) {
 	var procMask, sysMask uintptr

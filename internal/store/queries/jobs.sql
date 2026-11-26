@@ -32,3 +32,10 @@ UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 
 -- name: ListRecentJobs :many
 SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at
 FROM jobs WHERE queue = ? ORDER BY seq DESC LIMIT ?;
+
+-- name: ListFailedJobsSince :many
+SELECT id, queue, instance_id, job_type, error_message, finished_at FROM jobs
+WHERE status = 'failed' AND finished_at > ? ORDER BY finished_at, seq;
+
+-- name: AuditHead :one
+SELECT id, hash FROM audit_logs ORDER BY id DESC LIMIT 1;

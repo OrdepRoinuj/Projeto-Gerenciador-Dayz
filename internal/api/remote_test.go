@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -327,4 +329,52 @@ func TestRemotePlayersWipesAndAuditFilters(t *testing.T) {
 	}
 	resp, _ = h.do("GET", "/v1/audit", viewer, nil, nil)
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+}
+
+// TestRemoteCLIClient: o mesmo api.Client da CLI fala com a API HTTP usando a API key.
+func TestRemoteCLIClient(t *testing.T) {
+	h := newRemote(t)
+	ctx := context.Background()
+	owner, err := h.svc.UserPrincipal(ctx, mustUserID(t, h), "")
+	require.NoError(t, err)
+	k, err := h.svc.CreateAPIKey(ctx, owner.ID, "ci", auth.RoleModerator, "chernarus_1", time.Hour)
+	require.NoError(t, err)
+
+	t.Setenv(api.CLIKeyEnv, k.Plain)
+	c, err := api.NewClient(h.url) // httptest: http://127.0.0.1:porta (loopback)
+	require.NoError(t, err)
+	hl, err := c.Health(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "teste", hl.Version)
+	list, err := c.ListInstances(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 1, "key restrita a chernarus_1")
+	_, err = c.Start(ctx, "chernarus_1")
+	require.NoError(t, err, "moderator inicia")
+	_, err = c.Start(ctx, "deerisle_1")
+	assert.Equal(t, cli.ExitAuth, cli.Code(err), "fora do escopo da key")
+	_, err = c.Relink(ctx, "chernarus_1")
+	assert.Equal(t, cli.ExitAuth, cli.Code(err), "relink exige admin")
+
+	t.Setenv(api.CLIKeyEnv, k.Plain+"x")
+	bad, err := api.NewClient(h.url)
+	require.NoError(t, err)
+	_, err = bad.Health(ctx)
+	assert.Equal(t, cli.ExitAuth, cli.Code(err), "key errada")
+
+	rows, _ := h.st.R.ListAuditChain(ctx)
+	found := false
+	for _, r := range rows {
+		if r.Action == "instance.start" && r.ActorType == "api_key" && strings.HasPrefix(r.ActorID, "ord_sk_") {
+			found = true
+		}
+	}
+	assert.True(t, found, "acao auditada com o prefixo da key, nunca a key inteira")
+}
+
+func mustUserID(t *testing.T, h *remote) string {
+	t.Helper()
+	u, err := h.st.R.GetUserByName(context.Background(), "dono")
+	require.NoError(t, err)
+	return u.ID
 }

@@ -1682,6 +1682,25 @@ Comportamento:
   * **Configurações (Owner):** usuários (criar, com QR do TOTP mostrado uma vez; papéis globais ou por instância; desabilitar; trocar senha e TOTP com MFA) e API keys (criar com MFA, com a key mostrada uma vez; revogar).
   * **Minha conta** (todos, pelo nome no rodapé): trocar a própria senha (encerra todas as sessões) e configurar ou trocar o próprio TOTP.
 
+### 12.8 Implementação (F2, fatia 5): telemetria, alertas e CLI remota
+
+* **Telemetria:**
+  * A cada 5 s, o supervisor lê o tempo de CPU (`GetProcessTimes`) e o `PrivateUsage` de cada instância vigiada.
+  * `runtime.live` passa a ter `cpu_percent` (em % do host: todos os núcleos = 100), `private_mb` e `metrics_at`. `at = 0` indica A2S sem leitura recente, e os jogadores ficam desconhecidos.
+  * Os cards da Visão geral e o detalhe mostram CPU e RAM.
+* **Restart por memória (`mem_restart_mb`, §5.5.2):** estava só gravado; agora é aplicado. Acima do limite, o daemon faz um restart seguro com os avisos da instância, uma vez por processo.
+  * O evento `instance.mem_restart` vai para a auditoria (ator `system`) e para o Discord.
+* **Alertas (`ORD_DISCORD_WEBHOOK_URL`, pacote `internal/alerts`):**
+  * **URL aceita:** só webhook `https://discord.com/api/webhooks/...`. Fora disso, o daemon recusa iniciar (exit 3). A URL nunca vai para log.
+  * **O que é alertado:** mudança de status para `crashed`, `crash_loop` (com a última falha de boot) e `frozen`; recuperação para `running`; jobs que falharam; e restart por memória.
+  * **Âncora da auditoria (§8.1):** o id e o hash mais recentes da cadeia, 1 min depois do boot e depois a cada 24 h.
+  * **Envio:** fila sem bloqueio (100 itens) e uma nova tentativa num 429, respeitando `retry_after`. As menções ficam desligadas (`allowed_mentions` vazio).
+* **CLI remota:**
+  * `ord --api-url https://host[:porta]` usa a API key de `ORD_CLI_API_KEY`; sem a key, exit 5.
+  * `http://` só é aceito para 127.0.0.1 ou localhost, porque fora disso a key iria em texto puro.
+  * A auditoria registra o prefixo da key (`ord_sk_<prefixo>`), nunca a key inteira.
+  * As ações que exigem MFA continuam fora do alcance de API keys.
+
 ---
 
 ## 13. Editor de Conteúdo [F3]

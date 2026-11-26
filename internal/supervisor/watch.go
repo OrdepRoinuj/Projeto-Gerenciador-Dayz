@@ -44,6 +44,9 @@ func (s *Supervisor) watchLoop(ctx context.Context, w *watcher, id string, p *pr
 
 	live := time.NewTicker(s.cfg.LivenessInterval)
 	defer live.Stop()
+	metrics := time.NewTicker(s.opt.MetricsInterval)
+	defer metrics.Stop()
+	var sampler cpuSampler
 	stable := time.NewTimer(s.opt.StableAfter)
 	defer stable.Stop()
 	failures := 0
@@ -60,6 +63,8 @@ func (s *Supervisor) watchLoop(ctx context.Context, w *watcher, id string, p *pr
 			return
 		case <-stable.C:
 			s.resetCrashCount(id)
+		case <-metrics.C:
+			s.sampleMetrics(ctx, w, id, p, &sampler)
 		case <-live.C:
 			if w.stopping.Load() {
 				continue

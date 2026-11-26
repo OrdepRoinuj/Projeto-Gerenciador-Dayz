@@ -41,11 +41,14 @@ type Runtime struct {
 	NextRestartAt        *int64          `json:"next_restart_at"` // proximo disparo do restart_cron (ms), se houver
 }
 
-// Live e o ultimo A2S_INFO da instancia.
+// Live e a leitura ao vivo da instancia: ultimo A2S_INFO e metricas do processo.
 type Live struct {
-	Players    int   `json:"players"`
-	MaxPlayers int   `json:"max_players"`
-	At         int64 `json:"at"`
+	Players    int     `json:"players"`
+	MaxPlayers int     `json:"max_players"`
+	At         int64   `json:"at"` // 0 = sem A2S recente (jogadores desconhecidos)
+	CPUPercent float64 `json:"cpu_percent"`
+	PrivateMB  int64   `json:"private_mb"`
+	MetricsAt  int64   `json:"metrics_at"` // 0 = sem metricas recentes
 }
 
 type Paths struct {

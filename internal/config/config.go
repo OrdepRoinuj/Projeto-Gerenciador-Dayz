@@ -95,6 +95,8 @@ type Config struct {
 	JWTAccessTTL  time.Duration
 	JWTRefreshTTL time.Duration
 
+	DiscordWebhookURL string // ORD_DISCORD_WEBHOOK_URL (sensivel: contem o token)
+
 	ShutdownTimeout  time.Duration // 30 s .. 240 s
 	RPTInspect       time.Duration
 	ReadyTimeout     time.Duration
@@ -171,7 +173,7 @@ var knownKeys = []string{
 	"log_level", "log_format", "steamcmd_retries", "steam_user",
 	"mod_check_interval", "server_check_interval", "client_update_max_delay", "depot_keep_versions",
 	"log_retention_days", "wipe_retention_days", "config_history_max",
-	"api_bind", "api_public_url", "cors_origins", "tls_cert_file", "tls_key_file", "jwt_secret", "jwt_access_ttl", "jwt_refresh_ttl",
+	"api_bind", "api_public_url", "cors_origins", "tls_cert_file", "tls_key_file", "jwt_secret", "jwt_access_ttl", "jwt_refresh_ttl", "discord_webhook_url",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -247,6 +249,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		JWTSecret:            v.GetString("jwt_secret"),
 		JWTAccessTTL:         v.GetDuration("jwt_access_ttl"),
 		JWTRefreshTTL:        v.GetDuration("jwt_refresh_ttl"),
+		DiscordWebhookURL:    v.GetString("discord_webhook_url"),
 		ShutdownTimeout:      time.Duration(v.GetInt("shutdown_timeout_sec")) * time.Second,
 		RPTInspect:           time.Duration(v.GetInt("rpt_inspect_sec")) * time.Second,
 		ReadyTimeout:         time.Duration(v.GetInt("ready_timeout_sec")) * time.Second,

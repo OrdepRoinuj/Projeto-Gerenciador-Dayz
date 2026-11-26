@@ -28,6 +28,16 @@ export function duration(ms: number): string {
   return `${s}s`;
 }
 
+/** Memoria em MB: "812 MB" ou "9,8 GB". */
+export function memory(mb: number): string {
+  return mb >= 1024 ? `${(mb / 1024).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} GB` : `${mb} MB`;
+}
+
+/** Jogadores do ultimo A2S, ou "—" sem leitura recente. */
+export function playersText(live: { players: number; max_players: number; at: number } | null, max: number): string {
+  return live && live.at > 0 ? `${live.players} / ${live.max_players || max}` : `— / ${max}`;
+}
+
 /** Contagem regressiva "01:12:40". */
 export function clock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));

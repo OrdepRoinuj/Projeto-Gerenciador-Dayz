@@ -78,7 +78,7 @@ func New(version string, stdio IO) *cobra.Command {
 	root.SetErr(stdio.Err)
 	root.SetIn(stdio.In)
 	pf := root.PersistentFlags()
-	pf.StringVar(&g.apiURL, "api-url", "", `endpoint do daemon (padrao: pipe local; "pipe:<nome>" para outro pipe)`)
+	pf.StringVar(&g.apiURL, "api-url", "", `endpoint do daemon: pipe local (padrao), "pipe:<nome>" ou https://host para acesso remoto com a API key em ORD_CLI_API_KEY`)
 	pf.BoolVar(&g.json, "json", false, "saida em JSON")
 	pf.BoolVarP(&g.quiet, "quiet", "q", false, "sem mensagens de progresso")
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return cli.WithCode(cli.ExitUsage, err) })

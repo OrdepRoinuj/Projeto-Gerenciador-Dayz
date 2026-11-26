@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/natefinch/lumberjack.v2"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/alerts"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/api"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
@@ -47,6 +48,7 @@ type daemon struct {
 	bk   *backup.Service
 	set  *settings.Service
 	auth *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
+	al   *alerts.Service
 	pipe string
 }
 
@@ -123,8 +125,23 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		_ = st.Close()
 		return fail(cli.ExitConfig, fmt.Errorf("%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending))
 	}
+	if cfg.DiscordWebhookURL != "" {
+		if err := alerts.ValidateWebhook(cfg.DiscordWebhookURL); err != nil {
+			_ = st.Close()
+			return fail(cli.ExitConfig, err)
+		}
+	}
+	al := &alerts.Service{URL: cfg.DiscordWebhookURL, Store: st, Log: log.With("component", "alerts")}
+	aud := audit.New(st)
+	// Acontecimentos do supervisor sem mudanca de status (ex.: restart por memoria): auditoria + alerta.
+	onEvent := func(id, action string, meta map[string]any) {
+		ectx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = aud.Record(ectx, audit.Entry{ActorType: audit.ActorSystem, ActorID: "ordd", InstanceID: id, Action: action, Result: audit.ResultSuccess, Metadata: meta})
+		al.Event(id, action, meta)
+	}
 	bk := &backup.Service{Cfg: cfg, Store: st, Log: log}
-	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot})
+	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot, OnEvent: onEvent})
 	bk.Lock = sup
 	q := jobs.New(st, log)
 	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, Log: log.With("component", "steamcmd")}
@@ -133,7 +150,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
-	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe}
+	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe, al: al}
 	if cfg.JWTSecret != "" {
 		d.auth = newAuth(cfg, st, box)
 	}
@@ -160,6 +177,12 @@ func (d *daemon) body(ctx context.Context) error {
 	go func() { d.upd.Run(uctx); close(udone) }()
 	bdone := make(chan struct{})
 	go func() { d.bk.RunScheduled(uctx, 30*time.Second); close(bdone) }()
+	adone := make(chan struct{})
+	go func() { d.al.Run(uctx); close(adone) }()
+	defer func() { stopUpd(); <-adone }()
+	if d.al.Enabled() {
+		d.log.Info("alertas do Discord ligados")
+	}
 	defer func() { stopUpd(); <-bdone }()
 	defer func() { stopUpd(); <-udone }()
 	go func() {

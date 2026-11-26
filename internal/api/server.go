@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -167,7 +168,14 @@ func (s *Server) instanceView(ctx context.Context, id string) (Instance, error) 
 	v := toInstance(inst, cfg, mods)
 	if ls, ok := s.Sup.(liveSource); ok {
 		if li, ok := ls.Live(id); ok {
-			v.Runtime.Live = &Live{Players: li.Players, MaxPlayers: li.MaxPlayers, At: li.At.UnixMilli()}
+			l := &Live{Players: li.Players, MaxPlayers: li.MaxPlayers, CPUPercent: math.Round(li.CPUPercent*10) / 10, PrivateMB: li.PrivateMB}
+			if !li.At.IsZero() {
+				l.At = li.At.UnixMilli()
+			}
+			if !li.MetricsAt.IsZero() {
+				l.MetricsAt = li.MetricsAt.UnixMilli()
+			}
+			v.Runtime.Live = l
 		}
 	}
 	if inst.RestartCron != nil && *inst.RestartCron != "" && inst.Status == "running" {

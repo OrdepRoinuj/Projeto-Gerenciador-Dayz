@@ -37,7 +37,12 @@ export interface Me {
 export interface Live {
   players: number;
   max_players: number;
+  /** 0 = sem A2S recente: jogadores desconhecidos. */
   at: number;
+  cpu_percent: number;
+  private_mb: number;
+  /** 0 = sem metricas recentes. */
+  metrics_at: number;
 }
 
 export interface Mod {

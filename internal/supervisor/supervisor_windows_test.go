@@ -530,3 +530,39 @@ func TestRConSendAndACL(t *testing.T) {
 	assert.NotContains(t, sddl, ";;;BU)")
 	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
 }
+
+func TestMemoryRestartAndMetrics(t *testing.T) { // spec §5.5.2
+	e := newEnv(t, "normal", nil)
+	events := make(chan map[string]any, 4)
+	e.sup.Close()
+	e.sup = supervisor.New(supervisor.Options{Config: e.cfg, Store: e.st, Box: e.box, Logger: slog.New(slog.DiscardHandler),
+		RestartBackoff: 200 * time.Millisecond, StableAfter: time.Hour, MetricsInterval: 100 * time.Millisecond, WarnUnit: time.Millisecond,
+		OnEvent: func(id, action string, meta map[string]any) {
+			if action == "instance.mem_restart" {
+				// desliga o limite para o boot seguinte nao reiniciar de novo
+				_, _ = e.st.Write.Exec(`UPDATE instances SET mem_restart_mb = NULL WHERE id = ?`, id)
+				events <- meta
+			}
+		}})
+	_, err := e.st.Write.Exec(`UPDATE instances SET mem_restart_mb = 1, shutdown_warn_mins_json = '[]' WHERE id = ?`, e.id)
+	require.NoError(t, err)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	firstPID := *e.inst().Pid
+
+	select {
+	case meta := <-events:
+		assert.Greater(t, meta["private_mb"], int64(1), "PrivateUsage do processo acima do limite de 1 MB")
+	case <-time.After(15 * time.Second):
+		t.Fatal("restart por memoria nao disparou")
+	}
+	require.Eventually(t, func() bool {
+		i := e.inst()
+		return i.Status == supervisor.StatusRunning && i.Pid != nil && *i.Pid != firstPID
+	}, 30*time.Second, 100*time.Millisecond, "instancia voltou com outro processo")
+
+	require.Eventually(t, func() bool {
+		li, ok := e.sup.Live(e.id)
+		return ok && li.PrivateMB > 0 && !li.MetricsAt.IsZero()
+	}, 5*time.Second, 50*time.Millisecond, "metricas de CPU/RAM disponiveis")
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}

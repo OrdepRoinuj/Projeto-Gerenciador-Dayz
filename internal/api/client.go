@@ -3,12 +3,14 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/user"
 	"strings"
 
@@ -18,9 +20,14 @@ import (
 )
 
 // Client fala com o daemon pelo pipe local.
+// CLIKeyEnv e a variavel com a API key da CLI em acesso remoto (spec §7.2).
+const CLIKeyEnv = "ORD_CLI_API_KEY"
+
 type Client struct {
 	hc    *http.Client
 	actor string
+	base  string // "http://ordd" no pipe; a URL do daemon em acesso remoto
+	token string // API key (so remoto)
 }
 
 // NewClient cria um cliente. apiURL vazio usa o pipe padrao; "pipe:<nome>" escolhe outro pipe.
@@ -32,7 +39,7 @@ func NewClient(apiURL string) (*Client, error) {
 	case strings.HasPrefix(apiURL, "pipe:"):
 		name = strings.TrimPrefix(apiURL, "pipe:")
 	case strings.HasPrefix(apiURL, "https://"), strings.HasPrefix(apiURL, "http://"):
-		return nil, cli.Codef(cli.ExitUsage, "acesso remoto (%s) entra na F2; use o pipe local", apiURL)
+		return newRemoteClient(apiURL)
 	default:
 		return nil, cli.Codef(cli.ExitUsage, "--api-url invalido: %s", apiURL)
 	}
@@ -42,11 +49,43 @@ func NewClient(apiURL string) (*Client, error) {
 	}
 	return &Client{
 		actor: actor,
+		base:  "http://ordd",
 		hc: &http.Client{Transport: &http.Transport{
 			DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return dialPipe(ctx, name) },
 			DisableKeepAlives: true,
 		}},
 	}, nil
+}
+
+// newRemoteClient fala com a API HTTP do ordd [F2] usando a API key de ORD_CLI_API_KEY. HTTP sem
+// TLS so e aceito para o loopback (tunel ou proxy local); fora dele a key iria em texto puro.
+func newRemoteClient(apiURL string) (*Client, error) {
+	u, err := url.Parse(strings.TrimRight(apiURL, "/"))
+	if err != nil || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return nil, cli.Codef(cli.ExitUsage, "--api-url invalido: %s (use https://host[:porta])", apiURL)
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return nil, cli.Codef(cli.ExitUsage, "http:// so para 127.0.0.1/localhost; use https:// para %s", host)
+		}
+	}
+	key := strings.TrimSpace(os.Getenv(CLIKeyEnv))
+	if key == "" {
+		return nil, cli.Codef(cli.ExitAuth, "acesso remoto exige a API key em %s (crie com ordd auth create-key)", CLIKeyEnv)
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	return &Client{hc: &http.Client{Transport: tr}, base: u.Scheme + "://" + u.Host, token: key}, nil
+}
+
+// prepare completa a requisicao: X-Ord-Actor no pipe, Bearer da API key no remoto.
+func (c *Client) prepare(req *http.Request) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		return
+	}
+	req.Header.Set(ActorHeader, c.actor)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
@@ -58,11 +97,11 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://ordd"+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
 	if err != nil {
 		return err
 	}
-	req.Header.Set(ActorHeader, c.actor)
+	c.prepare(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -71,7 +110,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return cli.WithCode(cli.ExitDaemonUnreachable, fmt.Errorf("ordd inacessivel (o daemon esta rodando?): %w", err))
+		return cli.WithCode(cli.ExitDaemonUnreachable, fmt.Errorf("ordd inacessivel em %s: %w", c.where(), err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -364,17 +403,17 @@ func (c *Client) RCon(ctx context.Context, id, command string) (string, error) {
 
 // Text faz um GET que devolve texto (diff) ou um fluxo (logs -f) e copia para w.
 func (c *Client) Text(ctx context.Context, path string, w io.Writer) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ordd"+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set(ActorHeader, c.actor)
+	c.prepare(req)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return cli.WithCode(cli.ExitDaemonUnreachable, fmt.Errorf("ordd inacessivel (o daemon esta rodando?): %w", err))
+		return cli.WithCode(cli.ExitDaemonUnreachable, fmt.Errorf("ordd inacessivel em %s: %w", c.where(), err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
@@ -389,4 +428,12 @@ func (c *Client) Text(ctx context.Context, path string, w io.Writer) error {
 		return nil // Ctrl+C no logs -f
 	}
 	return err
+}
+
+// where descreve o destino nas mensagens de erro (sem a API key).
+func (c *Client) where() string {
+	if c.token == "" {
+		return "o pipe local (o daemon esta rodando?)"
+	}
+	return c.base
 }

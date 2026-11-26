@@ -5,7 +5,7 @@ import { api, type AuditEvent, type Instance, type Job } from "../api";
 import { useLifecycle } from "../actions";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
-import { clock, duration, hhmm, statusLabel, statusTone } from "../format";
+import { clock, duration, hhmm, memory, playersText, statusLabel, statusTone } from "../format";
 import { Icon } from "../components/Icon";
 
 function useNow(intervalMs: number) {
@@ -33,7 +33,7 @@ export function Overview() {
   const list = instances.data ?? [];
   const running = list.filter((i) => i.runtime.status === "running");
   const crashLoop = list.filter((i) => i.runtime.status === "crash_loop").length;
-  const players = running.reduce((n, i) => n + (i.runtime.live?.players ?? 0), 0);
+  const players = running.reduce((n, i) => n + (i.runtime.live?.at ? i.runtime.live.players : 0), 0);
   const slots = running.reduce((n, i) => n + (i.runtime.live?.max_players ?? i.server_cfg.max_players), 0);
   const active = (jobs.data ?? []).filter((j) => j.status === "running" || j.status === "queued");
   const runningJobs = active.filter((j) => j.status === "running").length;
@@ -193,15 +193,19 @@ function InstanceCard({ inst, now, role }: { inst: Instance; now: number; role: 
           <>
             <div className="row">
               <span>Jogadores</span>
-              <strong>{live ? `${live.players} / ${maxP}` : `— / ${maxP}`}</strong>
+              <strong>{playersText(live, maxP)}</strong>
             </div>
             <div className="bar">
-              <span style={{ width: `${live && maxP ? (100 * live.players) / maxP : 0}%` }} />
+              <span style={{ width: `${live?.at && maxP ? (100 * live.players) / maxP : 0}%` }} />
             </div>
             <dl className="facts">
               <div>
                 <dt>CPU</dt>
-                <dd>{inst.resources.cpu_count} núcleos</dd>
+                <dd>{live?.metrics_at ? `${live.cpu_percent.toLocaleString("pt-BR")}% · ${inst.resources.cpu_count} núcleos` : `${inst.resources.cpu_count} núcleos`}</dd>
+              </div>
+              <div>
+                <dt>RAM</dt>
+                <dd>{live?.metrics_at ? memory(live.private_mb) : "—"}</dd>
               </div>
               <div>
                 <dt>Uptime</dt>
@@ -211,10 +215,7 @@ function InstanceCard({ inst, now, role }: { inst: Instance; now: number; role: 
                 <dt>Próximo restart</dt>
                 <dd>{rt.next_restart_at ? `em ${duration(rt.next_restart_at - now)}` : "sem agenda"}</dd>
               </div>
-              <div>
-                <dt>Readiness</dt>
-                <dd>{rt.last_ready_ms ? duration(rt.last_ready_ms) : "—"}</dd>
-              </div>
+
             </dl>
           </>
         )}

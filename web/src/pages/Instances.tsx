@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, type Instance } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
-import { statusLabel, statusTone } from "../format";
+import { playersText, statusLabel, statusTone } from "../format";
 import { useLifecycle } from "../actions";
 import { Icon } from "../components/Icon";
 
@@ -84,7 +84,7 @@ function Row({ inst, canOperate }: { inst: Instance; canOperate: boolean }) {
           <span className="dot" /> {statusLabel[rt.status] ?? rt.status}
         </span>
       </td>
-      <td>{rt.live ? `${rt.live.players} / ${rt.live.max_players}` : `— / ${inst.server_cfg.max_players}`}</td>
+      <td>{playersText(rt.live, inst.server_cfg.max_players)}</td>
       <td className="mono small">
         {inst.network.game_port} · {inst.network.query_port} · rcon {inst.network.rcon_port}
       </td>

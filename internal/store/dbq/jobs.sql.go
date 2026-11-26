@@ -9,6 +9,22 @@ import (
 	"context"
 )
 
+const auditHead = `-- name: AuditHead :one
+SELECT id, hash FROM audit_logs ORDER BY id DESC LIMIT 1
+`
+
+type AuditHeadRow struct {
+	ID   int64
+	Hash string
+}
+
+func (q *Queries) AuditHead(ctx context.Context) (AuditHeadRow, error) {
+	row := q.db.QueryRowContext(ctx, auditHead)
+	var i AuditHeadRow
+	err := row.Scan(&i.ID, &i.Hash)
+	return i, err
+}
+
 const cancelQueuedJob = `-- name: CancelQueuedJob :execrows
 UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 'queued'
 `
@@ -135,6 +151,50 @@ func (q *Queries) ListActiveJobs(ctx context.Context) ([]Job, error) {
 			&i.RequestedBy,
 			&i.CreatedAt,
 			&i.StartedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFailedJobsSince = `-- name: ListFailedJobsSince :many
+SELECT id, queue, instance_id, job_type, error_message, finished_at FROM jobs
+WHERE status = 'failed' AND finished_at > ? ORDER BY finished_at, seq
+`
+
+type ListFailedJobsSinceRow struct {
+	ID           string
+	Queue        string
+	InstanceID   *string
+	JobType      string
+	ErrorMessage *string
+	FinishedAt   *int64
+}
+
+func (q *Queries) ListFailedJobsSince(ctx context.Context, finishedAt *int64) ([]ListFailedJobsSinceRow, error) {
+	rows, err := q.db.QueryContext(ctx, listFailedJobsSince, finishedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListFailedJobsSinceRow{}
+	for rows.Next() {
+		var i ListFailedJobsSinceRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Queue,
+			&i.InstanceID,
+			&i.JobType,
+			&i.ErrorMessage,
 			&i.FinishedAt,
 		); err != nil {
 			return nil, err
