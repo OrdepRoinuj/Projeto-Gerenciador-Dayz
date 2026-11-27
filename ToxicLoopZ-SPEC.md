@@ -1,4 +1,4 @@
-# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.3
+# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.4
 
 > **Propósito deste documento:** Fonte de verdade técnica (*Source of Truth*) para planejamento, implementação e auditoria assistida por agentes de IA do **ToxicLoopZ**, um gerenciador local e remoto de múltiplas instâncias de servidores dedicados DayZ (SteamCMD).
 >
@@ -328,6 +328,11 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 | [F3] Ver conteúdo e resultados do validador | ✅ | ✅ | ✅ | ✅ |
 | [F3] Editar rascunho de conteúdo | ✅ | ✅ | ❌ | ❌ |
 | [F3] Publicar, descartar ou reverter conteúdo | ✅ | ✅ | ❌ | ❌ |
+| [v3.4] Ver estado do serviço e dos subsistemas (§16) | ✅ | ✅ | ❌ | ❌ |
+| [v3.4] Reiniciar ou parar o daemon pelo painel (MFA) | ✅ | ❌ | ❌ | ❌ |
+| [v3.4] Pausar ou retomar subsistemas (MFA para `liveness` e `backup_schedule`) | ✅ | ❌ | ❌ | ❌ |
+| [v3.4] Console da instância: ler (IP/GUID mascarados para Viewer) | ✅ | ✅ | ✅ | ✅ |
+| [v3.4] Console da instância: enviar comando RCon | ✅ | ✅ | ✅ | ❌ |
 
 ### 3.6 Segredos e Modelo de Ameaça
 
@@ -777,6 +782,7 @@ ordd run                              # Daemon em primeiro plano (usado pelo SCM
 ordd service install                  # Registra o serviço (conta virtual, PRESHUTDOWN) e cria regras de firewall
 ordd service uninstall
 ordd service status
+ordd service restart                  # [v3.4] Elevado: reinicia o daemon (instâncias continuam no ar), §16.2
 ordd doctor [--fix]                   # Chave mestra, migrações, cadeia de auditoria, SteamCMD, disco, e por instância: binários, BattlEye, junctions (--fix recria em instâncias paradas), portas, outro gerenciador, messages.xml, readiness > 70%, config pendente, crash_loop. Exit 1 se houver erro
 ordd migrate up
 ordd secrets init                     # Gera a chave mestra (DPAPI / arquivo)
@@ -1500,6 +1506,12 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * Nunca apagar persistência em um wipe; nunca instalar dependências da Oficina sem confirmação do operador.
 * Nunca copiar código, textos ou assets de projetos com licença proprietária usados como referência (Apêndice B).
 * Nunca adicionar dependência Go fora da lista da §2.4 (em especial ORMs, frameworks web, frameworks de DI, `logrus`/`zap`) sem antes atualizar a spec.
+* [v3.4] Nunca dar à conta `NT SERVICE\ToxicLoopZDaemon` permissão sobre o próprio objeto de serviço no SCM: os servidores DayZ rodam nessa conta. O restart pelo painel usa as ações de recuperação (§16.2).
+* [v3.4] O estado "pausado" de um subsistema MUST viver só em memória e voltar a `running` a cada boot do daemon.
+* [v3.4] Nunca entregar IP ou GUID de jogador a uma conexão de Viewer no console; mascarar no broker, antes de serializar.
+* [v3.4] O broker do console MUST usar ring buffer fixo (500 eventos ou 256 KB por instância), e o WebSocket MUST descartar lotes por cliente em vez de crescer sem limite.
+* [v3.4] Rotas fora de `/v1` (WebSockets em `/api/...`) MUST conferir o papel dentro do handler: o teste de cobertura de políticas não as enxerga.
+* [v3.4] No `ord-web`: logo só de `web/src/assets/`; a marca escrita exatamente `ToxicLoopZ`, sem maiúsculas forçadas; nenhum timer de 1 s nos componentes do *shell* (`App`, `Layout`, `Sidebar`, `AreaSwitcher`).
 
 ---
 
@@ -1543,6 +1555,15 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 | T-34 | [F3] Editar 60 vezes `types.xml` e 1 vez `cfgeconomycore.xml` no mesmo lote inicial, com `ORD_CONTENT_HISTORY_MAX = 50` | O lote inicial é removido inteiro ou mantido inteiro; `revert --batch` de qualquer lote retido restaura todos os seus arquivos. |
 | T-35 | [F3] Rascunho com `rel_path` `db/CON.xml`, `db/types.xml.` e `db/TYPES~1.XML`; depois `db/Types.xml` e `db/types.xml` | Os três primeiros são recusados; os dois últimos resultam em uma única linha no rascunho (Windows). |
 | T-36 | `apply_update` com update de servidor enquanto dois `download_mod` estão na fila | O `update_server` urgente roda logo após o job em execução, antes dos downloads enfileirados. |
+| T-37 | [v3.4] `POST /v1/service/restart` (Owner + MFA) com instância rodando | O daemon sai com `ExitSelfRestart`, o SCM o religa em uns 5 s pelas ações de recuperação, o painel reconecta, a instância segue no ar (tupla revalidada) e `service.restart` fica auditado. Validado no SCM real. |
+| T-38 | [v3.4] `restart` ou `stop` sem MFA, como Admin ou com API key | `403`, auditado como `access.denied`, serviço inalterado. |
+| T-39 | [v3.4] Pausar e retomar `updates`, e pausar `maintenance` com um `backup_cron` devido | `updates` vai a `stopped`, com banner no painel e `warn subsystems_paused` no `doctor` (via pipe); o painel continua no ar; `maintenance` pausado **não** impede o backup agendado; tudo volta ao iniciar. |
+| T-40 | [v3.4] Pausar `liveness` (com MFA) e reiniciar o daemon | Depois do boot, `liveness` volta a `running` sozinho e o banner some. |
+| T-41 | [v3.4] `say -1 teste` pela aba Console & Logs (Moderator) | Executado pela sessão RCon da instância; eco e resposta na linha do tempo junto do `.RPT`; `rcon.send` auditado com `source: instance_console`. |
+| T-42 | [v3.4] Viewer no console durante a conexão de um jogador | Barra de comandos oculta, envio pelo WebSocket recusado (`forbidden`), IP e GUID entregues como `[redacted]`. |
+| T-43 | [v3.4] 10 conexões simultâneas no console e tentativa de `RConPassword` | Comando recusado, desconexão limpa ao vencer o JWT e nenhuma goroutine vazada (`goleak`), inclusive na sessão RCon. |
+| T-44 | [v3.4] Cabeçalho da barra lateral e seletor de áreas | Logo de `web/src/assets/`; quatro linhas exatas (`ToxicLoopZ` sem maiúsculas forçadas, `DIE · Divisão ADM`, `by OrdepRoinuj`, versão vinda do daemon); dropdown só com as 2 áreas, fechando com clique fora ou `Esc`. |
+| T-45 | [v3.4] Dropdown aberto 10 s na Visão geral (com `<RestartCountdown />`) e em Serviços (com `<DaemonUptime />`) | Zero renderizações de `<AreaSwitcher />` e `<Sidebar />` durante os ticks; sem cintilamento nem perda de foco. |
 
 ---
 
@@ -1562,6 +1583,7 @@ Itens que MUST ser validados empiricamente no build atual do DayZ antes de serem
 | ~~**S-4**~~ | ✅ **Resolvido (v3.3):** o DayZ copia sozinho a DLL de `<exe>/battleye/` para o `-BEpath` no boot e a apaga se a origem faltar (`Server creation failed`). A DLL não tem `FileVersion` e a data de modificação não é confiável. Nas instalações medidas, todas as cópias tinham o mesmo SHA-256. | Regra de cópia por `FileVersion` removida; o daemon só verifica a origem (§4.6). |
 | **S-5** | O SteamCMD reescreve arquivos do Workshop no lugar ou via arquivo temporário + rename? Indício (v3.3): existem as pastas de staging `workshop/downloads` e `workshop/temp`, o que sugere download separado + move, mas falta medir. Script: `spikes/spike-s5-workshop.ps1` (snapshot do FileId do NTFS antes e comparação depois de um update real). A primeira medição (v3.3) foi **descartada**: o script lia a estrutura `BY_HANDLE_FILE_INFORMATION` desalinhada e comparava tamanho em vez de FileId; corrigido e com nova linha de base. Até a nova medição, a proibição vale como padrão seguro. | Confirma (ou relaxa) a proibição de hardlinks cache -> depot. |
 | ~~**S-6**~~ | ✅ **Resolvido (v3.3):** build 1.30.164289, mesma máquina. Vanilla (Chernarus, sem persistência): A2S 14 s, RCon 68 s. Servidor real do DIE (34 mods + 2 server mods, Deer Isle, 99 MB de `storage_1`, configs de mods geradas do zero): A2S 50 s, RCon 222 s, cerca de 8 GB de RAM. | `ORD_READY_TIMEOUT_SEC` passa de `300` para `600`; RCon é o marco de prontidão; `last_ready_ms` e aviso a 70% do prazo (§5.5). |
+| **S-9** | [v3.4] O BattlEye aceita uma sessão RCon de longa duração por instância (keep-alive a cada 30 s ou menos) **ao mesmo tempo** que as conexões curtas das ações (parar, reiniciar, boot)? E entrega os eventos `0x02` a todas as sessões logadas? | Se não aceitar, todas as ações passam a usar a sessão longa antes de ligar o console (§16.3). |
 
 ---
 
@@ -1590,6 +1612,8 @@ Itens que MUST ser validados empiricamente no build atual do DayZ antes de serem
 * Visual conforme o protótipo (`prototipo/`): fundo quase preto, vermelho de destaque `#E5383B`, Chakra Petch nos títulos, Inter no texto, JetBrains Mono em logs, portas e IDs.
 
 ### 12.2 Menu Hambúrguer
+
+> **v3.4:** o *overlay* abaixo é substituído pelo **seletor compacto de áreas** (§16.4): o dropdown mostra só as duas áreas, e as telas ficam na lista fixa da barra lateral. O texto a seguir descreve o desenho da F2.
 
 Ao abrir, o menu mostra **as duas áreas** e todas as suas telas, para trocar de área ou ir direto a uma tela:
 
@@ -2169,9 +2193,168 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
 
 ---
 
+## 16. CR-001: Gestão do Serviço, Console Interativo e Refinamentos de UI [pós-W4]
+
+> Origem: Change Request **CR-001** (Rev. 2, 2026-11-27), incorporada na v3.4 **com ajustes** feitos depois de conferir a CR contra o código. Decisão arquitetural mantida: **Opção A**, tudo dentro do `ordd`, sem um segundo serviço do sistema. Os ajustes estão marcados com **[ajuste]** e explicados na §16.6.
+
+### 16.1 Escopo
+
+1. **Tela Serviços (`/ops/services`):**
+   * Estado do `ToxicLoopZDaemon`.
+   * Reiniciar e parar o daemon pelo painel.
+   * Iniciar, parar e ver o status dos subsistemas internos.
+2. **Console & Logs** no detalhe da instância (`/ops/instances/:slug`): *tail* dos logs mais eventos do BattlEye RCon (`0x02`) mais envio de comandos RCon, numa só linha do tempo.
+3. **Identidade visual, seletor compacto de áreas e regras anti-flicker** no `ord-web`.
+
+**Fora de escopo:**
+* Um segundo serviço do sistema (*bootstrapper*) para iniciar o daemon pela web quando ele estiver parado. Iniciar um daemon parado continua sendo ação do host.
+* Qualquer pipe ligado ao `DayZServer_x64.exe` (§3.1).
+* O *overlay* de tela cheia com todas as subtelas.
+* Dependências novas em Go ou npm.
+
+### 16.2 Serviço e subsistemas
+
+**Limite assumido (Opção A):** o painel é servido pelo próprio `ordd`. Parar o `ToxicLoopZDaemon` derruba o painel; as instâncias DayZ continuam no ar (§3.1, §3.2).
+
+**Bloco 1, o daemon:**
+
+* **Estado mostrado:**
+  * Estado no SCM, tipo de início, conta, PID, `started_at` (o *uptime* é calculado num componente folha, §16.4), versão e commit.
+  * Memória privada (`PrivateUsage` no Windows, `RssAnon` no Linux).
+  * Canais ativos: pipe, HTTP/TLS, clientes WebSocket e Discord.
+  * Resumo do último `doctor`.
+* **Reiniciar (`POST /v1/service/restart`), [ajuste]:**
+  * Exige Owner e MFA, e é recusado para API keys. Fica auditado como `service.restart` e responde `202`.
+  * O daemon encerra de forma ordenada (como no `Stop`, sem tocar nas instâncias) e sai com um código de erro reservado, `ExitSelfRestart`. O **SCM religa o serviço sozinho** pelas ações de recuperação que o `service install` já configura.
+  * Para isso, o `service install` liga `FailureActionsOnNonCrashFailures` e usa um primeiro atraso curto, de 5 s.
+  * **Não há processo auxiliar nem permissão nova na DACL do serviço.** Os servidores DayZ rodam na mesma conta virtual, então dar a ela `SERVICE_START`/`SERVICE_STOP` deixaria código rodando no DayZ (um mod de servidor, por exemplo) derrubar o gerenciador.
+  * O contador de falhas das ações de recuperação (zerado em 24 h) fica documentado: depois de 3 restarts pelo painel no mesmo dia, o atraso sobe para 60 s.
+  * No Linux, `Restart=on-failure` no `ordd.service` faz o mesmo papel (§14.1, fatia 2), e a regra do polkit não muda.
+  * O cliente mostra "Reiniciando daemon...", consulta `/api/auth/me` até o serviço voltar e reconecta o WebSocket.
+* **Parar (`POST /v1/service/stop`):**
+  * Exige Owner, MFA e a confirmação digitando `ToxicLoopZDaemon`, e é recusado para API keys.
+  * Antes de confirmar, avisa que o painel cai até alguém iniciar o serviço no host e que as instâncias continuam no ar.
+  * Fica auditado como `service.stop`. O daemon sai **com código 0**, que não aciona as ações de recuperação; não precisa de permissão no SCM.
+* **CLI [ajuste]:** `ordd service restart` (console elevado, equivale a `Restart-Service`), `ord service status` e `ord service subsystem start|stop <nome>`.
+
+**Bloco 2, os subsistemas internos.**
+
+Cada um implementa `servicecontrol.Subsystem` (`Name`, `Start(ctx)`, `Stop(ctx)`, `Status`) e para sem derrubar a API:
+
+| Subsistema | Nome | O que controla | Ao parar | MFA para parar |
+| :--- | :--- | :--- | :--- | :---: |
+| Atualizações | `updates` | Checagem da Steam Web API, `buildid`, rollouts e `restart_cron` (`internal/updates`) | Suspende as detecções e os restarts agendados; as ações manuais continuam. | Não |
+| Fila SteamCMD | `steamcmd_worker` | Consumo da fila `steamcmd` (`internal/jobs`) | Não inicia jobs novos; o job em andamento termina. | Não |
+| Saúde | `liveness` | Sondagens A2S/RCon, CPU/RAM e `mem_restart_mb` (`internal/supervisor`) | Suspende a detecção de `frozen`, a recuperação automática e as métricas. | **Sim** |
+| Alertas | `alerts` | Webhook do Discord (`internal/alerts`) | Pausa os alertas. | Não |
+| Limpeza **[ajuste]** | `maintenance` | Limpeza diária de logs, dumps e snapshots de wipe (`internal/backup`, parte de limpeza) | Suspende a limpeza automática; o `ord instance cleanup` continua. | Não |
+| Backups agendados **[ajuste]** | `backup_schedule` | `backup_cron` de cada instância (`internal/backup`, parte agendada) | Suspende os backups agendados; o `ord backup create` continua. | **Sim** |
+
+* **[ajuste]** A CR juntava em `maintenance` um "GC diário do depósito" que não existe (o GC do depósito é só manual) com a limpeza. A limpeza e os backups agendados moram no mesmo laço (`backup.RunScheduled`), e pausar um não pode parar o outro em silêncio.
+* **O estado pausado vive só em memória.** Ao reiniciar o daemon, todos os subsistemas voltam ativos, para nenhum monitor crítico ficar esquecido desligado.
+* **Estado degradado:**
+  * Com algum subsistema parado, o `ord-web` mostra um banner discreto no topo.
+  * O `ordd doctor` dá `warn subsystems_paused`. **[ajuste]** O `doctor` roda em outro processo, então o check consulta o daemon pelo pipe local (`GET /v1/service/status`). Com o daemon fora do ar, o check sai como `skip`.
+
+### 16.3 Console & Logs
+
+O DayZ continua lançado sem pipes (§3.1). A interatividade vem do RCon (UDP) e do *tail* de `profiles/` (`internal/logtail`).
+
+* **Sessão RCon de longa duração por instância [ajuste]:**
+  * Hoje cada ação abre e fecha a própria conexão RCon (parar, reiniciar, a sondagem de liveness, o boot). O console precisa de **uma sessão por instância `running`** (`rcon.Session`): login, keep-alive a cada 30 s ou menos, reconexão com backoff e fim junto com o processo.
+  * Os eventos `0x02` (chat, conexões, avisos, kicks e bans) vão para um **broker por instância com ring buffer fixo** (500 eventos ou 256 KB).
+  * A sondagem de liveness passa a usar o último keep-alive da sessão em vez de abrir uma conexão a cada ciclo.
+  * ⚠ **Spike S-9:** confirmar que o BattlEye aceita a sessão longa ao mesmo tempo que as conexões curtas das ações durante a transição.
+* **Linha do tempo única:**
+  * Linhas do `.RPT`, eventos `0x02`, comandos enviados (`[RCON >]`) e respostas (`[RCON <]`), em ordem cronológica e com marcas visuais distintas.
+  * Seletor de fonte: `unified` (padrão), `rpt`, `script`, `adm` e `crash`, mais os arquivos antigos, só para leitura.
+* **Comandos:**
+  * Barra fixa na base, visível para Moderator ou acima e oculta para Viewer.
+  * Histórico com `↑`/`↓` e atalhos: `players`, `say -1`, `admins`, `bans`, `#monitor 1`, `#lock` e `#unlock`. Comandos disruptivos (`#shutdown`, `#lock`) pedem confirmação.
+  * As validações da §12.7 continuam: comando vazio, mais de 512 caracteres, caracteres de controle e `RConPassword`.
+* **Desempenho:**
+  * Lista virtualizada (`@tanstack/react-virtual`), buffer circular de 2.000 linhas no navegador e *backfill* inicial de 300 linhas ou 64 KB.
+  * Pausar/retomar o auto-scroll com contador de linhas novas, filtro por texto e chips `ERROR`, `WARN`, `RCON`, `CHAT` e `BOOTDIAG` (padrões da §5.5.1). Também limpar, copiar e baixar um trecho.
+  * Todo o estado (linhas, filtros e WebSocket) fica dentro de `<ServerConsole />`. O componente é compartilhado com `/ops/rcon/:slug`.
+* **WebSocket (`GET /api/instances/{id}/console/ws`):**
+  * Autentica pela primeira mensagem (5 s), confere o `Origin`, fecha quando o JWT vence e reconecta no cliente (§12.6).
+  * Fila de saída limitada por cliente; se o navegador não acompanhar, descarta lotes e manda `{"type":"dropped","count":N}`.
+  * **[ajuste]** O teste de cobertura de políticas só vale para as rotas `/v1`. Esta rota MUST conferir o papel por dentro, como o `/api/events`: leitura para Viewer, comandos para Moderator.
+  * `GET /v1/instances/{id}/logs?follow=1` continua igual para a CLI.
+* **Privacidade:** para conexões de Viewer, o broker mascara IP e GUID dos eventos `0x02` como `[redacted]`, antes de serializar, com a mesma regra do `GET /v1/instances/{id}/players` (§12.7). O teste usa as mensagens reais do BattlEye (`connected`, `Verified GUID`, `kicked`).
+* **Auditoria:** `rcon.send` com `{"source":"instance_console","command":"..."}`, sem segredos.
+
+### 16.4 Identidade, seletor de áreas e anti-flicker
+
+* **Bloco de identidade:**
+  * Logo oficial de `web/src/assets/` (`logo-die.jpg`, empacotado no build).
+  * Ao lado, quatro linhas:
+    1. `ToxicLoopZ` em Chakra Petch negrito, com **maiúsculas e minúsculas exatas** (MUST NOT usar `text-transform: uppercase`).
+    2. `DIE · Divisão ADM`.
+    3. `by OrdepRoinuj`.
+    4. A versão em badge JetBrains Mono, **vinda do daemon [ajuste]**, porque o build da web não a conhece: o `/api/auth/me` passa a trazer `version`.
+* **Seletor compacto de áreas (substitui o overlay da §12.2):**
+  * Abaixo da identidade fica um botão com ícone de menu, o nome da área ativa e `▾`. Ele abre um dropdown com **só as duas áreas**: Infra & Operações e Editor de Conteúdo (esta só com permissão de leitura de conteúdo em alguma instância).
+  * As telas da área ativa ficam na lista fixa da coluna lateral, ou na gaveta em telas com menos de 768 px.
+  * Trocar de área fecha o dropdown, vai para a tela inicial da área e **preserva a instância selecionada**.
+  * Acessibilidade: `aria-expanded`, `aria-haspopup="menu"`, `aria-controls`, fechamento com clique fora ou `Esc` (devolvendo o foco) e itens `menuitemradio` com `aria-checked`.
+* **Anti-flicker:**
+  * `App`, `Layout`, `Sidebar` e `AreaSwitcher` MUST NOT ter `setInterval` nem estado de relógio de 1 s.
+  * Os contadores (`<RestartCountdown />`, `<DaemonUptime />`) recebem timestamps imutáveis e usam um relógio de módulo via `useSyncExternalStore` (`web/src/hooks/useClockSecond.ts`).
+  * `BrandLogo`, `BrandIdentityBlock`, `AreaSwitcher` e `Sidebar` são declarados no nível do módulo, com `React.memo` e handlers estáveis. O `open` do dropdown vive dentro do `AreaSwitcher`.
+  * Números que mudam usam `tabular-nums`.
+  * **[ajuste]** Hoje o único timer está na página `Overview.tsx`, fora do *shell*. Antes de dar o cintilamento como resolvido, ele MUST ser reproduzido (T-45 mede as renderizações). Se aparecer, a causa provável é estado atualizado por eventos do WebSocket acima do *shell*.
+* **Navegação:** item **Serviços** (`/ops/services`) em Infra & Operações, com atalho no indicador de status do `ordd` no rodapé da barra lateral. A aba **Logs** do detalhe da instância vira **Console & Logs**.
+
+### 16.5 Rotas, RBAC e auditoria
+
+| Rota | Escopo e papel | MFA | API key | Descrição |
+| :--- | :--- | :---: | :---: | :--- |
+| `GET /v1/service/status` | Global, Admin | Não | Sim | Daemon (estado, PID, `started_at`, memória, canais) e subsistemas. |
+| `POST /v1/service/restart` | Global, Owner | **Sim** | **Não** | Restart pelas ações de recuperação do SCM (`202`). |
+| `POST /v1/service/stop` | Global, Owner | **Sim** | **Não** | Parada ordenada com código 0 (`202`). |
+| `POST /v1/service/subsystems/{name}/start` | Global, Owner | Não | Sim | Retoma o subsistema. |
+| `POST /v1/service/subsystems/{name}/stop` | Global, Owner | **Sim** para `liveness` e `backup_schedule` | **Não** para esses dois | Pausa o subsistema. |
+| `GET /api/instances/{id}/console/ws` | Instância: Viewer (leitura), Moderator (comandos) | Não | Não (JWT) | Linha do tempo única e comandos RCon. |
+
+* **Auditoria:** `service.restart`, `service.stop`, `service.subsystem.start` e `service.subsystem.stop` (com `{"subsystem":"<nome>"}`), e `rcon.send` com `source: instance_console`.
+* **Goroutines:** os encerramentos do WebSocket, o ciclo `Start`/`Stop` dos subsistemas e a sessão RCon passam pelo `goleak`.
+* **Contratos de mensagem:** os payloads de `GET /v1/service/status` e as mensagens do WebSocket seguem as §3.2 e §3.3 da CR-001, com `backup_schedule` acrescentado à lista de subsistemas.
+
+### 16.6 Ajustes em relação à CR-001 e por quê
+
+| Ponto da CR | Ajuste | Motivo |
+| :--- | :--- | :--- |
+| Restart por processo auxiliar e ACE `SERVICE_START`/`STOP` para a conta virtual | Ações de recuperação do SCM (`FailureActionsOnNonCrashFailures`) e saída com `ExitSelfRestart` | Os servidores DayZ rodam na mesma conta: a ACE deixaria código do DayZ derrubar o gerenciador. O SCM já religa o serviço; menos peças e nenhuma permissão nova. |
+| `maintenance` com "GC diário do depósito" | `maintenance` (limpeza) separado de `backup_schedule` (com MFA) | O GC diário não existe; limpeza e backups agendados dividem o mesmo laço, e pausar um pararia o outro sem aviso. |
+| `doctor` com `subsystems_paused` | Consulta o daemon pelo pipe; `skip` sem daemon | O `doctor` é outro processo e não vê o estado em memória. |
+| "O `internal/rcon` passa a publicar eventos `0x02`" | Sessão RCon de longa duração por instância, mais o spike S-9 | Hoje toda conexão RCon é curta e por ação; sem uma sessão contínua não há eventos para publicar. |
+| Anti-flicker como correção | Reproduzir antes (T-45) | O único timer atual está numa página, fora do *shell*. |
+| Política do WebSocket do console | Conferência do papel dentro do handler | O teste de cobertura só cobre `/v1`. |
+| Versão "do build/daemon" | Vem do daemon (`/api/auth/me`) | O build da web não conhece a versão. |
+| Só web | CLI equivalente (`ordd service restart`, `ord service ...`) | Paridade com o resto do produto. |
+
+### 16.7 Plano de entrega
+
+1. **CR-3, UI** (primeiro: pequena e visível): identidade em 4 linhas, `AreaSwitcher` com as 2 áreas, `useClockSecond` e os contadores folha, item Serviços com a tela ainda só de leitura, e os testes T-44 e T-45.
+2. **CR-2, console:** `rcon.Session` e o broker (depois do spike S-9), mascaramento, o WebSocket com *backpressure*, `<ServerConsole />` e os testes T-41 a T-43.
+3. **CR-1, serviço e subsistemas:** `internal/servicecontrol`, restart pelas ações de recuperação, parar, os 6 subsistemas, o banner, o `subsystems_paused`, a CLI e os testes T-37 a T-40. **Validação no SCM real antes de fechar.**
+
+---
+
 ## Apêndice A — Histórico de Revisões
 
 > As entradas anteriores à v2.8 usam o nome antigo do projeto (**OrdeoZ**, prefixo `ORDEOZ_`) e foram mantidas como registro histórico.
+
+### v3.4
+
+| Área | Mudança | Motivo |
+| :--- | :--- | :--- |
+| CR-001 (§16, nova) | Tela Serviços (estado do daemon, restart, parada e 6 subsistemas pausáveis), Console & Logs no detalhe da instância (sessão RCon longa, broker com ring buffer, WebSocket, mascaramento de IP/GUID) e refinamentos de UI (identidade em 4 linhas, seletor compacto de áreas, anti-flicker). | Change Request CR-001 Rev. 2, incorporada com ajustes. |
+| Restart pelo painel (§16.2, §9) | Pelas ações de recuperação do SCM (`FailureActionsOnNonCrashFailures`, saída `ExitSelfRestart`), sem processo auxiliar e **sem** dar à conta virtual permissão sobre o próprio serviço. | Os servidores DayZ rodam na mesma conta: a ACE proposta deixaria código do DayZ derrubar o gerenciador. |
+| Subsistemas (§16.2) | `maintenance` (limpeza) separado de `backup_schedule` (com MFA); o `subsystems_paused` do `doctor` consulta o daemon pelo pipe. | O "GC diário do depósito" da CR não existe; a limpeza e os backups agendados dividem o mesmo laço; o `doctor` é outro processo. |
+| RCon (§16.3, §11) | `rcon.Session` de longa duração por instância; spike S-9 sobre a convivência com as conexões curtas. | Hoje toda conexão RCon é curta e por ação. |
+| RBAC (§3.5), CLI (§6.2), guardrails (§9), testes (§10), UI (§12.2) | Linhas novas na matriz; `ordd service restart`; seis guardrails; T-37 a T-45; nota de substituição do *overlay*. | Matriz de impacto da CR-001, com os ajustes acima. |
 
 ### v3.3
 
