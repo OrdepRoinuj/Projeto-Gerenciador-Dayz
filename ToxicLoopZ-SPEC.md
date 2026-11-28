@@ -117,7 +117,7 @@ Cada seção desta spec marca, quando relevante, a fase em que o item entra (ex.
 | Build e servidor de desenvolvimento | `vite` + `@vitejs/plugin-react` | F2 | O build vai para `web/dist/` e é embarcado no `ordd` (`go:embed`). Em desenvolvimento, o Vite (`localhost:5173`) faz proxy de `/api` e `/v1` para o `ordd`. |
 | Rotas | `react-router` | F2 | Rotas da §12.4. |
 | Dados da API | `@tanstack/react-query` | F2 | Cache, revalidação e *polling*. O access token fica só em memória; o refresh fica no cookie `HttpOnly`. |
-| Tabelas grandes | `@tanstack/react-virtual` | F3 | Lista de `types.xml` com milhares de itens. |
+| Tabelas grandes e console | `@tanstack/react-virtual` | F2 / F3 | Lista virtualizada de `<ServerConsole />` (§16.3) e tabela de `types.xml` com milhares de itens. |
 | Mapa de spawns | `leaflet` (`CRS.Simple`, renderizador canvas) | F3 | Pan, zoom e milhares de marcadores sobre a imagem de mapa enviada pelo operador (§13.2). Sem tiles nem serviços externos. Decidido em 2026-11-26. |
 | Fontes | `@fontsource/chakra-petch`, `@fontsource/inter`, `@fontsource/jetbrains-mono` | F2 | Servidas pelo próprio `ordd`. Nenhuma requisição a CDN, o que permite a CSP `default-src 'self'`. |
 | Testes | `vitest`, `@testing-library/react`, `jsdom` | F2 | Testes de componentes e da lógica do menu. |
@@ -164,10 +164,15 @@ toxicloopz/
 │   ├── secrets/                 # AES-GCM, dpapi_windows.go
 │   ├── audit/                   # Append-only + cadeia de hash
 │   ├── netcheck/                # Bind de portas e portas reais por PID
+│   ├── servicecontrol/          # [v3.4] Gestão do serviço (_windows.go/_linux.go) e interface Subsystem
 │   ├── content/                 # [F3] xmlpatch, jsonpatch, catálogo, validador, rascunho/publicação
 │   ├── api/                     # Named Pipe (F1), HTTP/WS (F2)
 │   └── cli/                     # Comandos cobra do ord
 ├── web/                         # [F2] React + TypeScript, build embarcado
+│   └── src/
+│       ├── assets/              # Asset oficial da logo (logo-die.jpg, empacotado pelo Vite)
+│       └── hooks/
+│           └── useClockSecond.ts # [v3.4] Relógio único via useSyncExternalStore (anti-flicker)
 ├── .claude/skills/              # Skills de Go versionadas com o projeto
 ├── .golangci.yml
 ├── .goreleaser.yaml
@@ -470,7 +475,7 @@ O depósito resolve dois problemas: mods compartilhados entre instâncias rodand
 **Coleta de lixo:**
 
 * Uma versão vira `gc_pending` quando nenhuma linha de `instance_mods.active_version` a referencia e ela não está entre as `ORD_DEPOT_KEEP_VERSIONS` mais recentes do mod.
-* `ord depot gc` (e o *scheduler* diário) remove versões `gc_pending`.
+* `ord depot gc` remove versões `gc_pending` (execução manual; não há GC automático diário).
 
 **Restrição de compatibilidade com o cliente:** a Oficina entrega aos jogadores **sempre a versão mais recente**. Uma instância com versão antiga de um mod `mod_type = 'mod'` passa a recusar jogadores atualizados por divergência de assinatura. Por isso a política de rollout (§5.2) limita o atraso de atualizações de mods de cliente.
 
@@ -582,7 +587,6 @@ Implementação F1 (`internal/settings`):
 * `config set` aceita várias `chave=valor` de uma vez, aplicadas atomicamente. As chaves usam os nomes do snapshot (`max_players`, `restart_cron`, `shutdown_warn_mins=10,5,1`, `extra_flags=-doLogs,-adminLog`...), mais `extra.<chave>` (vazio remove; números e booleanos viram literais) e as senhas `password` (vazio remove), `admin_password` e `rcon_password` (`random` gera 24 caracteres). Antes de gravar, o daemon gera o `serverDZ.cfg` e a linha de comando com senhas fictícias para validar tudo.
 * Geram revisão: `config set`, `config restore`, a criação da instância e toda mudança de mods (`add`, `remove`, `reorder`, `pin`, `unpin`). A auditoria de `config.set` registra só as chaves, nunca os valores.
 * `config diff` compara as seções geradas (`serverDZ.cfg`, linha de comando com um argumento por linha, `launch_params.txt`, automação e mods) e mostra "senha ... alterada" pelos contadores de versão. Sem `<rev2>`, compara com a configuração atual.
-
 ---
 
 ## 5. Fluxos de Deploy, Atualização e Saúde
@@ -618,7 +622,6 @@ Implementação F1 (`internal/updates`):
 * O momento é calculado a partir de quando a pendência foi notada. Sem `restart_cron`, `scheduled` aplica em `ORD_CLIENT_UPDATE_MAX_DELAY` também para `servermod`. Esse marco fica em memória: se o daemon reiniciar, o prazo recomeça.
 * Aplicar é um restart com os avisos de `shutdown_warn_mins_json` (§5.3). O `app_update` do servidor roda no meio, com a instância parada, como job urgente. As versões novas de mods entram no boot (§4.3). O restart e o `apply_update` ficam registrados em `jobs` na fila `instance`.
 * O `restart_cron` dispara o restart agendado. Com `restart_when_empty = 1`, ele é adiado enquanto o A2S mostrar jogadores, conferindo a cada rodada, até `restart_max_defer_min`. Rollouts de mods de cliente e do servidor nunca são adiados.
-* O GC do depósito roda a cada 24 h com o daemon no ar.
 
 ### 5.3 Pipeline de Aplicação Segura (`apply_update`)
 
@@ -783,7 +786,7 @@ ordd service install                  # Registra o serviço (conta virtual, PRES
 ordd service uninstall
 ordd service status
 ordd service restart                  # [v3.4] Elevado: reinicia o daemon (instâncias continuam no ar), §16.2
-ordd doctor [--fix]                   # Chave mestra, migrações, cadeia de auditoria, SteamCMD, disco, e por instância: binários, BattlEye, junctions (--fix recria em instâncias paradas), portas, outro gerenciador, messages.xml, readiness > 70%, config pendente, crash_loop. Exit 1 se houver erro
+ordd doctor [--fix]                   # Chave mestra, migrações, cadeia de auditoria, SteamCMD, disco, subsystems_paused (via pipe), e por instância: binários, BattlEye, junctions (--fix recria em instâncias paradas), portas, outro gerenciador, messages.xml, readiness > 70%, config pendente, crash_loop. Exit 1 se houver erro
 ordd migrate up
 ordd secrets init                     # Gera a chave mestra (DPAPI / arquivo)
 ordd secrets rotate-master-key        # Recifra todas as colunas *_enc (MFA em remoto)
@@ -847,6 +850,11 @@ ord steam auth --user <steam_user> [--password-stdin]  # Login interativo + Stea
 ord steam queue list
 ord steam queue watch <job_id>
 ord steam queue cancel <job_id>                   # Só jobs 'queued'
+
+# Serviço e subsistemas [v3.4] (§16.2)
+ord service status
+ord service subsystem start <updates|steamcmd_worker|liveness|alerts|maintenance|backup_schedule>
+ord service subsystem stop <updates|steamcmd_worker|liveness|alerts|maintenance|backup_schedule>
 
 # Editor de Conteúdo [F3]: comandos na §13.7
 ord content status|validate|diff|publish|discard|history|revert <slug> ...
@@ -963,7 +971,7 @@ ORD_PORT_MAX_SLOTS=20
 
 # === Remoto [F2] ===
 # ORD_API_BIND=127.0.0.1:8740
-# ORD_API_PUBLIC_URL=https://ord.seudominio.com
+# ORD_API_PUBLIC_URL=[https://ord.seudominio.com](https://ord.seudominio.com)
 # ORD_JWT_SECRET=REPLACE_WITH_MIN_32_BYTES_RANDOM_SECRET
 
 # === Steam e Automação ===
@@ -1447,7 +1455,6 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
 **Valores de `sync_status`:** `up_to_date` · `downloading` · `update_pending` (versão nova pronta, aguardando janela) · `update_available` (modo `manual`, `servermod`) · `client_mismatch_risk` (modo `manual`, `mod`) · `pinned` · `remote_removed` · `local_managed`.
 
 A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc`, `totp_secret_enc`, hashes de tokens ou qualquer segredo descriptografado.
-
 ---
 
 ## 9. Regras e Invariantes para Agentes de IA (Implementation Guardrails)
@@ -1485,6 +1492,10 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * [F3] Preservar formato (comentários, ordem, espaços) nos arquivos XML (`xmlpatch`) e JSON (`jsonpatch`) editados e manter o teste de *round-trip* byte a byte (§13.4).
 * [F3] Validar `rel_path` proibindo `..`, `\`, caminhos absolutos, letra de drive (`C:`), *Alternate Data Streams* (`:`), nomes de dispositivo reservados, segmentos terminados em ponto/espaço e nomes curtos 8.3; normalizar para minúsculas em hosts Windows; e verificar que o caminho resolvido (`filepath.EvalSymlinks`) permanece estritamente dentro da pasta da missão.
 * Usar apenas as dependências Go aprovadas na §2.4, seguir o layout do repositório definido lá e carregar a skill de Go correspondente antes de implementar cada módulo.
+* [v3.4] Manter o estado "pausado" dos subsistemas apenas em memória, retornando todos a `running` a cada boot do daemon, mantendo o observador passivo de saída do processo DayZ ativo mesmo com `liveness` pausado.
+* [v3.4] Usar *ring buffer* fixo no broker do console (500 eventos ou 256 KB por instância) e fila limitada com descarte por cliente no WebSocket (`dropped`).
+* [v3.4] Conferir o papel dentro do handler em toda rota fora de `/v1` (WebSockets em `/api/...`), pois o teste automático de cobertura de políticas cobre apenas `/v1`.
+* [v3.4] No `ord-web`: carregar a logo apenas de `web/src/assets/` e grafar a marca exatamente como `ToxicLoopZ`.
 
 ### MUST NOT
 
@@ -1507,11 +1518,8 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * Nunca copiar código, textos ou assets de projetos com licença proprietária usados como referência (Apêndice B).
 * Nunca adicionar dependência Go fora da lista da §2.4 (em especial ORMs, frameworks web, frameworks de DI, `logrus`/`zap`) sem antes atualizar a spec.
 * [v3.4] Nunca dar à conta `NT SERVICE\ToxicLoopZDaemon` permissão sobre o próprio objeto de serviço no SCM: os servidores DayZ rodam nessa conta. O restart pelo painel usa as ações de recuperação (§16.2).
-* [v3.4] O estado "pausado" de um subsistema MUST viver só em memória e voltar a `running` a cada boot do daemon.
-* [v3.4] Nunca entregar IP ou GUID de jogador a uma conexão de Viewer no console; mascarar no broker, antes de serializar.
-* [v3.4] O broker do console MUST usar ring buffer fixo (500 eventos ou 256 KB por instância), e o WebSocket MUST descartar lotes por cliente em vez de crescer sem limite.
-* [v3.4] Rotas fora de `/v1` (WebSockets em `/api/...`) MUST conferir o papel dentro do handler: o teste de cobertura de políticas não as enxerga.
-* [v3.4] No `ord-web`: logo só de `web/src/assets/`; a marca escrita exatamente `ToxicLoopZ`, sem maiúsculas forçadas; nenhum timer de 1 s nos componentes do *shell* (`App`, `Layout`, `Sidebar`, `AreaSwitcher`).
+* [v3.4] Nunca entregar IP ou GUID de jogador a uma conexão de `Viewer` no console; mascarar no broker, antes de serializar.
+* [v3.4] Nunca aplicar `text-transform: uppercase` em `ToxicLoopZ` nem manter timers de 1 s (`setInterval` ou estado de relógio) nos componentes do *shell* (`App`, `Layout`, `Sidebar`, `AreaSwitcher`).
 
 ---
 
@@ -1637,7 +1645,7 @@ Comportamento:
 
 ### 12.4 Rotas e Estado
 
-* Rotas estáveis para links diretos: `/ops/overview`, `/ops/instances/:slug`, `/ops/mods`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/events`, ..., `/content/:slug/publish`.
+* Rotas estáveis para links diretos: `/ops/overview`, `/ops/instances/:slug`, `/ops/mods`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/services`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/events`, ..., `/content/:slug/publish`.
 * A preferência de interface (última instância usada no Editor) fica no `localStorage` do navegador; nada de autorização depende dela.
 * Abaixo de 768 px a coluna lateral vira uma barra superior com a identidade e o botão do menu; tabelas largas rolam na horizontal.
 
@@ -1948,7 +1956,6 @@ ord content revert <slug> (<revision_id> | --batch <batch_id>)  # Cria rascunho 
 ```
 
 As telas ricas (tabelas, formulários, mapa) são exclusivas do `ord-web`. A CLI cobre o ciclo de publicação e a validação, úteis para automação e CI.
-
 ---
 
 ## 14. Linux [F4]
@@ -2110,6 +2117,7 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O `ordd.log` mostra `ordd iniciando` (produção) e `API local pronta`: o serviço abriu o banco e a chave DPAPI como a conta virtual.
   * O `ord.db`, criado pelo `migrate up` elevado antes da instalação, recebeu por herança o controle total do serviço (o `GrantService` propaga aos filhos). O `ordd.log` também.
   * Um console sem elevação recebe acesso negado no pipe `\\.\pipe\ordd` e no `master.key.dpapi`, como pedem as ACLs.
+
 **W4.2, SteamCMD e login Steam (2026-11-26):**
 
 * SteamCMD oficial instalado em `C:\ToxicLoopZ\steamcmd` (assinatura válida da Valve Corp.). Ele se atualizou sozinho, rodando como a conta do serviço, e `steam_user` foi gravado no `ord.toml`. A sessão da conta do operador ficou no cache do SteamCMD.
@@ -2121,6 +2129,7 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O operador copiou o usuário de exemplo do guia (`sua_conta`). O `ord steam auth` aceitou e tentou na Steam duas vezes (`Invalid Password`), gastando tentativas que contam para o bloqueio da conta.
   * Agora o daemon só aceita a conta de `ORD_STEAM_USER`, que é a que os downloads usam. Outra conta é recusada **sem chegar à Steam** (exit 2), e sem `--user` vale a conta configurada.
 * As duas correções ficaram para a próxima versão instalada; os binários `0.1.0-w4` do serviço ainda têm os bugs. A sessão já está em cache, então isso não bloqueia o W4.
+
 **W4.3, primeira instância, 1ª tentativa (2026-11-26):**
 
 * **Bug real 3, a spec estava errada:** `ord instance create chernarus_1` falhou em segundos com `ERROR! Failed to install app '223350' (No subscription)`. O DayZ Server **não** baixa com `+login anonymous`, ao contrário do que o §5.1 dizia.
@@ -2129,6 +2138,7 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O SteamCMD falso passou a recusar o anônimo no 223350/1042420, como a Steam real.
   * O §5.1 foi corrigido.
 * A falha foi limpa: classificada como `no_subscription` (exit 7), sem baixar nada. A instância ficou `stopped` sem arquivos de servidor, pronta para `ord instance deploy`.
+
 **W4.3, primeira instância, 2ª tentativa (binários `0.1.0-w4.3`, com a correção do login):**
 
 * `ord instance deploy chernarus_1 --wait`: job urgente concluído (100%), com o DayZ Server baixado pela conta do operador.
@@ -2138,6 +2148,7 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O processo `DayZServer_x64` abriu **só** 2302, 2304 e 27016 em `0.0.0.0`, e o RCon 2310 **só em `127.0.0.1`** (essência do T-11 e do T-12).
   * As duas regras de firewall existem como pedido.
   * Uma consulta A2S local respondeu com o nome "DIE Chernarus #1".
+
 **W4.4, reboot do Windows com a instância rodando (2026-11-26, T-9):**
 
 * Antes: `chernarus_1` rodando (PID 25792), serviço com `ACCEPTS_PRESHUTDOWN` e `PreshutdownTimeout = 120000` ms no registro, `storage_1` com 60 arquivos.
@@ -2149,6 +2160,7 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * A reconciliação viu `instancia parada com desired_state=running: iniciando` e relançou a instância (PID 11852). Ela ficou **pronta às 16:16:00 (84 s)**, com as mesmas portas (RCon só em `127.0.0.1`).
 * **Persistência:** `storage_1` foi de 60 para 61 arquivos (+11 KB, o save final), e o servidor subiu sobre ela normalmente. O `desired_state` foi preservado, como pede o §3.2.
 * **T-18:** a espera do SCM foi validada com 1 instância. O cenário de 3 instâncias simultâneas fica para quando houver mais de uma.
+
 **W4.5, achado de segurança antes do Discord (bug real 4):**
 
 * `C:\ToxicLoopZ`, criada na raiz do `C:`, herdou `Usuários autenticados: Modificar` e `Usuários: Ler`. O `service install` só **somava** uma ACE do serviço (`GrantService`) e não tirava nada.
@@ -2173,6 +2185,7 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
   * O webhook vazado foi apagado no Discord e o histórico, limpo. O ToxicLoopZ nunca chegou a gravar essa URL, porque a entrada veio vazia.
   * O passo foi refeito lendo a URL da área de transferência (`Get-Clipboard`), validando o formato, gravando e limpando a área de transferência, num comando sem nada para editar.
   * **Regra:** segredos nunca entram na linha de comando nem no chat.
+
 **W4.7, acesso ao painel pela rede local por HTTPS (2026-11-26, escolha do operador; a internet fica para túnel ou proxy, §3.4):**
 
 * **Novo:**
@@ -2226,7 +2239,8 @@ A máquina de desenvolvimento é Windows, sem WSL nem Docker. O código Linux é
 * **Reiniciar (`POST /v1/service/restart`), [ajuste]:**
   * Exige Owner e MFA, e é recusado para API keys. Fica auditado como `service.restart` e responde `202`.
   * O daemon encerra de forma ordenada (como no `Stop`, sem tocar nas instâncias) e sai com um código de erro reservado, `ExitSelfRestart`. O **SCM religa o serviço sozinho** pelas ações de recuperação que o `service install` já configura.
-  * Para isso, o `service install` liga `FailureActionsOnNonCrashFailures` e usa um primeiro atraso curto, de 5 s.
+  * Para isso, o `service install` (inclusive no modo de reparo em hosts W4 já instalados, §15.6) liga `FailureActionsOnNonCrashFailures` e configura as 3 ações de recuperação como `SC_ACTION_RESTART` (nunca `SC_ACTION_NONE`, para o 3º restart em 24 h não deixar o serviço parado), com primeiro atraso curto de 5 s.
+  * `can_self_restart` é avaliado dinamicamente: retorna `false` fora do SCM (ex.: `ordd run` em desenvolvimento) ou quando a recuperação não estiver configurada, desabilitando o botão na UI.
   * **Não há processo auxiliar nem permissão nova na DACL do serviço.** Os servidores DayZ rodam na mesma conta virtual, então dar a ela `SERVICE_START`/`SERVICE_STOP` deixaria código rodando no DayZ (um mod de servidor, por exemplo) derrubar o gerenciador.
   * O contador de falhas das ações de recuperação (zerado em 24 h) fica documentado: depois de 3 restarts pelo painel no mesmo dia, o atraso sobe para 60 s.
   * No Linux, `Restart=on-failure` no `ordd.service` faz o mesmo papel (§14.1, fatia 2), e a regra do polkit não muda.
@@ -2245,7 +2259,7 @@ Cada um implementa `servicecontrol.Subsystem` (`Name`, `Start(ctx)`, `Stop(ctx)`
 | :--- | :--- | :--- | :--- | :---: |
 | Atualizações | `updates` | Checagem da Steam Web API, `buildid`, rollouts e `restart_cron` (`internal/updates`) | Suspende as detecções e os restarts agendados; as ações manuais continuam. | Não |
 | Fila SteamCMD | `steamcmd_worker` | Consumo da fila `steamcmd` (`internal/jobs`) | Não inicia jobs novos; o job em andamento termina. | Não |
-| Saúde | `liveness` | Sondagens A2S/RCon, CPU/RAM e `mem_restart_mb` (`internal/supervisor`) | Suspende a detecção de `frozen`, a recuperação automática e as métricas. | **Sim** |
+| Saúde | `liveness` | Sondagens A2S/RCon, CPU/RAM e `mem_restart_mb` (`internal/supervisor`) | Suspende a detecção de `frozen`, a recuperação automática e as métricas; o observador passivo de saída do processo DayZ permanece ativo para não deixar crashes presos em `running`. | **Sim** |
 | Alertas | `alerts` | Webhook do Discord (`internal/alerts`) | Pausa os alertas. | Não |
 | Limpeza **[ajuste]** | `maintenance` | Limpeza diária de logs, dumps e snapshots de wipe (`internal/backup`, parte de limpeza) | Suspende a limpeza automática; o `ord instance cleanup` continua. | Não |
 | Backups agendados **[ajuste]** | `backup_schedule` | `backup_cron` de cada instância (`internal/backup`, parte agendada) | Suspende os backups agendados; o `ord backup create` continua. | **Sim** |
@@ -2253,7 +2267,7 @@ Cada um implementa `servicecontrol.Subsystem` (`Name`, `Start(ctx)`, `Stop(ctx)`
 * **[ajuste]** A CR juntava em `maintenance` um "GC diário do depósito" que não existe (o GC do depósito é só manual) com a limpeza. A limpeza e os backups agendados moram no mesmo laço (`backup.RunScheduled`), e pausar um não pode parar o outro em silêncio.
 * **O estado pausado vive só em memória.** Ao reiniciar o daemon, todos os subsistemas voltam ativos, para nenhum monitor crítico ficar esquecido desligado.
 * **Estado degradado:**
-  * Com algum subsistema parado, o `ord-web` mostra um banner discreto no topo.
+  * Com algum subsistema parado, o `ord-web` mostra um banner discreto no topo. A lista leve `paused_subsystems` vem em `GET /api/auth/me` (e é atualizada via `/api/events`), evitando chamadas `403` a `/v1/service/status` para papéis abaixo de `Admin` global.
   * O `ordd doctor` dá `warn subsystems_paused`. **[ajuste]** O `doctor` roda em outro processo, então o check consulta o daemon pelo pipe local (`GET /v1/service/status`). Com o daemon fora do ar, o check sai como `skip`.
 
 ### 16.3 Console & Logs
@@ -2292,10 +2306,10 @@ O DayZ continua lançado sem pipes (§3.1). A interatividade vem do RCon (UDP) e
     1. `ToxicLoopZ` em Chakra Petch negrito, com **maiúsculas e minúsculas exatas** (MUST NOT usar `text-transform: uppercase`).
     2. `DIE · Divisão ADM`.
     3. `by OrdepRoinuj`.
-    4. A versão em badge JetBrains Mono, **vinda do daemon [ajuste]**, porque o build da web não a conhece: o `/api/auth/me` passa a trazer `version`.
+    4. A versão em badge JetBrains Mono, **vinda do daemon [ajuste]**, porque o build da web não a conhece: `GET /api/auth/me` passa a retornar `version` (além de `paused_subsystems`).
 * **Seletor compacto de áreas (substitui o overlay da §12.2):**
   * Abaixo da identidade fica um botão com ícone de menu, o nome da área ativa e `▾`. Ele abre um dropdown com **só as duas áreas**: Infra & Operações e Editor de Conteúdo (esta só com permissão de leitura de conteúdo em alguma instância).
-  * As telas da área ativa ficam na lista fixa da coluna lateral, ou na gaveta em telas com menos de 768 px.
+  * As telas da área ativa ficam na lista fixa da coluna lateral, ou na gaveta em telas com menos de 768 px. Na área **Editor de Conteúdo**, o seletor de instância permanece fixo no topo da lista lateral.
   * Trocar de área fecha o dropdown, vai para a tela inicial da área e **preserva a instância selecionada**.
   * Acessibilidade: `aria-expanded`, `aria-haspopup="menu"`, `aria-controls`, fechamento com clique fora ou `Esc` (devolvendo o foco) e itens `menuitemradio` com `aria-checked`.
 * **Anti-flicker:**
@@ -2319,7 +2333,67 @@ O DayZ continua lançado sem pipes (§3.1). A interatividade vem do RCon (UDP) e
 
 * **Auditoria:** `service.restart`, `service.stop`, `service.subsystem.start` e `service.subsystem.stop` (com `{"subsystem":"<nome>"}`), e `rcon.send` com `source: instance_console`.
 * **Goroutines:** os encerramentos do WebSocket, o ciclo `Start`/`Stop` dos subsistemas e a sessão RCon passam pelo `goleak`.
-* **Contratos de mensagem:** os payloads de `GET /v1/service/status` e as mensagens do WebSocket seguem as §3.2 e §3.3 da CR-001, com `backup_schedule` acrescentado à lista de subsistemas.
+
+#### Payload canônico de `GET /v1/service/status`
+
+```json
+{
+  "daemon": {
+    "service_name": "ToxicLoopZDaemon",
+    "scm_state": "running",
+    "start_type": "auto",
+    "service_account": "NT SERVICE\\ToxicLoopZDaemon",
+    "pid": 4812,
+    "started_at": 1795722000000,
+    "uptime_sec": 3600,
+    "version": "0.1.0",
+    "commit": "99470b3",
+    "private_mb": 24.6,
+    "can_self_restart": true,
+    "listeners": {
+      "local_pipe": true,
+      "http_bind": "0.0.0.0:8740",
+      "tls_enabled": true,
+      "ws_clients": 2,
+      "discord_enabled": true
+    },
+    "doctor_summary": {
+      "ok": 12,
+      "warn": 0,
+      "error": 0,
+      "checked_at": 1795725500000
+    }
+  },
+  "subsystems": [
+    { "name": "updates", "status": "running", "changed_at": 1795722000000, "requires_mfa_to_stop": false },
+    { "name": "steamcmd_worker", "status": "running", "changed_at": 1795722000000, "requires_mfa_to_stop": false },
+    { "name": "liveness", "status": "running", "changed_at": 1795722000000, "requires_mfa_to_stop": true },
+    { "name": "alerts", "status": "running", "changed_at": 1795722000000, "requires_mfa_to_stop": false },
+    { "name": "maintenance", "status": "running", "changed_at": 1795722000000, "requires_mfa_to_stop": false },
+    { "name": "backup_schedule", "status": "running", "changed_at": 1795722000000, "requires_mfa_to_stop": true }
+  ]
+}
+```
+
+#### Mensagens do WebSocket `GET /api/instances/{id}/console/ws`
+
+**Cliente -> Servidor:**
+
+```json
+{"type": "auth", "token": "<access_jwt>", "source": "unified", "backfill": 300}
+{"type": "subscribe", "source": "unified|rpt|script|adm|crash"}
+{"type": "rcon_cmd", "id": "req_1", "command": "players"}
+```
+
+**Servidor -> Cliente:**
+
+```json
+{"type": "hello", "instance_id": "inst_deerisle_prod", "role": "moderator", "can_send": true}
+{"type": "line", "source": "rpt|rcon_event|rcon_cmd|rcon_resp|script|adm|crash", "ts": 1795725600123, "text": "...", "actor": "OrdepRoinuj", "bootdiag": null}
+{"type": "rcon_ack", "id": "req_1", "ok": true, "response": "...", "error": null}
+{"type": "dropped", "count": 42}
+{"type": "error", "code": "forbidden|invalid_command|rcon_offline", "message": "..."}
+```
 
 ### 16.6 Ajustes em relação à CR-001 e por quê
 
@@ -2352,9 +2426,9 @@ O DayZ continua lançado sem pipes (§3.1). A interatividade vem do RCon (UDP) e
 | :--- | :--- | :--- |
 | CR-001 (§16, nova) | Tela Serviços (estado do daemon, restart, parada e 6 subsistemas pausáveis), Console & Logs no detalhe da instância (sessão RCon longa, broker com ring buffer, WebSocket, mascaramento de IP/GUID) e refinamentos de UI (identidade em 4 linhas, seletor compacto de áreas, anti-flicker). | Change Request CR-001 Rev. 2, incorporada com ajustes. |
 | Restart pelo painel (§16.2, §9) | Pelas ações de recuperação do SCM (`FailureActionsOnNonCrashFailures`, saída `ExitSelfRestart`), sem processo auxiliar e **sem** dar à conta virtual permissão sobre o próprio serviço. | Os servidores DayZ rodam na mesma conta: a ACE proposta deixaria código do DayZ derrubar o gerenciador. |
-| Subsistemas (§16.2) | `maintenance` (limpeza) separado de `backup_schedule` (com MFA); o `subsystems_paused` do `doctor` consulta o daemon pelo pipe. | O "GC diário do depósito" da CR não existe; a limpeza e os backups agendados dividem o mesmo laço; o `doctor` é outro processo. |
+| Subsistemas (§16.2, §4.3, §5.2) | `maintenance` (limpeza) separado de `backup_schedule` (com MFA); removidas referências ao GC diário inexistente; `subsystems_paused` do `doctor` consulta o daemon pelo pipe; `paused_subsystems` exposto no `/api/auth/me`. | O "GC diário do depósito" da CR não existe; a limpeza e os backups agendados dividem o mesmo laço; o `doctor` é outro processo. |
 | RCon (§16.3, §11) | `rcon.Session` de longa duração por instância; spike S-9 sobre a convivência com as conexões curtas. | Hoje toda conexão RCon é curta e por ação. |
-| RBAC (§3.5), CLI (§6.2), guardrails (§9), testes (§10), UI (§12.2) | Linhas novas na matriz; `ordd service restart`; seis guardrails; T-37 a T-45; nota de substituição do *overlay*. | Matriz de impacto da CR-001, com os ajustes acima. |
+| Stack, RBAC, CLI, guardrails, testes e UI (§2.4, §3.5, §6.2–§6.3, §9, §10, §12.2, §12.4) | `internal/servicecontrol` e `useClockSecond.ts` no layout; `@tanstack/react-virtual` em F2/F3; linhas novas na matriz RBAC; `ordd service restart` e `ord service ...`; guardrails separados entre `MUST` e `MUST NOT`; T-37 a T-45; rota `/ops/services` e payloads JSON embutidos na §16.5. | Matriz de impacto da CR-001, com os ajustes acima. |
 
 ### v3.3
 
