@@ -10,10 +10,18 @@ import { BrandLogo } from "../components/BrandLogo";
 
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
 
+type PendingAction = "restart" | "stop" | null;
+
 interface ReconnectBaseline {
+  action: "restart" | "stop";
   pid: number;
   startedAt: number;
   sawDisconnect: boolean;
+}
+
+interface SuccessNotice {
+  title: string;
+  detail?: string;
 }
 
 export function Services() {
@@ -22,10 +30,13 @@ export function Services() {
   const { confirm, withOTP } = useDialogs();
   const isOwner = atLeast(me?.global_role, "owner");
   const isAdmin = atLeast(me?.global_role, "admin");
-  const [reconnecting, setReconnecting] = useState(false);
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
+  const [successNotice, setSuccessNotice] = useState<SuccessNotice | null>(null);
   const baselineRef = useRef<ReconnectBaseline | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [refreshingDoctor, setRefreshingDoctor] = useState(false);
+
+  const reconnecting = pendingAction !== null;
 
   const q = useQuery({
     queryKey: ["service", "status"],
@@ -35,12 +46,12 @@ export function Services() {
   });
 
   useEffect(() => {
-    if (!reconnecting) return;
+    if (!pendingAction) return;
     if (q.isError) {
       if (baselineRef.current) {
         baselineRef.current.sawDisconnect = true;
       } else {
-        baselineRef.current = { pid: 0, startedAt: 0, sawDisconnect: true };
+        baselineRef.current = { action: pendingAction, pid: 0, startedAt: 0, sawDisconnect: true };
       }
       return;
     }
@@ -48,11 +59,28 @@ export function Services() {
       const base = baselineRef.current;
       const changed = base !== null && (q.data.process.pid !== base.pid || q.data.process.started_at !== base.startedAt);
       if (changed || base?.sawDisconnect) {
+        const newPid = q.data.process.pid;
+        const prevPid = base?.pid ?? 0;
+        const action = base?.action ?? pendingAction;
         baselineRef.current = null;
-        setReconnecting(false);
+        setPendingAction(null);
+        if (action === "restart") {
+          setSuccessNotice({
+            title:
+              prevPid > 0
+                ? `ToxicLoopZDaemon reiniciado com sucesso (PID ${prevPid} -> ${newPid}).`
+                : `ToxicLoopZDaemon reiniciado com sucesso (PID ${newPid}).`,
+            detail: "As instâncias DayZ em execução permaneceram online.",
+          });
+        } else {
+          setSuccessNotice({
+            title: `ToxicLoopZDaemon reconectado com sucesso (PID ${newPid}).`,
+            detail: "O serviço voltou a responder normalmente.",
+          });
+        }
       }
     }
-  }, [reconnecting, q.isError, q.isSuccess, q.data, q.dataUpdatedAt]);
+  }, [pendingAction, q.isError, q.isSuccess, q.data, q.dataUpdatedAt]);
 
   const subOp = useMutation({
     mutationFn: async ({ sub, action }: { sub: ServiceSubsystem; action: "start" | "stop" }) => {
@@ -80,11 +108,15 @@ export function Services() {
     if (!ok) return;
     try {
       setActionErr(null);
-      if (q.data) {
-        baselineRef.current = { pid: q.data.process.pid, startedAt: q.data.process.started_at, sawDisconnect: false };
-      }
+      setSuccessNotice(null);
+      baselineRef.current = {
+        action: "restart",
+        pid: q.data?.process.pid ?? 0,
+        startedAt: q.data?.process.started_at ?? 0,
+        sawDisconnect: false,
+      };
       await withOTP((otp) => api("/v1/service/restart", { method: "POST", otp }));
-      setReconnecting(true);
+      setPendingAction("restart");
     } catch (e) {
       baselineRef.current = null;
       const t = errText(e);
@@ -103,11 +135,15 @@ export function Services() {
     if (!ok) return;
     try {
       setActionErr(null);
-      if (q.data) {
-        baselineRef.current = { pid: q.data.process.pid, startedAt: q.data.process.started_at, sawDisconnect: false };
-      }
+      setSuccessNotice(null);
+      baselineRef.current = {
+        action: "stop",
+        pid: q.data?.process.pid ?? 0,
+        startedAt: q.data?.process.started_at ?? 0,
+        sawDisconnect: false,
+      };
       await withOTP((otp) => api("/v1/service/stop", { method: "POST", otp }));
-      setReconnecting(true);
+      setPendingAction("stop");
     } catch (e) {
       baselineRef.current = null;
       const t = errText(e);
@@ -162,13 +198,35 @@ export function Services() {
         )}
       </header>
 
-      {reconnecting && (
+      {pendingAction === "restart" && (
         <div className="card reconnect-banner" role="status">
           <BrandLogo version={st?.process.version} compact />
           <div>
-            <strong>Reconectando ao ToxicLoopZDaemon…</strong>
-            <p className="muted small">As instâncias DayZ permanecem online enquanto o serviço reinicia.</p>
+            <strong>Código aceito. Reiniciando ToxicLoopZDaemon...</strong>
+            <p className="muted small">As instâncias DayZ em execução permanecem online.</p>
           </div>
+        </div>
+      )}
+
+      {pendingAction === "stop" && (
+        <div className="card reconnect-banner" role="status">
+          <BrandLogo version={st?.process.version} compact />
+          <div>
+            <strong>Código aceito. Parando ToxicLoopZDaemon...</strong>
+            <p className="muted small">O painel web e a API ficarão indisponíveis até o serviço ser iniciado novamente no servidor Windows. As instâncias DayZ em execução permanecem online.</p>
+          </div>
+        </div>
+      )}
+
+      {successNotice && (
+        <div className="card notice success-banner" role="status">
+          <div>
+            <strong>{successNotice.title}</strong>
+            {successNotice.detail && <p className="muted small">{successNotice.detail}</p>}
+          </div>
+          <button type="button" className="btn" aria-label="Fechar aviso" onClick={() => setSuccessNotice(null)}>
+            Fechar
+          </button>
         </div>
       )}
 
@@ -184,7 +242,7 @@ export function Services() {
         </div>
       )}
 
-      {q.isError && <div className="card alert">{errText(q.error)}</div>}
+      {q.isError && !reconnecting && <div className="card alert">{errText(q.error)}</div>}
       {!st && !q.isError && <div className="muted">Carregando status do serviço…</div>}
 
       {st && (

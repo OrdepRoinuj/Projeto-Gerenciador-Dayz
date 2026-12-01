@@ -322,6 +322,11 @@ select {
 .dialog h2 { font-family: var(--title); margin: 0; letter-spacing: 0.04em; text-transform: uppercase; font-size: 18px; }
 .dialog p { margin: 0; color: var(--text-2); }
 .dialog label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-2); }
+.dialog-error {
+  margin: 0; padding: 10px 12px; border-radius: 8px;
+  border: 1px solid var(--red-line); background: var(--red-soft);
+  color: var(--bad); font-size: 13px; font-weight: 600;
+}
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .btn.primary-btn { background: var(--red); border-color: var(--red); color: #fff; }
@@ -339,6 +344,13 @@ select {
 .picker { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 .picker select { min-width: 240px; }
 .card.notice { border-color: rgba(91, 214, 140, 0.35); color: var(--text-2); margin-bottom: 16px; }
+.success-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  border-color: rgba(91, 214, 140, 0.55); background: rgba(91, 214, 140, 0.08);
+  color: var(--text);
+}
+.success-banner strong { color: var(--ok); }
+.success-banner p { margin: 4px 0 0; }
 .check { flex-direction: row !important; align-items: center; gap: 8px !important; cursor: pointer; }
 .check input { width: 18px; height: 18px; accent-color: var(--red); }
 .pad { padding: 16px 20px; }
