@@ -78,6 +78,7 @@ describe("medicao antes da CR-3", () => {
     });
     console.log(`MEDICAO total=${sidebarRenders}, evento que muda dados=${sidebarRenders - before2}`);
     console.log(`MEDICAO renders da barra lateral: durante 3 ticks=${duringTicks}, por evento de instancia=${onEvent}`);
-    expect(true).toBe(true);
+    expect(duringTicks).toBe(0);
+    expect(onEvent).toBe(0);
   }, 15000);
 });

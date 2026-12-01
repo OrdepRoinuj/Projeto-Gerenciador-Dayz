@@ -1,15 +1,27 @@
-import { Profiler } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+let sidebarRenders = 0;
+let switcherRenders = 0;
+vi.mock("./Icon", () => ({
+  Icon: ({ name }: { name: string }) => {
+    if (name === "logout") sidebarRenders++;
+    if (name === "menu") switcherRenders++;
+    return <span data-icon={name} />;
+  },
+}));
+
 import { areas } from "../nav";
 import { AuthProvider } from "../auth";
+import { DialogsProvider } from "./Dialogs";
 import { AreaSwitcher } from "./AreaSwitcher";
 import { BrandLogo } from "./BrandLogo";
 import { DaemonUptime, RestartCountdown } from "./ClockLeaves";
-import { Layout, Sidebar } from "./Layout";
+import { Layout } from "./Layout";
+import { Overview } from "../pages/Overview";
 
 function jsonResp(body: unknown) {
   return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } }));
@@ -25,93 +37,140 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   localStorage.clear();
+  sidebarRenders = 0;
+  switcherRenders = 0;
 });
 
 describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () => {
-  it("T-44: mantem AreaSwitcher aberto por 10 s com relogios ativos e 0 re-renderizacoes em AreaSwitcher e Sidebar", () => {
+  it("T-44: monta Layout + Overview reais, mantem AreaSwitcher aberto por 10 s com 0 re-renders e preserva foco", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    const baseNow = new Date("2026-12-01T12:00:00Z").getTime();
+    vi.setSystemTime(baseNow);
+
+    const inst = {
+      id: "chernarus_1",
+      name: "DIE",
+      mods: [],
+      runtime: {
+        status: "running",
+        desired_state: "running",
+        restart_paused: false,
+        crash_count: 0,
+        config_pending_restart: false,
+        last_boot_failure: null,
+        pid: 100,
+        pid_started_at: baseNow - 5_000,
+        last_ready_ms: 80_000,
+        server_branch: "stable",
+        server_build_id: "1",
+        live: null,
+        next_restart_at: baseNow + 3_600_000,
+      },
+      network: { port_slot: 0, game_port: 2302, query_port: 27016, rcon_port: 2310, rcon_bind_ip: "127.0.0.1" },
+      server_cfg: { hostname: "DIE", max_players: 60 },
+      resources: { cpu_count: 4, limit_fps: 200 },
+    };
+
+    vi.stubGlobal("WebSocket", class { send() {} close() {} });
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "t", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({ kind: "user", id: "u", name: "dono", has_totp: true, global_role: "owner", max_role: "owner", instance_roles: {} });
+      }
+      if (url.includes("/v1/health")) return jsonResp({ version: "0.1.0" });
+      if (url.includes("/v1/service/status")) return jsonResp({ subsystems: [] });
+      if (url.includes("/v1/instances")) return jsonResp([inst]);
+      return jsonResp([]);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <DialogsProvider>
+            <MemoryRouter initialEntries={["/ops/overview"]}>
+              <Routes>
+                <Route element={<Layout />}>
+                  <Route path="/ops/overview" element={<Overview />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </DialogsProvider>
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    // Aguarda Overview e contadores reais aparecerem no DOM
+    await screen.findByText("Visão geral");
+    await screen.findByText("01:00:00");
+    await screen.findByText("5s");
+
+    // Abre o dropdown do AreaSwitcher dentro do Layout real
+    const trigger = screen.getByRole("button", { name: /Infra & Operações/i });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu", { name: "Selecionar área" })).toBeTruthy();
+
+    const activeBefore = document.activeElement;
+    expect(activeBefore?.getAttribute("role")).toBe("menuitemradio");
+
+    const beforeSidebar = sidebarRenders;
+    const beforeSwitcher = switcherRenders;
+
+    // Avanca 10 passos de 1 s cada
+    for (let i = 0; i < 10; i++) {
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+    }
+
+    // (a) Atualizacao real do DOM nos contadores de Overview
+    expect(screen.getByText("00:59:50")).toBeTruthy();
+    expect(screen.getByText("15s")).toBeTruthy();
+
+    // (b) 0 re-renderizacoes extras em Sidebar e AreaSwitcher
+    expect(sidebarRenders - beforeSidebar).toBe(0);
+    expect(switcherRenders - beforeSwitcher).toBe(0);
+
+    // (c) Dropdown continua aberto e document.activeElement preservado
+    expect(screen.getByRole("menu", { name: "Selecionar área" })).toBeTruthy();
+    expect(document.activeElement).toBe(activeBefore);
+  });
+
+  it("useClockSecond limpa o setInterval ao desmontar o ultimo assinante e nao agenda timer para valores nulos", () => {
     vi.useFakeTimers();
     const baseNow = new Date("2026-12-01T12:00:00Z").getTime();
     vi.setSystemTime(baseNow);
 
-    let sidebarRenders = 0;
-    let switcherRenders = 0;
-    const onSelectArea = vi.fn();
-    const onChangeSlug = vi.fn();
-    const onLogout = vi.fn();
-    const instanceIds = ["chernarus_1"];
-
-    render(
-      <MemoryRouter initialEntries={["/ops/overview"]}>
-        <Profiler
-          id="sidebar"
-          onRender={() => {
-            sidebarRenders++;
-          }}
-        >
-          <Sidebar
-            areas={areas}
-            current={areas[0]}
-            slug="chernarus_1"
-            instanceIds={instanceIds}
-            onSelectArea={onSelectArea}
-            onChangeSlug={onChangeSlug}
-            version="0.1.0"
-            healthOk
-            live
-            isAdmin
-            userName="dono"
-            onLogout={onLogout}
-          />
-        </Profiler>
-
-        <Profiler
-          id="area-switcher-standalone"
-          onRender={() => {
-            switcherRenders++;
-          }}
-        >
-          <AreaSwitcher areas={areas} currentArea="ops" onSelectArea={onSelectArea} />
-        </Profiler>
-
-        <div data-testid="countdown">
-          <RestartCountdown targetMs={baseNow + 3600_000} format="clock" />
-        </div>
-        <div data-testid="uptime">
-          <DaemonUptime startedAt={baseNow - 5_000} />
-        </div>
-      </MemoryRouter>,
+    // Valores nulos nao assinam o relogio -> 0 timers ativos
+    const nullView = render(
+      <>
+        <RestartCountdown targetMs={null} />
+        <DaemonUptime startedAt={null} />
+      </>,
     );
+    expect(vi.getTimerCount()).toBe(0);
+    nullView.unmount();
 
-    // Abre o dropdown de AreaSwitcher (no primeiro botao dentro da sidebar e no standalone)
-    const buttons = screen.getAllByRole("button", { name: /Infra & Operações/i });
-    fireEvent.click(buttons[0]);
-    fireEvent.click(buttons[1]);
-    expect(screen.getAllByRole("menu", { name: "Selecionar área" })).toHaveLength(2);
+    // Dois assinantes compartilham 1 unico setInterval
+    const view = render(
+      <>
+        <RestartCountdown targetMs={baseNow + 60_000} />
+        <DaemonUptime startedAt={baseNow - 10_000} />
+      </>,
+    );
+    expect(vi.getTimerCount()).toBe(1);
 
-    const beforeSidebar = sidebarRenders;
-    const beforeSwitcher = switcherRenders;
-    const initialCountdown = screen.getByTestId("countdown").textContent;
-    const initialUptime = screen.getByTestId("uptime").textContent;
-    expect(initialCountdown).toBe("01:00:00");
-    expect(initialUptime).toBe("5s");
+    // Remove o primeiro assinante: timer permanece ativo para o segundo
+    view.rerender(<DaemonUptime startedAt={baseNow - 10_000} />);
+    expect(vi.getTimerCount()).toBe(1);
 
-    // Avanca 10 segundos no relogio compartilhado de 1 s
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-
-    // Folhas de relogio atualizaram com tabular-nums
-    expect(screen.getByTestId("countdown").textContent).toBe("00:59:50");
-    expect(screen.getByTestId("uptime").textContent).toBe("15s");
-
-    // AreaSwitcher continua aberto e com 0 re-renderizacoes em Sidebar e AreaSwitcher
-    expect(screen.getAllByRole("menu", { name: "Selecionar área" })).toHaveLength(2);
-    expect(sidebarRenders - beforeSidebar).toBe(0);
-    expect(switcherRenders - beforeSwitcher).toBe(0);
+    // Desmonta o ultimo assinante: timer e limpo
+    view.unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("T-45: renderiza logo de assets/ e 4 linhas com ToxicLoopZ preservando maiusculas/minusculas exatas", () => {
-    const { container } = render(<BrandLogo version="0.1.0" />);
+  it("T-45: renderiza logo de assets/ e 4 linhas com ToxicLoopZ preservando maiusculas/minusculas exatas (omite versao quando ausente)", () => {
+    const { container, rerender } = render(<BrandLogo version="0.1.0" />);
 
     const img = screen.getByAltText("Logo ToxicLoopZ DIE") as HTMLImageElement;
     expect(img.getAttribute("src")).toContain("logo-die");
@@ -125,6 +184,10 @@ describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () 
 
     const verEl = screen.getByText("v0.1.0");
     expect(verEl.className).toContain("mono");
+
+    // Sem versao (ex.: tela de login): omite o badge da 4a linha
+    rerender(<BrandLogo />);
+    expect(container.querySelector(".brand-version")).toBeNull();
   });
 
   it("T-45: dropdown exibe apenas as 2 areas, fecha com Esc (devolvendo foco) e clique fora", async () => {
@@ -164,7 +227,7 @@ describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () 
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
-  it("T-45: preserva o slug da instancia selecionada ao alternar entre areas e respeita RBAC no rodape/banner", async () => {
+  it("T-45: preserva o slug da instancia ao alternar entre areas e aplica RBAC para Moderator", async () => {
     const user = userEvent.setup();
     const fetchedUrls: string[] = [];
 
@@ -224,5 +287,113 @@ describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () 
     // Moderator nao dispara GET /v1/service/status nem tem link clicavel para /ops/services no rodape
     expect(fetchedUrls.some((u) => u.includes("/v1/service/status"))).toBe(false);
     expect(screen.queryByRole("link", { name: /ordd/i })).toBeNull();
+  });
+
+  it("RBAC: Viewer nao chama /v1/service/status e tem rodape estatico", async () => {
+    const fetchedUrls: string[] = [];
+
+    vi.stubGlobal("WebSocket", class { send() {} close() {} });
+    vi.stubGlobal("fetch", (url: string) => {
+      fetchedUrls.push(url);
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "t", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-view",
+          name: "view1",
+          has_totp: false,
+          global_role: "viewer",
+          max_role: "viewer",
+          instance_roles: { chernarus_1: "viewer" },
+        });
+      }
+      if (url.includes("/v1/health")) return jsonResp({ version: "0.2.0" });
+      if (url.includes("/v1/instances")) return jsonResp([{ id: "chernarus_1", name: "Chernarus" }]);
+      return jsonResp([]);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/ops/overview"]}>
+            <Routes>
+              <Route element={<Layout />}>
+                <Route path="/ops/overview" element={<LocationProbe />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText(/ordd · /i);
+    expect(fetchedUrls.some((u) => u.includes("/v1/service/status"))).toBe(false);
+    expect(screen.queryByRole("link", { name: /ordd/i })).toBeNull();
+    expect(screen.queryByText(/Subsistemas pausados:/i)).toBeNull();
+  });
+
+  it("RBAC: Admin+ tem rodape clicavel para /ops/services e exibe banner de subsistemas pausados fora de /ops/services", async () => {
+    const user = userEvent.setup();
+    const fetchedUrls: string[] = [];
+
+    vi.stubGlobal("WebSocket", class { send() {} close() {} });
+    vi.stubGlobal("fetch", (url: string) => {
+      fetchedUrls.push(url);
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "t", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-admin",
+          name: "admin1",
+          has_totp: true,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/v1/health")) return jsonResp({ version: "0.2.0" });
+      if (url.includes("/v1/service/status")) {
+        return jsonResp({
+          subsystems: [
+            { id: "scheduler", name: "Scheduler", status: "stopped" },
+            { id: "metrics", name: "Metrics", status: "running" },
+          ],
+        });
+      }
+      if (url.includes("/v1/instances")) return jsonResp([{ id: "chernarus_1", name: "Chernarus" }]);
+      return jsonResp([]);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/ops/overview"]}>
+            <Routes>
+              <Route element={<Layout />}>
+                <Route path="/ops/overview" element={<LocationProbe />} />
+                <Route path="/ops/services" element={<LocationProbe />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    // Banner global aparece em /ops/overview listando o subsistema pausado
+    const banner = await screen.findByRole("alert");
+    expect(banner.textContent).toContain("Subsistemas pausados:");
+    expect(banner.textContent).toContain("scheduler");
+    expect(fetchedUrls.some((u) => u.includes("/v1/service/status"))).toBe(true);
+
+    // Rodape e link clicavel para /ops/services
+    const footerLink = screen.getByRole("link", { name: /ordd · /i });
+    expect(footerLink.getAttribute("href")).toBe("/ops/services");
+
+    // Ao navegar para /ops/services, banner global nao duplica o alerta interno da tela
+    await user.click(footerLink);
+    await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/ops/services"));
+    expect(screen.queryByText(/Subsistemas pausados:/i)).toBeNull();
   });
 });
