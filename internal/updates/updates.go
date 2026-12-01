@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -71,7 +72,14 @@ type Service struct {
 	busy        map[string]bool
 	runCtx      context.Context // contexto do Run: trabalho pedido pela API continua apos a requisicao
 	wg          sync.WaitGroup
+	paused      atomic.Bool
 }
+
+// SetPaused pausa ou retoma checagens e agendamentos automaticos de updates sem abortar execucoes em curso.
+func (s *Service) SetPaused(p bool) { s.paused.Store(p) }
+
+// Paused informa se o subsistema de updates esta pausado.
+func (s *Service) Paused() bool { return s.paused.Load() }
 
 func (s *Service) init() {
 	s.mu.Lock()
@@ -118,15 +126,21 @@ func (s *Service) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			s.Tick(ctx)
+			if !s.paused.Load() {
+				s.Tick(ctx)
+			}
 		case <-modT.C:
-			if err := s.CheckMods(ctx); err != nil && ctx.Err() == nil {
-				s.log().Warn("checagem de mods falhou", "err", err)
+			if !s.paused.Load() {
+				if err := s.CheckMods(ctx); err != nil && ctx.Err() == nil {
+					s.log().Warn("checagem de mods falhou", "err", err)
+				}
 			}
 			modT.Reset(s.Cfg.ModCheckInterval)
 		case <-srvT.C:
-			if err := s.CheckServer(ctx); err != nil && ctx.Err() == nil {
-				s.log().Warn("checagem do servidor falhou", "err", err)
+			if !s.paused.Load() {
+				if err := s.CheckServer(ctx); err != nil && ctx.Err() == nil {
+					s.log().Warn("checagem do servidor falhou", "err", err)
+				}
 			}
 			srvT.Reset(s.Cfg.ServerCheckInterval)
 		}

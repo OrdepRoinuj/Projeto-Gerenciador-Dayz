@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -23,12 +24,14 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/doctor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/servicecontrol"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -52,9 +55,10 @@ type daemon struct {
 	bk   *backup.Service
 	set  *settings.Service
 	auth *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
-	al   *alerts.Service
-	cs   *content.Service
-	pipe string
+	al        *alerts.Service
+	cs        *content.Service
+	pipe      string
+	asService bool
 }
 
 func newRun(load loader) *cobra.Command {
@@ -77,6 +81,7 @@ func newRun(load loader) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			d.asService = asService
 			defer closeLog()
 			defer func() { _ = d.st.Close() }()
 
@@ -177,6 +182,9 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.
 func (d *daemon) body(ctx context.Context) error {
+	ctx, cancelSelf := context.WithCancel(ctx)
+	defer cancelSelf()
+
 	d.log.Info("ordd iniciando", "version", version, "data_dir", d.cfg.DataDir, "db", d.cfg.DBPath, "env", d.cfg.Env)
 	// §13.3: lotes de conteudo interrompidos por uma queda sao resolvidos antes de qualquer start.
 	if err := d.cs.Recover(ctx); err != nil {
@@ -188,6 +196,7 @@ func (d *daemon) body(ctx context.Context) error {
 	}
 	defer d.sup.Close()
 
+	var maintPaused atomic.Bool
 	qctx, stopQueue := context.WithCancel(ctx)
 	qdone := make(chan struct{})
 	go func() { d.q.Run(qctx); close(qdone) }()
@@ -215,6 +224,9 @@ func (d *daemon) body(ctx context.Context) error {
 			case <-uctx.Done():
 				return
 			case <-t.C:
+				if maintPaused.Load() {
+					continue
+				}
 				if d.auth != nil {
 					_ = d.auth.Prune(uctx)
 				}
@@ -233,6 +245,89 @@ func (d *daemon) body(ctx context.Context) error {
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Updates: d.upd, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st),
 		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, Log: d.log, Version: version}
+
+	httpBind := ""
+	if d.auth != nil {
+		httpBind = d.cfg.APIBind
+	}
+	var ctrl *servicecontrol.Controller
+	ctrl = servicecontrol.New(servicecontrol.Options{
+		Version:           version,
+		Commit:            commit,
+		DataDir:           d.cfg.DataDir,
+		ConfigFile:        d.cfg.ConfigFile,
+		NamedPipe:         d.pipe,
+		HTTPBind:          httpBind,
+		TLSEnabled:        d.cfg.TLSCertFile != "",
+		DiscordConfigured: d.al.Enabled(),
+		RunningAsService:  d.asService,
+		Log:               d.log,
+		WSClients:         srv.WSClients,
+		CancelConsole:     cancelSelf,
+		RunDoctor: func(rctx context.Context) servicecontrol.DoctorSummary {
+			fs := doctor.Run(rctx, d.cfg, d.st, doctor.Options{
+				PausedSubsystems: func(context.Context) ([]string, error) {
+					return ctrl.PausedSubsystems(), nil
+				},
+			})
+			var sum servicecontrol.DoctorSummary
+			for _, f := range fs {
+				switch f.Level {
+				case doctor.OK, doctor.Fixed:
+					sum.OK++
+				case doctor.Warn:
+					sum.Warn++
+				case doctor.Error:
+					sum.Error++
+				}
+			}
+			sum.CheckedAt = time.Now().UnixMilli()
+			return sum
+		},
+		Subsystems: []servicecontrol.Subsystem{
+			{
+				ID:          "updates",
+				Name:        "Atualizações e Restarts",
+				Description: "Checagem periódica de mods/servidor e agendador de restart_cron.",
+				SetPaused:   d.upd.SetPaused,
+				IsPaused:    d.upd.Paused,
+			},
+			{
+				ID:          "steamcmd_worker",
+				Name:        "Fila SteamCMD",
+				Description: "Pausa apenas o início de novos downloads/deploys sem cancelar um job já em execução.",
+				SetPaused:   d.q.SetPaused,
+				IsPaused:    d.q.Paused,
+			},
+			{
+				ID:              "liveness",
+				Name:            "Liveness e Memória",
+				Description:     "Sondas A2S/RCon de congelamento e restart automático por mem_restart_mb (mantém detecção de crash/saída).",
+				RequiresMFAStop: true,
+				SetPaused:       d.sup.SetLivenessPaused,
+				IsPaused:        d.sup.LivenessPaused,
+			},
+			{
+				ID:          "alerts",
+				Name:        "Alertas Discord",
+				Description: "Envio de webhooks do Discord e âncora diária da cadeia de auditoria.",
+				SetPaused:   d.al.SetPaused,
+				IsPaused:    d.al.Paused,
+			},
+			{
+				ID:          "maintenance",
+				Name:        "Manutenção e Backups Agendados",
+				Description: "Backups agendados (backup_cron), limpeza diária de logs/wipes e GC do depósito. Pausar suspende também novos backups agendados sem cancelar execuções em curso.",
+				SetPaused: func(p bool) {
+					maintPaused.Store(p)
+					d.bk.SetPaused(p)
+				},
+				IsPaused: maintPaused.Load,
+			},
+		},
+	})
+	srv.Service = ctrl
+	ctrl.WarmDoctor(ctx)
 	// [F2] API HTTP: so com ORD_JWT_SECRET. Escuta em 127.0.0.1 por padrao (spec §3.4).
 	rdone := make(chan struct{})
 	if d.auth != nil {
@@ -336,7 +431,63 @@ func newService(load loader) *cobra.Command {
 			return nil
 		},
 	})
+	s.AddCommand(&cobra.Command{
+		Use:   "restart",
+		Short: "Reinicia o servico ToxicLoopZDaemon (as instancias DayZ continuam rodando)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := servicecontrol.RunRestartSelf(0); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "servico %s reiniciado (as instancias continuam rodando)\n", service.Name)
+			return nil
+		},
+	})
+	var waitPID int
+	rs := &cobra.Command{
+		Use:    "restart-self",
+		Short:  "Helper destacado para reinicio proprio do servico via web",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			err := servicecontrol.RunRestartSelf(waitPID)
+			if err != nil {
+				logRestartSelfFailure(cmd, load, waitPID, err)
+				return err
+			}
+			return nil
+		},
+	}
+	rs.Flags().IntVar(&waitPID, "wait-pid", 0, "PID do ordd anterior a aguardar encerrar")
+	s.AddCommand(rs)
 	return s
+}
+
+func logRestartSelfFailure(cmd *cobra.Command, load loader, waitPID int, runErr error) {
+	dataDir := ""
+	var cfg *config.Config
+	if c, err := load(cmd); err == nil {
+		cfg = c
+		dataDir = c.DataDir
+	} else if f := cmd.Flags().Lookup("data-dir"); f != nil && f.Value.String() != "" {
+		dataDir = f.Value.String()
+	}
+	if dataDir == "" {
+		return
+	}
+	logDir := filepath.Join(dataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o750); err != nil {
+		return
+	}
+	lj := &lumberjack.Logger{Filename: filepath.Join(logDir, "ordd.log"), MaxSize: 50, MaxBackups: 10, MaxAge: 30}
+	defer func() { _ = lj.Close() }()
+	var log *slog.Logger
+	if cfg != nil {
+		log = newLogger(cfg, lj)
+	} else {
+		log = slog.New(slog.NewJSONHandler(lj, nil))
+	}
+	log.Error("helper restart-self falhou", "component", "servicecontrol", "wait_pid", waitPID, "err", runErr)
 }
 
 func newAuth(cfg *config.Config, st *store.Store, box *secrets.Box) *auth.Service {

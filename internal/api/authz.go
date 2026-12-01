@@ -81,6 +81,7 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/config/restore":        inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/rcon":                  inst(auth.RoleModerator),
 	"GET /v1/instances/{id}/logs":                   inst(auth.RoleViewer),
+	"GET /v1/instances/{id}/logs/files":             inst(auth.RoleViewer),
 	// [F3] editor de conteudo (spec §3.5)
 	"GET /v1/instances/{id}/content":          inst(auth.RoleViewer),
 	"DELETE /v1/instances/{id}/content":       inst(auth.RoleAdmin),
@@ -115,6 +116,12 @@ var policies = map[string]policy{
 	"GET /v1/auth/keys":                  global(auth.RoleOwner),
 	"POST /v1/auth/keys":                 global(auth.RoleOwner).withMFA(),
 	"DELETE /v1/auth/keys/{kid}":         global(auth.RoleOwner),
+	// [F2 / CR-001] servico do daemon e subsistemas (spec §3.5, §12.9)
+	"GET /v1/service/status":                    global(auth.RoleAdmin),
+	"POST /v1/service/restart":                  global(auth.RoleOwner).withMFA(),
+	"POST /v1/service/stop":                     global(auth.RoleOwner).withMFA(),
+	"POST /v1/service/subsystems/{name}/start":  global(auth.RoleOwner),
+	"POST /v1/service/subsystems/{name}/stop":   global(auth.RoleOwner), // liveness pede MFA no handler
 }
 
 type principalKey struct{}

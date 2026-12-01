@@ -69,6 +69,7 @@ func (s *Server) routesSettings(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/config/restore", s.configRestore)
 	mux.HandleFunc("POST /v1/instances/{id}/rcon", s.rconSend)
 	mux.HandleFunc("GET /v1/instances/{id}/logs", s.logs)
+	mux.HandleFunc("GET /v1/instances/{id}/logs/files", s.logFiles)
 }
 
 // revision grava uma revisao depois de mudancas feitas fora de config set (mods, criacao).
@@ -226,10 +227,20 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		lines = 200
 	}
 	dir := filepath.Join(inst.RootPath, "profiles")
-	path, err := logtail.Newest(dir, kind)
-	if err != nil {
-		writeErr(w, cli.Codef(cli.ExitUsage, "nenhum log %s em %s", kind, dir))
-		return
+	var path string
+	if file := r.URL.Query().Get("file"); file != "" {
+		// Leitura historica somente leitura: allowlist estrita (.rpt, .log, .adm), sem traversal nem symlinks/junctions.
+		path, err = logtail.SafeFilePath(dir, file)
+		if err != nil {
+			writeErr(w, cli.Codef(cli.ExitUsage, "arquivo de log invalido: %v", err))
+			return
+		}
+	} else {
+		path, err = logtail.Newest(dir, kind)
+		if err != nil {
+			writeErr(w, cli.Codef(cli.ExitUsage, "nenhum log %s em %s", kind, dir))
+			return
+		}
 	}
 	data, offset, err := logtail.Tail(path, lines)
 	if err != nil {
@@ -239,7 +250,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(data) //nolint:gosec // log em texto puro com nosniff, nunca HTML
-	if r.URL.Query().Get("follow") != "1" {
+	if r.URL.Query().Get("follow") != "1" || r.URL.Query().Get("file") != "" {
 		return
 	}
 	flusher, _ := w.(http.Flusher)

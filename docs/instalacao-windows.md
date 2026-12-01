@@ -84,14 +84,15 @@ O `service install`:
 
 * registra o serviço `ToxicLoopZDaemon` com início automático, na conta virtual `NT SERVICE\ToxicLoopZDaemon` (nunca LocalSystem);
 * configura o PRESHUTDOWN, para desligar as instâncias com segurança quando o Windows reinicia;
+* aplica a **DACL mínima de `restart-self`** no objeto do serviço (`SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS` para `NT SERVICE\ToxicLoopZDaemon`, preservando `SYSTEM` e `Administrators`), permitindo que o painel web (`/ops/services`) reinicie o próprio serviço sem elevar privilégios globais;
 * **restringe `C:\ToxicLoopZ`** (e as pastas configuradas fora dela) a Administradores, SYSTEM e ao serviço, tirando o acesso de Usuários e Usuários autenticados, e reaplica a ACL restrita nas pastas com senhas das instâncias. Os logs passam a ser lidos só num console elevado;
 * cria as regras de firewall das instâncias que já existem.
 
 Ele recusa a instalação se não houver chave mestra (passo 5).
 
-Parar ou reiniciar o serviço **não derruba as instâncias**: elas continuam rodando e o daemon retoma o monitoramento quando volta.
+Parar ou reiniciar o serviço (`ordd service restart` ou pela tela **Serviços** `/ops/services` com `Owner` + MFA) **não derruba as instâncias**: elas continuam rodando e o daemon retoma o monitoramento quando volta.
 
-Rodar `ordd service install` de novo, com o serviço já instalado, funciona como reparo: reaplica as permissões e o firewall. O `ordd doctor` avisa (`data_dir_acl`) se a pasta de dados estiver aberta a contas comuns.
+Rodar `ordd service install` de novo, com o serviço já instalado, funciona como reparo: reaplica a DACL mínima de `restart-self`, as permissões das pastas e o firewall. O `ordd doctor` avisa (`data_dir_acl`) se a pasta de dados estiver aberta a contas comuns e (`subsystems_paused`) se algum subsistema interno estiver pausado em memória.
 
 ## 7. Firewall 🛡
 

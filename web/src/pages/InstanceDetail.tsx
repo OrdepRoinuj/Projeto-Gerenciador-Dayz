@@ -1,18 +1,19 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError, apiText, type Instance, type ModFull, type Revision, type RoleName, type Settings } from "../api";
+import { api, ApiError, type Instance, type ModFull, type Revision, type RoleName, type Settings } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { duration, memory, playersText, statusLabel, statusTone } from "../format";
 import { useLifecycle } from "../actions";
 import { useDialogs } from "../components/Dialogs";
+import { ServerConsole } from "../components/ServerConsole";
 
 const tabs = [
   { id: "resumo", label: "Resumo" },
   { id: "mods", label: "Mods" },
   { id: "config", label: "Configuração" },
-  { id: "logs", label: "Logs" },
+  { id: "logs", label: "Console & Logs" },
 ] as const;
 
 type TabId = (typeof tabs)[number]["id"];
@@ -59,7 +60,7 @@ export function InstanceDetail() {
         {tab === "resumo" && <Summary inst={inst} />}
         {tab === "mods" && <ModsTab inst={inst} canEdit={atLeast(role, "admin")} />}
         {tab === "config" && <ConfigTab id={inst.id} canEdit={atLeast(role, "admin")} />}
-        {tab === "logs" && <LogsTab id={inst.id} />}
+        {tab === "logs" && <ServerConsole instanceId={inst.id} canCommand={atLeast(role, "moderator")} running={inst.runtime.status === "running"} />}
       </div>
     </>
   );
@@ -439,35 +440,6 @@ function ConfigTab({ id, canEdit }: { id: string; canEdit: boolean }) {
           </ul>
         </div>
       </div>
-    </div>
-  );
-}
-
-function LogsTab({ id }: { id: string }) {
-  const [type, setType] = useState("rpt");
-  const [lines, setLines] = useState(200);
-  const q = useQuery({ queryKey: ["instance", id, "logs", type, lines], queryFn: () => apiText(`/v1/instances/${id}/logs?type=${type}&lines=${lines}`), retry: false });
-  return (
-    <div className="card stack">
-      <div className="inline-form">
-        <select value={type} onChange={(e) => setType(e.target.value)} aria-label="Tipo de log">
-          <option value="rpt">RPT</option>
-          <option value="script">script</option>
-          <option value="crash">crash</option>
-          <option value="adm">ADM</option>
-        </select>
-        <select value={lines} onChange={(e) => setLines(Number(e.target.value))} aria-label="Linhas">
-          {[100, 200, 500, 2000].map((n) => (
-            <option key={n} value={n}>
-              últimas {n}
-            </option>
-          ))}
-        </select>
-        <button type="button" className="btn" onClick={() => void q.refetch()}>
-          Atualizar
-        </button>
-      </div>
-      {q.isError ? <p className="muted">{errText(q.error)}</p> : <pre className="log">{q.data ?? "Carregando…"}</pre>}
     </div>
   );
 }

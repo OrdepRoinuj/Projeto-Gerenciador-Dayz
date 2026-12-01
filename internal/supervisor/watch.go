@@ -42,6 +42,16 @@ func (s *Supervisor) watchLoop(ctx context.Context, w *watcher, id string, p *pr
 	}()
 	defer func() { stopWait(); <-exited }()
 
+	// Mantem uma sessao RCon persistente por instancia running bombeando eventos 0x02 para o broker
+	// e reutilizada por RCon(...) e probeRCon (sem duplicar socket UDP).
+	rconCtx, stopRCon := context.WithCancel(ctx)
+	rconDone := make(chan struct{})
+	go func() {
+		defer close(rconDone)
+		s.rconPump(rconCtx, w, id)
+	}()
+	defer func() { stopRCon(); <-rconDone }()
+
 	live := time.NewTicker(s.cfg.LivenessInterval)
 	defer live.Stop()
 	metrics := time.NewTicker(s.opt.MetricsInterval)
@@ -66,7 +76,7 @@ func (s *Supervisor) watchLoop(ctx context.Context, w *watcher, id string, p *pr
 		case <-metrics.C:
 			s.sampleMetrics(ctx, w, id, p, &sampler)
 		case <-live.C:
-			if w.stopping.Load() {
+			if w.stopping.Load() || s.livenessPaused.Load() {
 				continue
 			}
 			if s.probeA2S(ctx, id) {
@@ -101,6 +111,12 @@ func (s *Supervisor) probeA2S(ctx context.Context, id string) bool {
 }
 
 func (s *Supervisor) probeRCon(ctx context.Context, id string) bool {
+	if c := s.activeRCon(id); c != nil {
+		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := c.Command(qctx, "players")
+		return err == nil
+	}
 	inst, err := s.load(ctx, id)
 	if err != nil {
 		return true
@@ -118,6 +134,58 @@ func (s *Supervisor) probeRCon(ctx context.Context, id string) bool {
 	defer func() { _ = c.Close() }()
 	_, err = c.Command(dctx, "players")
 	return err == nil
+}
+
+// rconPump mantem uma sessao RCon persistente enquanto a instancia esta running,
+// bombeando eventos 0x02 (chat, conexoes, avisos BattlEye) para o broker da instancia.
+// Reconecta com backoff em quedas temporarias de UDP e encerra limpo quando ctx e cancelado.
+func (s *Supervisor) rconPump(ctx context.Context, w *watcher, id string) {
+	broker := s.ConsoleBroker(id)
+	backoff := time.Second
+	for ctx.Err() == nil {
+		inst, err := s.load(ctx, id)
+		if err != nil {
+			return
+		}
+		client, err := s.dialRCon(ctx, inst)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			t := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			backoff = min(backoff*2, 15*time.Second)
+			continue
+		}
+		backoff = time.Second
+		w.setRCon(client)
+
+		// Fecha client assim que ctx (ou sessCtx) cancelar, garantindo que client.Messages() feche
+		// e nenhuma goroutine vaze.
+		sessCtx, cancelSess := context.WithCancel(ctx)
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			<-sessCtx.Done()
+			_ = client.Close()
+		}()
+
+		for msg := range client.Messages() {
+			broker.Publish(rcon.ConsoleEvent{
+				At:   msg.At.UnixMilli(),
+				Text: msg.Text,
+			})
+		}
+
+		w.clearRCon(client)
+		cancelSess()
+		<-closed
+	}
 }
 
 func (s *Supervisor) resetCrashCount(id string) {

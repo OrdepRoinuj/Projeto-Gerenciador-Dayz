@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -45,7 +46,22 @@ type Queue struct {
 	handlers map[string]Handler
 	wake     chan struct{}
 	idle     time.Duration
+	paused   atomic.Bool
 }
+
+// SetPaused pausa ou retoma o inicio de novos jobs na fila sem cancelar um job ja em execucao.
+func (q *Queue) SetPaused(p bool) {
+	q.paused.Store(p)
+	if !p {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Paused informa se o inicio de novos jobs esta pausado.
+func (q *Queue) Paused() bool { return q.paused.Load() }
 
 // New cria a fila. Registre os handlers antes de Run.
 func New(st *store.Store, log *slog.Logger) *Queue {
@@ -135,16 +151,18 @@ func (q *Queue) Cancel(ctx context.Context, id string) error {
 // os que ficarem em 'running' sao marcados 'failed' (daemon_restart) na proxima reconciliacao.
 func (q *Queue) Run(ctx context.Context) {
 	for {
-		j, err := q.st.R.NextQueuedJob(ctx, QueueSteamCMD)
-		switch {
-		case err == nil:
-			q.runOne(ctx, j)
-			continue
-		case errors.Is(err, sql.ErrNoRows):
-		case ctx.Err() != nil:
-			return
-		default:
-			q.log.Error("lendo a fila", "err", err)
+		if !q.paused.Load() {
+			j, err := q.st.R.NextQueuedJob(ctx, QueueSteamCMD)
+			switch {
+			case err == nil:
+				q.runOne(ctx, j)
+				continue
+			case errors.Is(err, sql.ErrNoRows):
+			case ctx.Err() != nil:
+				return
+			default:
+				q.log.Error("lendo a fila", "err", err)
+			}
 		}
 		t := time.NewTimer(q.idle)
 		select {

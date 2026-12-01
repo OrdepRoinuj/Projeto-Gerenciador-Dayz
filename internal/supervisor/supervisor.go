@@ -23,6 +23,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -76,11 +77,35 @@ type Supervisor struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu       sync.Mutex
-	locks    map[string]*sync.Mutex
-	watchers map[string]*watcher
-	live     map[string]LiveInfo // ultimo A2S bem-sucedido de cada instancia vigiada
+	mu             sync.Mutex
+	locks          map[string]*sync.Mutex
+	watchers       map[string]*watcher
+	live           map[string]LiveInfo // ultimo A2S bem-sucedido de cada instancia vigiada
+	brokers        map[string]*rcon.Broker
+	livenessPaused atomic.Bool
 }
+
+// ConsoleBroker devolve o broker RCon 0x02 (ring buffer 500 eventos / 256 KB) da instancia.
+func (s *Supervisor) ConsoleBroker(id string) *rcon.Broker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.brokers == nil {
+		s.brokers = map[string]*rcon.Broker{}
+	}
+	b := s.brokers[id]
+	if b == nil {
+		b = rcon.NewBroker()
+		s.brokers[id] = b
+	}
+	return b
+}
+
+// SetLivenessPaused pausa ou retoma as sondas de congelamento (A2S/RCon) e o restart automatico
+// por memoria (mem_restart_mb), mantendo a deteccao de saida inesperada do processo (spec §12.9).
+func (s *Supervisor) SetLivenessPaused(p bool) { s.livenessPaused.Store(p) }
+
+// LivenessPaused informa se o monitoramento de liveness e mem_restart_mb esta pausado.
+func (s *Supervisor) LivenessPaused() bool { return s.livenessPaused.Load() }
 
 // LiveInfo e o ultimo A2S_INFO respondido pela instancia.
 type LiveInfo struct {
@@ -141,6 +166,41 @@ type watcher struct {
 	memRestart atomic.Bool // restart por memoria ja disparado
 	cancel     context.CancelFunc
 	stopping   atomic.Bool // marcado por Stop antes do #shutdown: a saida que vier e esperada
+
+	rconMu     sync.Mutex
+	rconClient *rcon.Client
+}
+
+func (w *watcher) setRCon(c *rcon.Client) {
+	w.rconMu.Lock()
+	w.rconClient = c
+	w.rconMu.Unlock()
+}
+
+func (w *watcher) clearRCon(c *rcon.Client) {
+	w.rconMu.Lock()
+	if w.rconClient == c {
+		w.rconClient = nil
+	}
+	w.rconMu.Unlock()
+}
+
+func (w *watcher) getRCon() *rcon.Client {
+	w.rconMu.Lock()
+	defer w.rconMu.Unlock()
+	return w.rconClient
+}
+
+func (s *Supervisor) activeRCon(id string) *rcon.Client {
+	w := s.currentWatcher(id)
+	if w == nil {
+		return nil
+	}
+	c := w.getRCon()
+	if c != nil && c.Connected() {
+		return c
+	}
+	return nil
 }
 
 // New cria o Supervisor. Chame Reconcile (ou Run) antes de aceitar comandos.

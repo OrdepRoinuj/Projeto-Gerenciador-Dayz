@@ -98,3 +98,31 @@ func TestDoctor(t *testing.T) {
 	f, _ = find(fs, "firewall_generic")
 	assert.Equal(t, doctor.OK, f.Level, f.Message)
 }
+
+func TestDoctorSubsystemsPaused(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	key, _ := secrets.GenerateKey()
+	cfg := &config.Config{DataDir: root, DBPath: filepath.Join(root, "ord.db"), Env: "development", MasterKey: hex.EncodeToString(key)}
+	st, err := store.Open(ctx, cfg.DBPath)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	fs := doctor.Run(ctx, cfg, st, doctor.Options{
+		PausedSubsystems: func(context.Context) ([]string, error) { return []string{"updates", "liveness"}, nil },
+	})
+	f, ok := find(fs, "subsystems_paused")
+	require.True(t, ok)
+	assert.Equal(t, doctor.Warn, f.Level)
+	assert.Contains(t, f.Message, "updates")
+	assert.Contains(t, f.Message, "liveness")
+
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{
+		PausedSubsystems: func(context.Context) ([]string, error) { return nil, nil },
+	})
+	f, ok = find(fs, "subsystems_paused")
+	require.True(t, ok)
+	assert.Equal(t, doctor.OK, f.Level)
+}

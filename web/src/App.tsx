@@ -11,6 +11,7 @@ import { Depot } from "./pages/Depot";
 import { Backups } from "./pages/Backups";
 import { Rcon } from "./pages/Rcon";
 import { Audit } from "./pages/Audit";
+import { Services } from "./pages/Services";
 import { Settings } from "./pages/Settings";
 import { Account } from "./pages/Account";
 import { ContentLoot } from "./pages/ContentLoot";
@@ -54,6 +55,7 @@ export function App() {
         <Route path="/ops/overview" element={<Overview />} />
         <Route path="/ops/instances" element={<Instances />} />
         <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+        <Route path="/ops/services" element={<Services />} />
         <Route path="/ops/queue" element={<Queue />} />
         <Route path="/ops/mods" element={<Depot />} />
         <Route path="/ops/backups" element={<Backups />} />

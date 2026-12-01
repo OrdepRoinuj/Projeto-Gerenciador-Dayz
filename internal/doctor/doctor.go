@@ -44,6 +44,8 @@ type Options struct {
 	Fix bool // recria junctions quebradas de instancias paradas
 	// ListRules le as regras do Windows Firewall; nil usa firewall.ListAppRules (so leitura).
 	ListRules func(ctx context.Context) ([]firewall.AppRule, error)
+	// PausedSubsystems devolve os subsistemas pausados em memoria no ordd ativo (CR-001 §12.9).
+	PausedSubsystems func(ctx context.Context) ([]string, error)
 }
 
 // Run executa todas as verificacoes.
@@ -112,6 +114,16 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opt Options) 
 			level = Warn
 		}
 		add(level, "disk", "", "%.1f%% livre em %s (%.1f GB)", pct, cfg.DataDir, float64(free)/(1<<30))
+	}
+
+	if opt.PausedSubsystems != nil {
+		if paused, err := opt.PausedSubsystems(ctx); err == nil {
+			if len(paused) > 0 {
+				add(Warn, "subsystems_paused", "", "subsistema(s) pausado(s) em memoria no ordd: %s (voltam ativos no restart ou em /ops/services)", strings.Join(paused, ", "))
+			} else {
+				add(OK, "subsystems_paused", "", "todos os subsistemas internos ativos")
+			}
+		}
 	}
 
 	insts, err := st.R.ListInstances(ctx)

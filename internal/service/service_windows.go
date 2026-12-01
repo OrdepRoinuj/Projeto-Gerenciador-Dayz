@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -122,10 +123,18 @@ func (h *Handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 	}
 }
 
-// Install registra o servico com a conta virtual, inicio automatico e o tempo de PRESHUTDOWN.
-// Exige um console elevado.
+// Install registra o servico com a conta virtual, inicio automatico, PRESHUTDOWN e DACL minima
+// de restart-self (spec §3.6). Exige um console elevado.
 // ErrAlreadyInstalled indica que o servico ja existe ("service install" de novo vira reparo).
 var ErrAlreadyInstalled = errors.New("service: ja esta instalado")
+
+var (
+	advapi32                       = windows.NewLazySystemDLL("advapi32.dll")
+	procQueryServiceObjectSecurity = advapi32.NewProc("QueryServiceObjectSecurity")
+	procSetServiceObjectSecurity   = advapi32.NewProc("SetServiceObjectSecurity")
+)
+
+const selfRestartAccessMask = windows.ACCESS_MASK(windows.SERVICE_START | windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS)
 
 func Install(exe string, args []string, preshutdown time.Duration) error {
 	m, err := mgr.Connect()
@@ -134,7 +143,10 @@ func Install(exe string, args []string, preshutdown time.Duration) error {
 	}
 	defer func() { _ = m.Disconnect() }()
 	if s, err := m.OpenService(Name); err == nil {
-		_ = s.Close()
+		defer func() { _ = s.Close() }()
+		if err := ApplySelfRestartDACL(s.Handle); err != nil {
+			return fmt.Errorf("service: reparando DACL de restart-self: %w", err)
+		}
 		return fmt.Errorf("%w: %s", ErrAlreadyInstalled, Name)
 	}
 	s, err := m.CreateService(Name, exe, mgr.Config{
@@ -151,6 +163,10 @@ func Install(exe string, args []string, preshutdown time.Duration) error {
 		_ = s.Delete()
 		return err
 	}
+	if err := ApplySelfRestartDACL(s.Handle); err != nil {
+		_ = s.Delete()
+		return err
+	}
 	// Reinicia o daemon se ele cair (as instancias seguem rodando de qualquer forma).
 	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
@@ -158,6 +174,101 @@ func Install(exe string, args []string, preshutdown time.Duration) error {
 		{Type: mgr.ServiceRestart, Delay: time.Minute},
 	}, 86400)
 	return nil
+}
+
+// ApplySelfRestartDACL le a DACL atual do servico via QueryServiceObjectSecurity e faz merge
+// idempotente da ACE (SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS) para
+// NT SERVICE\ToxicLoopZDaemon, preservando intactas as ACEs existentes (SYSTEM, Administrators, etc.).
+func ApplySelfRestartDACL(h windows.Handle) error {
+	oldDACL, buf, err := readServiceDACL(h)
+	if err != nil {
+		return err
+	}
+	sid, _, _, err := windows.LookupSID("", Account)
+	if err != nil {
+		runtime.KeepAlive(buf)
+		return fmt.Errorf("service: resolvendo SID de %s: %w", Account, err)
+	}
+	// windows.ACLFromEntries chama LocalFree no ACL Win32 internamente e devolve um *windows.ACL
+	// alocado no heap do Go (nao deve passar por LocalFree).
+	newDACL, err := mergeSelfRestartDACL(oldDACL, sid)
+	runtime.KeepAlive(buf) // mantem buf vivo enquanto oldDACL aponta para dentro dele
+	if err != nil {
+		return err
+	}
+
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return fmt.Errorf("service: criando security descriptor: %w", err)
+	}
+	if err := sd.SetDACL(newDACL, true, false); err != nil {
+		return fmt.Errorf("service: definindo DACL no descriptor: %w", err)
+	}
+	r, _, e := procSetServiceObjectSecurity.Call(
+		uintptr(h),
+		uintptr(windows.DACL_SECURITY_INFORMATION),
+		uintptr(unsafe.Pointer(sd)),
+	)
+	runtime.KeepAlive(newDACL)
+	runtime.KeepAlive(sd)
+	if r == 0 {
+		return fmt.Errorf("service: SetServiceObjectSecurity: %w", e)
+	}
+	return nil
+}
+
+func readServiceDACL(h windows.Handle) (*windows.ACL, []byte, error) {
+	var needed uint32
+	r, _, e := procQueryServiceObjectSecurity.Call(
+		uintptr(h),
+		uintptr(windows.DACL_SECURITY_INFORMATION),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&needed)),
+	)
+	if r == 0 && !errors.Is(e, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, nil, fmt.Errorf("service: QueryServiceObjectSecurity (size): %w", e)
+	}
+	if needed == 0 {
+		return nil, nil, errors.New("service: QueryServiceObjectSecurity retornou tamanho 0")
+	}
+	buf := make([]byte, needed)
+	r, _, e = procQueryServiceObjectSecurity.Call(
+		uintptr(h),
+		uintptr(windows.DACL_SECURITY_INFORMATION),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(needed),
+		uintptr(unsafe.Pointer(&needed)),
+	)
+	if r == 0 {
+		return nil, nil, fmt.Errorf("service: QueryServiceObjectSecurity: %w", e)
+	}
+	sd := (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&buf[0]))
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return nil, nil, fmt.Errorf("service: lendo DACL do descriptor: %w", err)
+	}
+	return dacl, buf, nil
+}
+
+// mergeSelfRestartDACL faz merge idempotente da ACE minima de restart-self na DACL existente.
+// Retorna um *windows.ACL no heap do Go (windows.ACLFromEntries ja libera o ponteiro Win32 via LocalFree).
+func mergeSelfRestartDACL(oldDACL *windows.ACL, trusteeSID *windows.SID) (*windows.ACL, error) {
+	entries := []windows.EXPLICIT_ACCESS{{
+		AccessPermissions: selfRestartAccessMask,
+		AccessMode:        windows.GRANT_ACCESS,
+		Inheritance:       windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_USER,
+			TrusteeValue: windows.TrusteeValueFromSID(trusteeSID),
+		},
+	}}
+	merged, err := windows.ACLFromEntries(entries, oldDACL)
+	if err != nil {
+		return nil, fmt.Errorf("service: merge DACL de restart-self: %w", err)
+	}
+	return merged, nil
 }
 
 type preshutdownInfo struct{ timeout uint32 }
@@ -193,6 +304,7 @@ func Uninstall() error {
 type Status struct {
 	Installed   bool
 	State       string
+	StartType   string
 	Account     string
 	Binary      string
 	Preshutdown time.Duration
@@ -200,20 +312,34 @@ type Status struct {
 
 // Query le o estado do servico.
 func Query() (Status, error) {
-	m, err := mgr.Connect()
+	hSCM, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		// Sem elevacao ainda da para ler via OpenSCManager com acesso de leitura.
-		h, err2 := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT|windows.SC_MANAGER_ENUMERATE_SERVICE)
-		if err2 != nil {
-			return Status{}, fmt.Errorf("service: %w", errors.Join(err, err2))
-		}
-		m = &mgr.Mgr{Handle: h}
+		return Status{}, fmt.Errorf("service: abrindo SCM: %w", err)
 	}
+	m := &mgr.Mgr{Handle: hSCM}
 	defer func() { _ = m.Disconnect() }()
-	s, err := m.OpenService(Name)
+	namePtr, err := windows.UTF16PtrFromString(Name)
 	if err != nil {
-		return Status{Installed: false}, nil
+		return Status{}, err
 	}
+	hSvc, err := windows.OpenService(hSCM, namePtr, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return Status{Installed: false}, nil
+		}
+		// Fallback caso o usuario tenha apenas SERVICE_QUERY_STATUS (ex.: conta virtual via DACL minima).
+		hSvc, err = windows.OpenService(hSCM, namePtr, windows.SERVICE_QUERY_STATUS)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+				return Status{Installed: false}, nil
+			}
+			if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				return Status{Installed: true, State: "unknown"}, nil
+			}
+			return Status{}, fmt.Errorf("service: abrindo %s: %w", Name, err)
+		}
+	}
+	s := &mgr.Service{Name: Name, Handle: hSvc}
 	defer func() { _ = s.Close() }()
 	out := Status{Installed: true}
 	if st, err := s.Query(); err == nil {
@@ -221,8 +347,136 @@ func Query() (Status, error) {
 	}
 	if c, err := s.Config(); err == nil {
 		out.Account, out.Binary = c.ServiceStartName, c.BinaryPathName
+		out.StartType = startTypeName(c.StartType)
 	}
 	return out, nil
+}
+
+// Stop solicita parada limpa do servico no SCM (instancias DayZ continuam rodando).
+func Stop() error {
+	s, closeFn, err := openForControl(windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	st, err := s.Query()
+	if err == nil && st.State == svc.Stopped {
+		return nil
+	}
+	if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		return fmt.Errorf("service: parando %s: %w", Name, err)
+	}
+	return nil
+}
+
+// RestartSelf solicita parada limpa do servico no SCM, aguarda SERVICE_STOPPED (ate 30 s)
+// e o termino real de waitPID (se > 0), e chama Start() com ate 3 retentativas (spec §3.2).
+func RestartSelf(waitPID int) error {
+	s, closeFn, err := openForControl(windows.SERVICE_START | windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+
+	st, err := s.Query()
+	if err == nil && st.State != svc.Stopped {
+		if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) && !errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+			return fmt.Errorf("service: solicitando parada de %s: %w", Name, err)
+		}
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		st, err = s.Query()
+		if err != nil {
+			return fmt.Errorf("service: consultando estado de %s: %w", Name, err)
+		}
+		if st.State == svc.Stopped {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("service: timeout (30s) aguardando %s parar (estado: %s)", Name, stateName(st.State))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	if waitPID > 0 {
+		rem := time.Until(deadline)
+		if rem < 5*time.Second {
+			rem = 5 * time.Second
+		}
+		if err := waitProcessExit(waitPID, rem); err != nil {
+			return err
+		}
+	}
+
+	var startErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if startErr = s.Start(); startErr == nil {
+			return nil
+		}
+		if attempt < 3 {
+			time.Sleep(time.Second)
+		}
+	}
+	return fmt.Errorf("service: iniciando %s apos 3 tentativas: %w", Name, startErr)
+}
+
+func openForControl(access uint32) (*mgr.Service, func(), error) {
+	hSCM, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return nil, nil, fmt.Errorf("service: conectando ao SCM: %w", err)
+	}
+	namePtr, err := windows.UTF16PtrFromString(Name)
+	if err != nil {
+		_ = windows.CloseServiceHandle(hSCM)
+		return nil, nil, err
+	}
+	hSvc, err := windows.OpenService(hSCM, namePtr, access)
+	if err != nil {
+		_ = windows.CloseServiceHandle(hSCM)
+		return nil, nil, fmt.Errorf("service: abrindo %s: %w", Name, err)
+	}
+	s := &mgr.Service{Name: Name, Handle: hSvc}
+	closeFn := func() {
+		_ = s.Close()
+		_ = windows.CloseServiceHandle(hSCM)
+	}
+	return s, closeFn, nil
+}
+
+func waitProcessExit(pid int, timeout time.Duration) error {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		// Processo ja encerrou (ou PID inexistente).
+		return nil
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	ms := uint32(timeout / time.Millisecond)
+	if ms == 0 {
+		ms = 1000
+	}
+	res, err := windows.WaitForSingleObject(h, ms)
+	if err != nil {
+		return fmt.Errorf("service: aguardando encerramento do PID %d: %w", pid, err)
+	}
+	if res == uint32(windows.WAIT_TIMEOUT) {
+		return fmt.Errorf("service: timeout aguardando encerramento do PID %d", pid)
+	}
+	return nil
+}
+
+func startTypeName(t uint32) string {
+	switch t {
+	case mgr.StartAutomatic:
+		return "automatic"
+	case mgr.StartManual:
+		return "manual"
+	case mgr.StartDisabled:
+		return "disabled"
+	default:
+		return "unknown"
+	}
 }
 
 func stateName(s svc.State) string {

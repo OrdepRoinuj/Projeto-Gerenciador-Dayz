@@ -224,5 +224,13 @@ func (s *Server) eventsWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// WSClients devolve quantos clientes WebSocket estao conectados (/api/events + /api/instances/{id}/console/ws).
+func (s *Server) WSClients() int {
+	s.events.mu.Lock()
+	n := len(s.events.subs)
+	s.events.mu.Unlock()
+	return n + int(s.consoleClients.Load())
+}
+
 // errAuthUnavailable: API HTTP montada sem auth.Service (configuracao errada).
 var errAuthUnavailable = cli.Codef(cli.ExitError, "autenticacao indisponivel")

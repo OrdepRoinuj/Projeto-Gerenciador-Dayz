@@ -196,9 +196,18 @@ func (p *Process) Kill() error {
 
 // PrivateBytes devolve o RssAnon (spec §5.5.2).
 func (p *Process) PrivateBytes() (uint64, error) {
-	data, err := os.ReadFile(procPath(p.id.PID, "status"))
+	return privateBytesPID(p.id.PID)
+}
+
+// SelfPrivateBytes devolve o RssAnon do proprio processo atual (ex.: ordd).
+func SelfPrivateBytes() (uint64, error) {
+	return privateBytesPID(os.Getpid())
+}
+
+func privateBytesPID(pid int) (uint64, error) {
+	data, err := os.ReadFile(procPath(pid, "status"))
 	if err != nil {
-		return 0, fmt.Errorf("proc: lendo /proc/%d/status: %w", p.id.PID, err)
+		return 0, fmt.Errorf("proc: lendo /proc/%d/status: %w", pid, err)
 	}
 	return parseRssAnon(data)
 }

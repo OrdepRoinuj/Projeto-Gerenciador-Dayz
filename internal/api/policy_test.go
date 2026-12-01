@@ -1,6 +1,7 @@
 package api
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 )
 
 // TestEveryRouteHasPolicy le as rotas /v1 registradas no codigo e exige uma politica para cada
@@ -46,4 +49,9 @@ func TestInstanceFromPath(t *testing.T) {
 	assert.Equal(t, "chernarus_1", instanceFromPath("GET /v1/instances/{id}", "/v1/instances/chernarus_1"))
 	assert.Empty(t, instanceFromPath("GET /v1/instances", "/v1/instances"))
 	assert.Empty(t, instanceFromPath("GET /v1/jobs/{id}", "/v1/jobs/abc"))
+}
+
+// StepUpForTest expoe stepUp para testes unitarios no pacote api_test.
+func (s *Server) StepUpForTest(r *http.Request, p auth.Principal) error {
+	return s.stepUp(r, p)
 }

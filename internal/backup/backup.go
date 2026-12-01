@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
@@ -44,7 +45,15 @@ type Service struct {
 	Lock  Locker
 	Log   *slog.Logger
 	Now   func() time.Time
+
+	paused atomic.Bool
 }
+
+// SetPaused pausa ou retoma backups agendados e limpezas diarias sem cancelar execucoes em curso.
+func (s *Service) SetPaused(p bool) { s.paused.Store(p) }
+
+// Paused informa se os backups agendados e limpezas diarias estao pausados.
+func (s *Service) Paused() bool { return s.paused.Load() }
 
 func (s *Service) now() time.Time {
 	if s.Now != nil {

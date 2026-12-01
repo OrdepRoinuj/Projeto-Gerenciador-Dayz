@@ -31,6 +31,7 @@ export const areas: Area[] = [
     screens: [
       { id: "overview", label: "Visão geral", path: "/ops/overview", min: "viewer", scope: "any", icon: "grid" },
       { id: "instances", label: "Instâncias", path: "/ops/instances", min: "viewer", scope: "any", icon: "server" },
+      { id: "services", label: "Serviços", path: "/ops/services", min: "admin", scope: "global", icon: "sliders" },
       { id: "mods", label: "Mods e Depósito", path: "/ops/mods", min: "viewer", scope: "any", icon: "box" },
       { id: "queue", label: "Fila SteamCMD", path: "/ops/queue", min: "viewer", scope: "any", icon: "download" },
       { id: "backups", label: "Backups e Wipes", path: "/ops/backups", min: "viewer", scope: "any", icon: "archive" },

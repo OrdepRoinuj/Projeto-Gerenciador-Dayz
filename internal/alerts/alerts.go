@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -64,8 +65,15 @@ type Service struct {
 	FirstAnchor time.Duration
 	Now         func() time.Time
 
-	queue chan Message
+	queue  chan Message
+	paused atomic.Bool
 }
+
+// SetPaused pausa ou retoma o envio e o monitoramento de alertas Discord.
+func (s *Service) SetPaused(p bool) { s.paused.Store(p) }
+
+// Paused informa se o subsistema de alertas esta pausado.
+func (s *Service) Paused() bool { return s.paused.Load() }
 
 func (s *Service) now() time.Time {
 	if s.Now != nil {
@@ -100,7 +108,7 @@ func (s *Service) Enabled() bool { return s != nil && s.URL != "" }
 
 // Notify enfileira um alerta sem bloquear (fila cheia descarta).
 func (s *Service) Notify(m Message) {
-	if !s.Enabled() {
+	if !s.Enabled() || s.paused.Load() {
 		return
 	}
 	select {
@@ -145,13 +153,15 @@ func (s *Service) Run(ctx context.Context) {
 	t := time.NewTicker(s.Interval)
 	defer t.Stop()
 	for {
-		s.watchInstances(ctx, status, first)
-		since = s.watchJobs(ctx, since)
-		if !s.now().Before(nextAnchor) {
-			s.anchor(ctx)
-			nextAnchor = s.now().Add(s.Anchor)
+		if !s.paused.Load() {
+			s.watchInstances(ctx, status, first)
+			since = s.watchJobs(ctx, since)
+			if !s.now().Before(nextAnchor) {
+				s.anchor(ctx)
+				nextAnchor = s.now().Add(s.Anchor)
+			}
+			first = false
 		}
-		first = false
 		select {
 		case <-ctx.Done():
 			return

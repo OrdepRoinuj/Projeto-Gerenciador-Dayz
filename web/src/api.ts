@@ -113,6 +113,59 @@ export interface AuditEvent {
   metadata: Record<string, unknown>;
 }
 
+export interface ServiceSubsystem {
+  id: string;
+  name: string;
+  description: string;
+  status: "running" | "stopped";
+  paused_since: number | null;
+  paused_by: string | null;
+  requires_mfa_stop: boolean;
+}
+
+export interface DoctorSummary {
+  ok: number;
+  warn: number;
+  error: number;
+  checked_at: number;
+}
+
+export interface LogFileInfo {
+  name: string;
+  kind: string;
+  size: number;
+  modified_at: number;
+}
+
+export interface ServiceStatus {
+  service: {
+    name: string;
+    installed: boolean;
+    state: string;
+    start_type: string;
+    account: string;
+    binary: string;
+    mode: "service" | "console";
+  };
+  process: {
+    pid: number;
+    started_at: number;
+    version: string;
+    commit: string;
+    private_mb: number;
+    memory_budget_mb: number;
+  };
+  listeners: {
+    named_pipe: string;
+    http_bind: string;
+    tls_enabled: boolean;
+    ws_clients: number;
+    discord_configured: boolean;
+  };
+  subsystems: ServiceSubsystem[];
+  doctor_summary: DoctorSummary | null;
+}
+
 let accessToken: string | null = null;
 let refreshing: Promise<boolean> | null = null;
 

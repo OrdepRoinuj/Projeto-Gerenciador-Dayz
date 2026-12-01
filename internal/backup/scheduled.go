@@ -23,6 +23,9 @@ func (s *Service) RunScheduled(ctx context.Context, every time.Duration) {
 			return
 		case <-t.C:
 		}
+		if s.paused.Load() {
+			continue
+		}
 		now := s.now()
 		insts, err := s.Store.R.ListInstances(ctx)
 		if err != nil {

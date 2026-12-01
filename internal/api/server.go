@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -58,12 +59,14 @@ type Server struct {
 	Web          fs.FS          // build do ord-web (web.Dist()); nil = sem interface web
 	Content      ContentControl // [F3] editor de conteudo; opcional nos testes
 	ContentMaxMB int            // ORD_CONTENT_MAX_FILE_MB
+	Service      ServiceControl // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
-	ctxOnce sync.Once
-	ctx     context.Context
-	events  hub // WebSocket /api/events
+	ctxOnce        sync.Once
+	ctx            context.Context
+	events         hub // WebSocket /api/events
+	consoleClients atomic.Int32
 }
 
 // Handler e a API do pipe local: toda chamada e do Owner local (spec §3.4).
@@ -89,6 +92,7 @@ func (s *Server) mux() *http.ServeMux {
 	s.routesSettings(mux)
 	s.routesUsers(mux)
 	s.routesContent(mux)
+	s.routesService(mux)
 	return mux
 }
 

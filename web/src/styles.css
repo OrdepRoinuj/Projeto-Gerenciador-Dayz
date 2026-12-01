@@ -395,3 +395,84 @@ input.invalid { border-color: var(--red); }
 .map-cursor { padding: 6px 12px; color: var(--muted); border-top: 1px solid var(--line); }
 .spawn-map.leaflet-container { background: #0e0f12; }
 .card h2 .mono { text-transform: none; }
+
+/* Barra de memoria privada do daemon (/ops/services) */
+.mem-bar {
+  margin-top: 0.35rem;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border, #242836);
+  overflow: hidden;
+}
+.mem-fill {
+  height: 100%;
+  background: var(--ok, #22c55e);
+  transition: width 0.25s ease;
+}
+.mem-fill.bad {
+  background: var(--red, #e5383b);
+}
+
+/* Console Interativo (<ServerConsole />) */
+.server-console {
+  gap: 0.75rem;
+}
+.console-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: space-between;
+}
+.console-sources,
+.console-actions,
+.console-chips,
+.console-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.console-chips .chip.active {
+  border-color: var(--red, #e5383b);
+  color: #fff;
+  background: rgba(229, 56, 59, 0.2);
+}
+.console-viewport {
+  height: 420px;
+  overflow: auto;
+  background: #090a0d;
+  border: 1px solid var(--border, #242836);
+  border-radius: 6px;
+  padding: 0.5rem;
+  font-size: 0.82rem;
+  line-height: 22px;
+}
+.console-line {
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.console-line.ok {
+  color: var(--ok, #22c55e);
+}
+.console-line.bad {
+  color: var(--red, #e5383b);
+}
+.console-line.warn {
+  color: var(--warn, #eab308);
+}
+.console-line.rcon {
+  color: #60a5fa;
+}
+.console-line.chat {
+  color: #c084fc;
+}
+.console-src {
+  color: var(--muted, #8b93a7);
+}
+.console-cmd-area {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}

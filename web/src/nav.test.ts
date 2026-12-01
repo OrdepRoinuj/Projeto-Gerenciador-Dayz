@@ -13,18 +13,22 @@ const ids = (m: Me) => visibleAreas(m).flatMap((a) => a.screens.map((s) => s.id)
 
 describe("menu por papel (spec §3.5, §12.2)", () => {
   it("owner ve todas as telas de Infra & Operacoes", () => {
-    expect(ids(me("owner"))).toEqual(["overview", "instances", "mods", "queue", "backups", "rcon", "audit", "settings", "types", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
+    expect(ids(me("owner"))).toEqual(["overview", "instances", "services", "mods", "queue", "backups", "rcon", "audit", "settings", "types", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
   });
   it("viewer nao ve RCon, Auditoria nem Configuracoes", () => {
     expect(ids(me("viewer"))).toEqual(["overview", "instances", "mods", "queue", "backups", "types", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
   });
-  it("moderador de uma instancia ve RCon, mas nao a auditoria global", () => {
+  it("moderador de uma instancia ve RCon, mas nao a auditoria global nem servicos", () => {
     const v = ids(me("none", { chernarus_1: "moderator" }));
     expect(v).toContain("rcon");
     expect(v).not.toContain("audit");
+    expect(v).not.toContain("services");
   });
-  it("admin so de instancia nao ve Auditoria (exige papel global)", () => {
-    expect(ids(me("viewer", { chernarus_1: "admin" }))).not.toContain("audit");
+  it("admin so de instancia nao ve Auditoria nem Servicos (exigem papel global)", () => {
+    const v = ids(me("viewer", { chernarus_1: "admin" }));
+    expect(v).not.toContain("audit");
+    expect(v).not.toContain("services");
+    expect(ids(me("admin"))).toContain("services");
   });
   it("sem papel nenhum, nenhuma area aparece", () => {
     expect(visibleAreas(me("none"))).toEqual([]);

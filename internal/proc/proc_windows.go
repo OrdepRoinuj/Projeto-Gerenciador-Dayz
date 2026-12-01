@@ -236,9 +236,18 @@ type memoryCountersEx struct {
 
 // PrivateBytes devolve o PrivateUsage do processo (spec §5.5.2: evita contar o cache de .pbo do Working Set).
 func (p *Process) PrivateBytes() (uint64, error) {
+	return privateBytesOf(p.h)
+}
+
+// SelfPrivateBytes devolve o PrivateUsage do proprio processo atual (ex.: ordd).
+func SelfPrivateBytes() (uint64, error) {
+	return privateBytesOf(windows.CurrentProcess())
+}
+
+func privateBytesOf(h windows.Handle) (uint64, error) {
 	var m memoryCountersEx
 	m.cb = uint32(unsafe.Sizeof(m))
-	if r, _, e := procK32GetProcessMemoryInfo.Call(uintptr(p.h), uintptr(unsafe.Pointer(&m)), uintptr(m.cb)); r == 0 {
+	if r, _, e := procK32GetProcessMemoryInfo.Call(uintptr(h), uintptr(unsafe.Pointer(&m)), uintptr(m.cb)); r == 0 {
 		return 0, fmt.Errorf("proc: GetProcessMemoryInfo: %w", e)
 	}
 	return uint64(m.privateUsage), nil

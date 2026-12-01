@@ -17,6 +17,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/servicecontrol"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/updates"
 )
@@ -507,4 +508,9 @@ func (c *Client) ContentDiscard(ctx context.Context, id string) error {
 func (c *Client) ContentFix(ctx context.Context, id string, req ContentFix) (ContentReverted, error) {
 	var out ContentReverted
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/fix", req, &out)
+}
+
+func (c *Client) ServiceStatus(ctx context.Context) (servicecontrol.Status, error) {
+	var out servicecontrol.Status
+	return out, c.do(ctx, http.MethodGet, "/v1/service/status", nil, &out)
 }

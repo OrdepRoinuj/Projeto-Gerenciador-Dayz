@@ -1,22 +1,16 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, ApiError, follow, type Instance, type Player } from "../api";
+import { api, ApiError, type Instance, type Player } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { hhmm } from "../format";
 import { useDialogs } from "../components/Dialogs";
 import { InstancePicker } from "../components/InstancePicker";
-import { banCmd, kickCmd, oneLine, sayCmd } from "../rconCmd";
+import { ServerConsole } from "../components/ServerConsole";
+import { banCmd, kickCmd, sayCmd } from "../rconCmd";
 
 const err = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
-
-interface Line {
-  at: number;
-  cmd: string;
-  out: string;
-  ok: boolean;
-}
 
 export function Rcon() {
   const { slug = "" } = useParams();
@@ -38,12 +32,11 @@ export function Rcon() {
           <InstancePicker value={slug} onChange={(v) => navigate(`/ops/rcon/${v}`, { replace: true })} />
         </div>
       </header>
-      {slug && inst.data && !running && <div className="card notice">A instância não está rodando: RCon e lista de jogadores indisponíveis. O log abaixo mostra o último arquivo.</div>}
+      {slug && inst.data && !running && <div className="card notice">A instância não está rodando: RCon e lista de jogadores indisponíveis. O console abaixo permite consultar o último arquivo ou o histórico.</div>}
       {slug && (
-        <div className="detail-grid">
+        <div className="stack">
           {running && <Players id={slug} canMod={canMod} />}
-          {running && canMod && <Console id={slug} />}
-          <LiveLog id={slug} />
+          <ServerConsole instanceId={slug} canCommand={canMod} running={running} />
         </div>
       )}
     </>
@@ -147,103 +140,4 @@ function Players({ id, canMod }: { id: string; canMod: boolean }) {
 /** Pergunta um texto usando o dialogo de confirmacao com campo livre. */
 async function promptText(confirm: ReturnType<typeof useDialogs>["confirm"], title: string, label: string, initial = ""): Promise<string | null> {
   return confirm({ title, message: label, input: initial, confirmLabel: "OK" });
-}
-
-function Console({ id }: { id: string }) {
-  const [cmd, setCmd] = useState("");
-  const [lines, setLines] = useState<Line[]>([]);
-  const box = useRef<HTMLPreElement>(null);
-  const rcon = useMutation({
-    mutationFn: (command: string) => api<{ output: string }>(`/v1/instances/${id}/rcon`, { method: "POST", body: { command } }),
-    onSuccess: (r, command) => setLines((l) => [...l.slice(-199), { at: Date.now(), cmd: command, out: r.output, ok: true }]),
-    onError: (e, command) => setLines((l) => [...l.slice(-199), { at: Date.now(), cmd: command, out: err(e) ?? "", ok: false }]),
-  });
-  useEffect(() => {
-    box.current?.scrollTo({ top: box.current.scrollHeight });
-  }, [lines]);
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    const c = oneLine(cmd);
-    if (!c) return;
-    rcon.mutate(c);
-    setCmd("");
-  };
-  return (
-    <section className="card stack">
-      <h2>Console RCon</h2>
-      <pre className="log console" ref={box} aria-live="polite">
-        {lines.length === 0 && <span className="muted">Ex.: players, bans, #lock, say -1 Reinício em 5 min</span>}
-        {lines.map((l, i) => (
-          <span key={i}>
-            <span className="muted">[{hhmm(l.at)}]</span> <span className="ok">&gt; {l.cmd}</span>
-            {"\n"}
-            <span className={l.ok ? undefined : "bad"}>{l.out || "(sem resposta)"}</span>
-            {"\n"}
-          </span>
-        ))}
-      </pre>
-      <form className="inline-form" onSubmit={submit}>
-        <input className="mono" value={cmd} onChange={(e) => setCmd(e.target.value)} placeholder="comando" aria-label="Comando RCon" autoComplete="off" />
-        <button type="submit" className="btn primary-btn" disabled={rcon.isPending}>
-          Executar
-        </button>
-      </form>
-    </section>
-  );
-}
-
-function LiveLog({ id }: { id: string }) {
-  const [type, setType] = useState("rpt");
-  const [text, setText] = useState("");
-  const [state, setState] = useState<"conectando" | "ao vivo" | "parado">("conectando");
-  const box = useRef<HTMLPreElement>(null);
-  const stick = useRef(true);
-  useEffect(() => {
-    const ctl = new AbortController();
-    setText("");
-    setState("conectando");
-    follow(
-      `/v1/instances/${id}/logs?type=${type}&lines=200&follow=1`,
-      (chunk) => {
-        setState("ao vivo");
-        setText((t) => (t + chunk).slice(-200_000)); // limite de memoria no navegador
-      },
-      ctl.signal,
-    )
-      .then(() => setState("parado"))
-      .catch((e: unknown) => {
-        if (!ctl.signal.aborted) {
-          setState("parado");
-          setText((t) => t + `\n[${err(e)}]`);
-        }
-      });
-    return () => ctl.abort();
-  }, [id, type]);
-  useEffect(() => {
-    if (stick.current) box.current?.scrollTo({ top: box.current.scrollHeight });
-  }, [text]);
-  return (
-    <section className="card stack span-2">
-      <div className="inline-form">
-        <h2 className="grow">
-          Log <span className={`small ${state === "ao vivo" ? "ok" : "muted"}`}>● {state}</span>
-        </h2>
-        <select value={type} onChange={(e) => setType(e.target.value)} aria-label="Tipo de log">
-          <option value="rpt">RPT</option>
-          <option value="adm">ADM</option>
-          <option value="script">script</option>
-        </select>
-      </div>
-      <pre
-        className="log"
-        ref={box}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
-      >
-        {text || "…"}
-      </pre>
-    </section>
-  );
 }
