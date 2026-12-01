@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -28,17 +30,24 @@ type authEnv struct {
 }
 
 func openAuth(cmd *cobra.Command, load loader) (*authEnv, error) {
+	return openAuthStore(cmd, load, true)
+}
+
+func openAuthStore(cmd *cobra.Command, load loader, needBox bool) (*authEnv, error) {
 	cfg, err := load(cmd)
 	if err != nil {
 		return nil, err
 	}
-	key, _, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
-	if err != nil {
-		return nil, cli.WithCode(cli.ExitConfig, err)
-	}
-	box, err := secrets.NewBox(key)
-	if err != nil {
-		return nil, cli.WithCode(cli.ExitConfig, err)
+	var box *secrets.Box
+	if needBox {
+		key, _, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
+		if err != nil {
+			return nil, cli.WithCode(cli.ExitConfig, err)
+		}
+		box, err = secrets.NewBox(key)
+		if err != nil {
+			return nil, cli.WithCode(cli.ExitConfig, err)
+		}
 	}
 	st, err := store.Open(cmd.Context(), cfg.DBPath)
 	if err != nil {
@@ -188,6 +197,131 @@ func newAuthCmd(load loader, asJSON *bool) *cobra.Command {
 	userAdd.Flags().BoolVar(&addStdin, "password-stdin", false, "le a senha da primeira linha da entrada")
 	userAdd.Flags().BoolVar(&addTOTP, "totp", true, "gera o segredo TOTP (exigido nas acoes com MFA)")
 
+	userList := &cobra.Command{
+		Use:   "user-list",
+		Short: "Lista os usuarios cadastrados no banco (sem hashes nem segredos)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, err := openAuthStore(cmd, load, false)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = e.st.Close() }()
+			users, err := e.st.R.ListUsers(cmd.Context())
+			if err != nil {
+				return err
+			}
+			rows := make([]authUserRow, 0, len(users))
+			for _, u := range users {
+				binds, err := e.st.R.ListRoleBindings(cmd.Context(), u.ID)
+				if err != nil {
+					return err
+				}
+				globalRole := auth.RoleNone.String()
+				instRoles := map[string]string{}
+				for _, b := range binds {
+					if b.InstanceID == nil {
+						globalRole = b.Role
+					} else {
+						instRoles[*b.InstanceID] = b.Role
+					}
+				}
+				hasTOTP := u.TotpSecretEnc != nil
+				totpStatus := "inativo"
+				if hasTOTP {
+					totpStatus = "ativo"
+				}
+				rows = append(rows, authUserRow{
+					ID:            u.ID,
+					Username:      u.Username,
+					GlobalRole:    globalRole,
+					InstanceRoles: instRoles,
+					TOTP:          totpStatus,
+					HasTOTP:       hasTOTP,
+					Disabled:      u.Disabled == 1,
+					CreatedAt:     time.UnixMilli(u.CreatedAt).UTC().Format(time.RFC3339),
+				})
+			}
+			out := cmd.OutOrStdout()
+			if *asJSON {
+				return json.NewEncoder(out).Encode(rows)
+			}
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "USUARIO\tPAPEL_GLOBAL\tINSTANCIAS\tTOTP\tCRIADO_EM")
+			for _, row := range rows {
+				created := row.CreatedAt
+				if ts, err := time.Parse(time.RFC3339, row.CreatedAt); err == nil {
+					created = ts.Local().Format(time.DateTime)
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", row.Username, row.GlobalRole, formatInstanceRoles(row.InstanceRoles), row.TOTP, created)
+			}
+			return tw.Flush()
+		},
+	}
+
+	var resetPwStdin bool
+	resetPassword := &cobra.Command{
+		Use:   "reset-password <username>",
+		Short: "Redefine a senha de um usuario existente",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := openAuthStore(cmd, load, false)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = e.st.Close() }()
+			target := strings.ToLower(strings.TrimSpace(args[0]))
+			u, err := e.st.R.GetUserByName(cmd.Context(), target)
+			if err != nil {
+				return cli.Codef(cli.ExitUsage, "usuario %s nao existe", args[0])
+			}
+			pw, err := e.readPassword(cmd, resetPwStdin)
+			if err != nil {
+				return err
+			}
+			if err := e.svc.SetPassword(cmd.Context(), u.ID, pw); err != nil {
+				return err
+			}
+			e.record(cmd, "user.password_reset", map[string]any{"user_id": u.ID, "username": u.Username})
+			out := cmd.OutOrStdout()
+			if *asJSON {
+				return json.NewEncoder(out).Encode(map[string]any{"user_id": u.ID, "username": u.Username, "reset": true})
+			}
+			fmt.Fprintf(out, "senha de %s redefinida\n", u.Username)
+			return nil
+		},
+	}
+	resetPassword.Flags().BoolVar(&resetPwStdin, "password-stdin", false, "le a senha da primeira linha da entrada")
+
+	resetTOTP := &cobra.Command{
+		Use:   "reset-totp <username>",
+		Short: "Gera um novo segredo TOTP para um usuario existente",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := openAuth(cmd, load)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = e.st.Close() }()
+			target := strings.ToLower(strings.TrimSpace(args[0]))
+			u, err := e.st.R.GetUserByName(cmd.Context(), target)
+			if err != nil {
+				return cli.Codef(cli.ExitUsage, "usuario %s nao existe", args[0])
+			}
+			enr, err := e.svc.EnrollTOTP(cmd.Context(), u.ID)
+			if err != nil {
+				return err
+			}
+			e.record(cmd, "user.totp_reset", map[string]any{"user_id": u.ID, "username": u.Username})
+			out := cmd.OutOrStdout()
+			if !*asJSON {
+				fmt.Fprintf(out, "TOTP de %s redefinido.\n", u.Username)
+			}
+			printEnrollment(out, *asJSON, map[string]any{"user_id": u.ID, "username": u.Username, "totp": enr}, enr)
+			return nil
+		},
+	}
+
 	var roleInstance string
 	role := &cobra.Command{
 		Use:   "role <username> <owner|admin|moderator|viewer|none>",
@@ -273,8 +407,36 @@ func newAuthCmd(load loader, asJSON *bool) *cobra.Command {
 	createKey.Flags().StringVar(&keyInstance, "instance", "", "restringe a key a uma instancia")
 	createKey.Flags().StringVar(&keyExpires, "expires", "", "validade (ex.: 90d); vazio = sem validade")
 
-	a.AddCommand(initOwner, userAdd, role, createKey)
+	a.AddCommand(initOwner, userAdd, userList, role, resetPassword, resetTOTP, createKey)
 	return a
+}
+
+// authUserRow e o resumo seguro de usuario para 'ordd auth user-list' (sem hash nem segredo TOTP).
+type authUserRow struct {
+	ID            string            `json:"id"`
+	Username      string            `json:"username"`
+	GlobalRole    string            `json:"global_role"`
+	InstanceRoles map[string]string `json:"instance_roles"`
+	TOTP          string            `json:"totp"`
+	HasTOTP       bool              `json:"has_totp"`
+	Disabled      bool              `json:"disabled"`
+	CreatedAt     string            `json:"created_at"`
+}
+
+func formatInstanceRoles(m map[string]string) string {
+	if len(m) == 0 {
+		return "-"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%s", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // firstOwner e o usuario gravado em api_keys.created_by quando a key nasce no console local.

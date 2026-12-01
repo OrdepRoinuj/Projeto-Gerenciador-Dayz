@@ -208,3 +208,30 @@ func TestAPIKeysAndRoles(t *testing.T) {
 	assert.Zero(t, n, "so o hash fica no banco")
 	_ = dbq.User{}
 }
+
+func TestSetPasswordAndEnrollTOTP(t *testing.T) {
+	s, c := newService(t)
+	ctx := context.Background()
+	u, enr1, err := s.InitOwner(ctx, "dono", pw)
+	require.NoError(t, err)
+
+	assert.Equal(t, cli.ExitUsage, cli.Code(s.SetPassword(ctx, "inexistente", "nova-senha-valida-123")))
+	assert.Equal(t, cli.ExitUsage, cli.Code(s.SetPassword(ctx, u.ID, "curta")))
+
+	sess, err := s.Login(ctx, "dono", pw, "127.0.0.1")
+	require.NoError(t, err)
+	require.NoError(t, s.SetPassword(ctx, u.ID, "nova-senha-valida-123"))
+	_, err = s.Login(ctx, "dono", pw, "127.0.0.1")
+	require.ErrorIs(t, err, auth.ErrUnauthenticated)
+	_, err = s.Login(ctx, "dono", "nova-senha-valida-123", "127.0.0.1")
+	require.NoError(t, err)
+	_, err = s.Refresh(ctx, sess.RefreshToken)
+	require.ErrorIs(t, err, auth.ErrUnauthenticated)
+
+	enr2, err := s.EnrollTOTP(ctx, u.ID)
+	require.NoError(t, err)
+	assert.NotEqual(t, enr1.Secret, enr2.Secret)
+	code2, err := totp.GenerateCode(enr2.Secret, c.t)
+	require.NoError(t, err)
+	require.NoError(t, s.VerifyOTP(ctx, u.ID, code2))
+}

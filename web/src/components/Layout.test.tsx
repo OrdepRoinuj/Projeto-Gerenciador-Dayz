@@ -1,0 +1,102 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AuthProvider } from "../auth";
+import { Layout } from "./Layout";
+
+function jsonResp(body: unknown, status = 200) {
+  return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
+}
+
+function renderLayout(me: {
+  id: string;
+  name: string;
+  global_role: string;
+  max_role: string;
+  instance_roles?: Record<string, string>;
+}, healthHandler: () => Promise<Response>) {
+  vi.stubGlobal("WebSocket", class {
+    send() {}
+    close() {}
+  });
+  vi.stubGlobal("fetch", (url: string) => {
+    if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+    if (url.includes("/api/auth/me")) {
+      return jsonResp({
+        kind: "user",
+        id: me.id,
+        name: me.name,
+        has_totp: false,
+        global_role: me.global_role,
+        max_role: me.max_role,
+        instance_roles: me.instance_roles ?? {},
+      });
+    }
+    if (url.includes("/v1/health")) return healthHandler();
+    if (url.includes("/v1/instances")) {
+      return me.max_role === "none"
+        ? jsonResp({ error: "permissao insuficiente: exige viewer", exit_code: 5 }, 403)
+        : jsonResp([]);
+    }
+    if (url.includes("/v1/service/status")) return jsonResp({ subsystems: [] });
+    return jsonResp({});
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AuthProvider>
+        <MemoryRouter initialEntries={["/ops/overview"]}>
+          <Routes>
+            <Route element={<Layout />}>
+              <Route path="/ops/overview" element={<div>Conteúdo principal</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+});
+
+describe("Layout (tratamento de status de /v1/health)", () => {
+  it("nao exibe banner de daemon sem resposta quando /v1/health retorna 403 para usuario sem papel", async () => {
+    renderLayout(
+      { id: "u-norole", name: "sempapel", global_role: "none", max_role: "none" },
+      () => jsonResp({ error: "permissao insuficiente: exige viewer", exit_code: 5 }, 403),
+    );
+
+    expect(await screen.findByText("ordd · acesso restrito")).toBeTruthy();
+    expect(screen.getByText("Acesso restrito")).toBeTruthy();
+    expect(screen.queryByText("ToxicLoopZDaemon sem resposta")).toBeNull();
+    expect(screen.queryByText("ordd · sem resposta")).toBeNull();
+  });
+
+  it("exibe banner de daemon sem resposta quando /v1/health retorna 503", async () => {
+    renderLayout(
+      { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
+      () => jsonResp({ error: "service unavailable", exit_code: 1 }, 503),
+    );
+
+    expect(await screen.findByText("ToxicLoopZDaemon sem resposta")).toBeTruthy();
+    expect(screen.getByText("ordd · sem resposta")).toBeTruthy();
+    expect(screen.queryByText("Acesso restrito")).toBeNull();
+  });
+
+  it("exibe banner de daemon sem resposta quando /v1/health falha por erro de rede", async () => {
+    renderLayout(
+      { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
+      () => Promise.reject(new TypeError("Failed to fetch")),
+    );
+
+    expect(await screen.findByText("ToxicLoopZDaemon sem resposta")).toBeTruthy();
+    expect(screen.getByText("ordd · sem resposta")).toBeTruthy();
+    expect(screen.queryByText("Acesso restrito")).toBeNull();
+  });
+});

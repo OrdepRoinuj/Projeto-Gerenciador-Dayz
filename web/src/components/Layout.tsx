@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { api, type ServiceStatus } from "../api";
+import { ApiError, api, type ServiceStatus } from "../api";
 import { useAuth } from "../auth";
 import { atLeast } from "../roles";
 import { locate, screenPath, visibleAreas, type Area } from "../nav";
@@ -11,6 +11,18 @@ import { Icon } from "./Icon";
 import { BrandLogo } from "./BrandLogo";
 import { AreaSwitcher } from "./AreaSwitcher";
 
+export type DaemonHealthState = "loading" | "ok" | "restricted" | "unreachable";
+
+function isHealthAuthError(err: unknown): err is ApiError {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403);
+}
+
+function isHealthUnavailableError(err: unknown): boolean {
+  if (!err || isHealthAuthError(err)) return false;
+  if (err instanceof ApiError) return err.status >= 500;
+  return true;
+}
+
 export interface SidebarProps {
   areas: Area[];
   current: Area | undefined;
@@ -19,7 +31,7 @@ export interface SidebarProps {
   onSelectArea: (area: Area) => void;
   onChangeSlug: (slug: string) => void;
   version?: string;
-  healthOk: boolean;
+  healthState: DaemonHealthState;
   live: boolean;
   isAdmin: boolean;
   userName?: string;
@@ -34,13 +46,31 @@ export const Sidebar = memo(function Sidebar({
   onSelectArea,
   onChangeSlug,
   version,
-  healthOk,
+  healthState,
   live,
   isAdmin,
   userName,
   onLogout,
 }: SidebarProps) {
-  const statusText = healthOk ? (live ? "ordd · ao vivo" : "ordd · online") : "ordd · sem resposta";
+  const statusText =
+    healthState === "ok"
+      ? live
+        ? "ordd · ao vivo"
+        : "ordd · online"
+      : healthState === "restricted"
+        ? "ordd · acesso restrito"
+        : healthState === "loading"
+          ? "ordd · conectando…"
+          : "ordd · sem resposta";
+
+  const dotClass =
+    healthState === "ok"
+      ? "dot ok"
+      : healthState === "restricted"
+        ? "dot warn"
+        : healthState === "loading"
+          ? "dot"
+          : "dot bad";
 
   return (
     <aside className="sidebar">
@@ -74,12 +104,12 @@ export const Sidebar = memo(function Sidebar({
       <div className="side-footer">
         {isAdmin ? (
           <NavLink to="/ops/services" className="daemon daemon-link" title="Gerenciar serviços do daemon">
-            <span className={healthOk ? "dot ok" : "dot bad"} />
+            <span className={dotClass} />
             <strong className="mono small">{statusText}</strong>
           </NavLink>
         ) : (
           <div className="daemon">
-            <span className={healthOk ? "dot ok" : "dot bad"} />
+            <span className={dotClass} />
             <strong className="mono small">{statusText}</strong>
           </div>
         )}
@@ -161,6 +191,17 @@ export function Layout() {
     [isAdmin, serviceStatus.data],
   );
 
+  const healthAuthErr = health.isError && isHealthAuthError(health.error) ? health.error : null;
+  const healthForbidden = healthAuthErr?.status === 403;
+  const healthUnreachable = health.isError && isHealthUnavailableError(health.error);
+  const healthState: DaemonHealthState = health.isSuccess
+    ? "ok"
+    : healthAuthErr
+      ? "restricted"
+      : healthUnreachable
+        ? "unreachable"
+        : "loading";
+
   return (
     <div className="shell">
       <Sidebar
@@ -171,7 +212,7 @@ export function Layout() {
         onSelectArea={onSelectArea}
         onChangeSlug={onChangeSlug}
         version={health.data?.version}
-        healthOk={health.isSuccess}
+        healthState={healthState}
         live={live}
         isAdmin={isAdmin}
         userName={me?.name}
@@ -179,13 +220,22 @@ export function Layout() {
       />
 
       <main className="content">
-        {health.isError && (
+        {healthUnreachable && (
           <div className="card reconnect-banner" role="status">
             <BrandLogo version={health.data?.version} compact />
             <div>
               <strong>ToxicLoopZDaemon sem resposta</strong>
               <p className="muted small">Reconectando automaticamente… As instâncias DayZ em execução permanecem online.</p>
             </div>
+          </div>
+        )}
+
+        {healthForbidden && (
+          <div className="card restricted-banner" role="alert">
+            <strong>Acesso restrito</strong>
+            <p className="muted small">
+              O serviço ToxicLoopZDaemon está acessível, mas sua conta não possui permissão suficiente para acessar este painel. Solicite a atribuição de um papel a um administrador.
+            </p>
           </div>
         )}
 

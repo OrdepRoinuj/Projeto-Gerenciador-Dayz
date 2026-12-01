@@ -168,6 +168,9 @@ func (s *Service) newTOTP(username string) (Enrollment, *string, error) {
 
 // SetPassword troca a senha e derruba as sessoes abertas do usuario.
 func (s *Service) SetPassword(ctx context.Context, userID, password string) error {
+	if _, err := s.Store.R.GetUser(ctx, userID); err != nil {
+		return cli.Codef(cli.ExitUsage, "usuario nao existe")
+	}
 	hash, err := HashPassword(password)
 	if err != nil {
 		return cli.WithCode(cli.ExitUsage, err)
