@@ -3,8 +3,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, type ServiceStatus, type ServiceSubsystem } from "../api";
 import { useAuth } from "../auth";
 import { atLeast } from "../roles";
-import { duration, hhmm } from "../format";
+import { hhmm } from "../format";
 import { useDialogs } from "../components/Dialogs";
+import { DaemonUptime } from "../components/ClockLeaves";
+import { BrandLogo } from "../components/BrandLogo";
 
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
 
@@ -161,8 +163,12 @@ export function Services() {
       </header>
 
       {reconnecting && (
-        <div className="card notice" role="status">
-          <strong>Reconectando ao ToxicLoopZDaemon…</strong> As instâncias DayZ permanecem online enquanto o serviço reinicia.
+        <div className="card reconnect-banner" role="status">
+          <BrandLogo version={st?.process.version} compact />
+          <div>
+            <strong>Reconectando ao ToxicLoopZDaemon…</strong>
+            <p className="muted small">As instâncias DayZ permanecem online enquanto o serviço reinicia.</p>
+          </div>
         </div>
       )}
 
@@ -210,7 +216,9 @@ export function Services() {
                 </div>
                 <div>
                   <dt>Uptime</dt>
-                  <dd className="mono">{duration(Math.max(0, Date.now() - st.process.started_at))}</dd>
+                  <dd className="mono">
+                    <DaemonUptime startedAt={st.process.started_at} />
+                  </dd>
                 </div>
                 <div>
                   <dt>Versão</dt>

@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router";
 import { useAuth } from "../auth";
 import { ApiError } from "../api";
-import logo from "../assets/logo-die.jpg";
+import { BrandLogo } from "../components/BrandLogo";
 
 export function Login({ from }: { from: string }) {
   const { login } = useAuth();
@@ -29,11 +29,7 @@ export function Login({ from }: { from: string }) {
   return (
     <div className="login-page">
       <form className="login-card" onSubmit={submit}>
-        <img src={logo} alt="Logo do DIE" width={140} height={140} />
-        <h1>
-          TOXICLOOP<span>Z</span>
-        </h1>
-        <p className="brand-sub">DIE · DIVISÃO ADM</p>
+        <BrandLogo />
         <label>
           Usuário
           <input autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} required autoFocus />

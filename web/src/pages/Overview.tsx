@@ -1,25 +1,15 @@
-import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { api, type AuditEvent, type Instance, type Job } from "../api";
 import { useLifecycle } from "../actions";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
-import { clock, duration, hhmm, memory, playersText, statusLabel, statusTone } from "../format";
+import { hhmm, memory, playersText, statusLabel, statusTone } from "../format";
 import { Icon } from "../components/Icon";
-
-function useNow(intervalMs: number) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(t);
-  }, [intervalMs]);
-  return now;
-}
+import { DaemonUptime, RestartCountdown, RestartRing } from "../components/ClockLeaves";
 
 export function Overview() {
   const { me } = useAuth();
-  const now = useNow(1000);
   const instances = useQuery({ queryKey: ["instances"], queryFn: () => api<Instance[]>("/v1/instances"), refetchInterval: 15_000 });
   const jobs = useQuery({ queryKey: ["jobs", "steamcmd"], queryFn: () => api<Job[]>("/v1/jobs?queue=steamcmd&limit=20"), refetchInterval: 15_000 }); // o WebSocket atualiza antes
   const canAudit = atLeast(me?.global_role, "admin");
@@ -84,10 +74,12 @@ export function Overview() {
           <div className="sub warn">{active.length - runningJobs} aguardando</div>
         </div>
         <div className="card stat restart">
-          <Ring frac={next?.runtime.next_restart_at ? Math.min(1, (next.runtime.next_restart_at - now) / 86_400_000) : 0} />
+          <RestartRing targetMs={next?.runtime.next_restart_at} />
           <div>
             <div className="kicker">Próximo restart</div>
-            <div className="big mono">{next?.runtime.next_restart_at ? clock(next.runtime.next_restart_at - now) : "—"}</div>
+            <div className="big mono">
+              <RestartCountdown targetMs={next?.runtime.next_restart_at} format="clock" empty="—" />
+            </div>
             <div className="sub">{next ? next.name : "nenhum agendado"}</div>
           </div>
         </div>
@@ -95,7 +87,7 @@ export function Overview() {
 
       <section className="inst-grid" aria-label="Instâncias">
         {list.map((i) => (
-          <InstanceCard key={i.id} inst={i} now={now} role={roleFor(me, i.id)} />
+          <InstanceCard key={i.id} inst={i} role={roleFor(me, i.id)} />
         ))}
         {instances.isSuccess && list.length === 0 && (
           <div className="card empty">
@@ -147,18 +139,7 @@ export function Overview() {
   );
 }
 
-function Ring({ frac }: { frac: number }) {
-  const c = 2 * Math.PI * 28;
-  return (
-    <svg width="68" height="68" viewBox="0 0 68 68" aria-hidden="true" className="ring">
-      <circle cx="34" cy="34" r="28" stroke="var(--line)" strokeWidth="6" fill="none" />
-      <circle cx="34" cy="34" r="28" stroke="var(--red)" strokeWidth="6" fill="none" strokeLinecap="round"
-        strokeDasharray={c} strokeDashoffset={c * (1 - frac)} transform="rotate(-90 34 34)" />
-    </svg>
-  );
-}
-
-function InstanceCard({ inst, now, role }: { inst: Instance; now: number; role: ReturnType<typeof roleFor> }) {
+function InstanceCard({ inst, role }: { inst: Instance; role: ReturnType<typeof roleFor> }) {
   const rt = inst.runtime;
   const tone = statusTone(rt.status);
   const canOperate = atLeast(role, "moderator");
@@ -209,11 +190,15 @@ function InstanceCard({ inst, now, role }: { inst: Instance; now: number; role: 
               </div>
               <div>
                 <dt>Uptime</dt>
-                <dd>{rt.pid_started_at ? duration(now - rt.pid_started_at) : "—"}</dd>
+                <dd>
+                  <DaemonUptime startedAt={rt.pid_started_at} />
+                </dd>
               </div>
               <div>
                 <dt>Próximo restart</dt>
-                <dd>{rt.next_restart_at ? `em ${duration(rt.next_restart_at - now)}` : "sem agenda"}</dd>
+                <dd>
+                  <RestartCountdown targetMs={rt.next_restart_at} format="duration" prefix="em " empty="sem agenda" />
+                </dd>
               </div>
 
             </dl>

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError, type Instance, type ModFull, type Revision, type RoleName, type Settings } from "../api";
@@ -8,6 +8,7 @@ import { duration, memory, playersText, statusLabel, statusTone } from "../forma
 import { useLifecycle } from "../actions";
 import { useDialogs } from "../components/Dialogs";
 import { ServerConsole } from "../components/ServerConsole";
+import { DaemonUptime, RestartCountdown } from "../components/ClockLeaves";
 
 const tabs = [
   { id: "resumo", label: "Resumo" },
@@ -148,7 +149,6 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
 
 function Summary({ inst }: { inst: Instance }) {
   const rt = inst.runtime;
-  const now = Date.now();
   const failure = rt.last_boot_failure;
   return (
     <div className="detail-grid">
@@ -167,10 +167,10 @@ function Summary({ inst }: { inst: Instance }) {
           <Fact k="Jogadores" v={playersText(rt.live, inst.server_cfg.max_players)} />
           <Fact k="CPU" v={rt.live?.metrics_at ? `${rt.live.cpu_percent.toLocaleString("pt-BR")}% do host` : "—"} />
           <Fact k="RAM (privada)" v={rt.live?.metrics_at ? memory(rt.live.private_mb) : "—"} />
-          <Fact k="Uptime" v={rt.pid_started_at ? duration(now - rt.pid_started_at) : "—"} />
+          <Fact k="Uptime" v={<DaemonUptime startedAt={rt.pid_started_at} />} />
           <Fact k="PID" v={rt.pid ?? "—"} mono />
           <Fact k="Readiness" v={rt.last_ready_ms ? duration(rt.last_ready_ms) : "—"} />
-          <Fact k="Próximo restart" v={rt.next_restart_at ? `em ${duration(rt.next_restart_at - now)}` : "sem agenda"} />
+          <Fact k="Próximo restart" v={<RestartCountdown targetMs={rt.next_restart_at} format="duration" prefix="em " empty="sem agenda" />} />
           <Fact k="Estado desejado" v={rt.desired_state} />
           <Fact k="Config pendente" v={rt.config_pending_restart ? "sim, aplica no próximo restart" : "não"} />
           <Fact k="Crashes seguidos" v={rt.crash_count} />
@@ -198,7 +198,7 @@ function Summary({ inst }: { inst: Instance }) {
   );
 }
 
-function Fact({ k, v, mono }: { k: string; v: string | number; mono?: boolean }) {
+function Fact({ k, v, mono }: { k: string; v: ReactNode; mono?: boolean }) {
   return (
     <div>
       <dt>{k}</dt>
