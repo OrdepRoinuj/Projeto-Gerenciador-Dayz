@@ -15,6 +15,10 @@ import { Services } from "./pages/Services";
 import { Settings } from "./pages/Settings";
 import { Account } from "./pages/Account";
 import { ContentLoot } from "./pages/ContentLoot";
+import { ContentHealth } from "./pages/ContentHealth";
+import { ContentDefinitions } from "./pages/ContentDefinitions";
+import { ContentEconomyCore } from "./pages/ContentEconomyCore";
+import { ContentConfigs } from "./pages/ContentConfigs";
 import { ContentValidate } from "./pages/ContentValidate";
 import { ContentPublish } from "./pages/ContentPublish";
 import { ContentEvents } from "./pages/ContentEvents";
@@ -25,8 +29,9 @@ import { ContentWeather } from "./pages/ContentWeather";
 import { ContentGameplay } from "./pages/ContentGameplay";
 import { ContentLoadout } from "./pages/ContentLoadout";
 
-// O Leaflet so baixa quando alguem abre Spawns no mapa.
+// O Leaflet so baixa quando alguem abre Spawns no mapa ou Territorios.
 const ContentMap = lazy(() => import("./pages/ContentMap").then((m) => ({ default: m.ContentMap })));
+const ContentTerritories = lazy(() => import("./pages/ContentTerritories").then((m) => ({ default: m.ContentTerritories })));
 
 export function App() {
   const { status } = useAuth();
@@ -65,6 +70,11 @@ export function App() {
         <Route path="/ops/settings" element={<Settings />} />
         <Route path="/ops/account" element={<Account />} />
         <Route path="/content/:slug/types" element={<ContentLoot />} />
+        <Route path="/content/:slug/loot" element={<ContentLoot />} />
+        <Route path="/content/:slug/health" element={<ContentHealth />} />
+        <Route path="/content/:slug/definitions" element={<ContentDefinitions />} />
+        <Route path="/content/:slug/economy-core" element={<ContentEconomyCore />} />
+        <Route path="/content/:slug/configs" element={<ContentConfigs />} />
         <Route path="/content/:slug/validate" element={<ContentValidate />} />
         <Route path="/content/:slug/publish" element={<ContentPublish />} />
         <Route path="/content/:slug/events" element={<ContentEvents />} />
@@ -75,6 +85,7 @@ export function App() {
         <Route path="/content/:slug/gameplay" element={<ContentGameplay />} />
         <Route path="/content/:slug/loadout" element={<ContentLoadout />} />
         <Route path="/content/:slug/map" element={<Suspense fallback={<p className="muted">Carregando o mapa…</p>}><ContentMap /></Suspense>} />
+        <Route path="/content/:slug/territories" element={<Suspense fallback={<p className="muted">Carregando territórios…</p>}><ContentTerritories /></Suspense>} />
         <Route path="*" element={<Navigate to="/ops/overview" replace />} />
       </Route>
     </Routes>

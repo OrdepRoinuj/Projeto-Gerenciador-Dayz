@@ -527,3 +527,426 @@ input.invalid { border-color: var(--red); }
   flex-direction: column;
   gap: 0.5rem;
 }
+
+/* F3.2: Saude da Economia (/content/:slug/health) */
+.health-warnings {
+  margin-bottom: 16px;
+}
+.health-warn-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--text-2);
+}
+.health-source-chips {
+  margin-top: 8px;
+}
+.health-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.health-head,
+.health-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.8fr) minmax(130px, 1.2fr) 130px 100px 130px minmax(120px, 1.2fr) 150px;
+  gap: 12px;
+  align-items: center;
+  padding: 0 16px;
+}
+.health-head {
+  height: 42px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.health-body {
+  height: calc(100vh - 420px);
+  min-height: 320px;
+  overflow: auto;
+}
+.health-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 52px;
+  border-bottom: 1px solid var(--line);
+}
+.health-row:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+.health-row-chips {
+  gap: 4px;
+}
+.health-row-chips .chip {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.bad {
+  color: var(--bad);
+}
+
+/* F3.2: Definicoes (/content/:slug/definitions) */
+.defs-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+.defs-user-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.defs-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.defs-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.defs-col-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.defs-add-btn {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.defs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 55vh;
+  overflow: auto;
+}
+.defs-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.defs-user-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.defs-user-item .defs-item {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.defs-members {
+  gap: 4px;
+}
+.defs-members .chip {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.defs-item-actions {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.defs-act {
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.defs-act:hover {
+  border-color: var(--red-line);
+  color: #fff;
+}
+.defs-act.bad {
+  color: #ff6b6e;
+}
+.defs-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  z-index: 60;
+}
+.defs-usage-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+@media (max-width: 1100px) {
+  .defs-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 767px) {
+  .defs-grid,
+  .defs-user-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* F3.2: Economy Core & Type Splitter (/content/:slug/economy-core) */
+.eco-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.eco-folder-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.eco-folder-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.eco-didactic {
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.eco-split-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.eco-picker-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px 12px;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.eco-picker-item {
+  font-size: 13px;
+  padding: 3px 4px;
+}
+@media (max-width: 1100px) {
+  .eco-split-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 767px) {
+  .eco-split-controls {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* F3.2: Configs da Missao (/content/:slug/configs) e Preview XML do Clima */
+.configs-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.configs-file-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.configs-file-btn:hover {
+  border-color: var(--red-line);
+}
+.configs-file-btn.active {
+  background: var(--red-soft);
+  border-color: var(--red);
+}
+.configs-editor .code-area {
+  min-height: 440px;
+}
+.weather-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.85fr);
+  gap: 16px;
+  align-items: start;
+}
+.weather-desc {
+  margin: -8px 0 0;
+}
+.weather-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.weather-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.weather-preview-card {
+  position: sticky;
+  top: 16px;
+}
+.weather-preview {
+  max-height: 70vh;
+  font-size: 12px;
+}
+@media (max-width: 1100px) {
+  .weather-layout {
+    grid-template-columns: 1fr;
+  }
+  .weather-preview-card {
+    position: static;
+  }
+}
+@media (max-width: 767px) {
+  .configs-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* F3.2: Ambiente e Territorios (/content/:slug/territories) */
+.territories-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.95fr);
+  gap: 16px;
+  align-items: start;
+}
+.territories-map-box {
+  height: min(62vh, 560px);
+  min-height: 360px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #14161a;
+}
+.territories-map-box.picking {
+  cursor: crosshair;
+  border-color: var(--red);
+}
+.territories-layers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.territories-layer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.territories-layer-chip.active {
+  border-color: var(--red-line);
+  background: var(--red-soft);
+}
+.territories-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+.territories-zone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow: auto;
+  padding-right: 4px;
+}
+.territories-zone-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.territories-zone-btn:hover {
+  border-color: var(--red-line);
+}
+.territories-zone-btn.active {
+  background: var(--red-soft);
+  border-color: var(--red);
+}
+.territories-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.territories-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1100px) {
+  .territories-layout {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 767px) {
+  .territories-map-box {
+    height: 360px;
+    min-height: 300px;
+  }
+  .territories-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}

@@ -4,10 +4,12 @@
 export class ApiError extends Error {
   status: number;
   exitCode: number;
-  constructor(status: number, message: string, exitCode: number) {
+  body?: Record<string, unknown>;
+  constructor(status: number, message: string, exitCode: number, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.exitCode = exitCode;
+    this.body = body;
   }
   /** A acao pede o codigo TOTP (cabecalho X-Ord-OTP). */
   get needsOTP(): boolean {
@@ -180,14 +182,16 @@ export function getAccessToken(): string | null {
 async function parseError(resp: Response): Promise<ApiError> {
   let message = resp.statusText;
   let exitCode = 1;
+  let parsed: Record<string, unknown> | undefined;
   try {
-    const body = await resp.json();
-    if (body?.error) message = body.error;
+    const body = (await resp.json()) as Record<string, unknown>;
+    parsed = body;
+    if (typeof body?.error === "string") message = body.error;
     if (typeof body?.exit_code === "number") exitCode = body.exit_code;
   } catch {
     /* corpo sem JSON */
   }
-  return new ApiError(resp.status, message, exitCode);
+  return new ApiError(resp.status, message, exitCode, parsed);
 }
 
 /** Troca o refresh token (cookie) por um access token novo. Chamadas simultaneas compartilham a troca. */
@@ -462,6 +466,395 @@ export interface ContentRevision {
   published_at: number;
   status: string;
   trigger: string;
+}
+
+export type EconomyHealthStatus = "ok" | "dead" | "overloaded" | "dynamic_event" | "attachment_preset" | "crafted" | "inactive";
+export type EconomyHealthSource = "map_spawn" | "dynamic_event" | "attachment_preset" | "crafted" | "inactive";
+export type EconomyHealthRarity = "muito_raro" | "raro" | "incomum" | "comum" | "abundante" | "sem_spawn";
+
+export interface EconomyHealthItem {
+  name: string;
+  source_file: string;
+  category?: string;
+  nominal: number;
+  min: number;
+  lifetime: number;
+  restock: number;
+  cost: number;
+  crafted: boolean;
+  deloot: boolean;
+  eligible_groups: number;
+  eligible_points: number;
+  load_ratio: number;
+  deficit: number;
+  status: EconomyHealthStatus;
+  sources: EconomyHealthSource[];
+  rarity_score: number;
+  rarity: EconomyHealthRarity;
+  usage?: string[];
+  value?: string[];
+  tag?: string[];
+}
+
+export interface EconomyHealthSummary {
+  total_types: number;
+  active_types: number;
+  dead_loot: number;
+  overloaded_loot: number;
+  dynamic_events: number;
+  attachment_preset: number;
+  crafted: number;
+  inactive: number;
+  map_groups_proto: number;
+  map_group_instances: number;
+  unique_pos_groups: number;
+  by_source: Record<string, number>;
+  by_rarity: Record<string, number>;
+}
+
+export interface EconomyHealthReport {
+  instance_id: string;
+  has_map_data: boolean;
+  warnings: string[];
+  summary: EconomyHealthSummary;
+  items: EconomyHealthItem[];
+}
+
+export function getEconomyHealth(slug: string): Promise<EconomyHealthReport> {
+  return api<EconomyHealthReport>(`/v1/instances/${encodeURIComponent(slug)}/content/health`);
+}
+
+export type DefinitionKind = "category" | "usage" | "value" | "tag" | "user_usage" | "user_value";
+
+export interface UserDefGroup {
+  name: string;
+  members: string[];
+  line?: number;
+}
+
+export interface DefinitionsView {
+  draft_rev: number;
+  has_limits_file: boolean;
+  has_user_file: boolean;
+  limits_in_draft: boolean;
+  user_in_draft: boolean;
+  categories: string[];
+  usages: string[];
+  values: string[];
+  tags: string[];
+  user_usages: UserDefGroup[];
+  user_values: UserDefGroup[];
+  warnings: string[];
+}
+
+export interface DefinitionUsage {
+  file: string;
+  context: string;
+  line?: number;
+  kind: "type" | "user_group" | "mapgroupproto";
+}
+
+export interface DefinitionUsages {
+  kind: DefinitionKind;
+  name: string;
+  total: number;
+  by_file: Record<string, number>;
+  usages: DefinitionUsage[];
+}
+
+export interface DefinitionMutationResult {
+  draft_rev: number;
+  files: string[];
+  updated_usages?: number;
+  removed_usages?: number;
+}
+
+export interface AddDefinitionRequest {
+  kind: DefinitionKind;
+  name: string;
+  members?: string[];
+  draft_rev: number;
+}
+
+export interface RenameDefinitionRequest {
+  kind: DefinitionKind;
+  old_name: string;
+  new_name: string;
+  update_usages: boolean;
+  draft_rev: number;
+}
+
+export interface DeleteDefinitionRequest {
+  kind: DefinitionKind;
+  name: string;
+  force?: boolean;
+  remove_usages?: boolean;
+  draft_rev: number;
+}
+
+export function getDefinitions(slug: string): Promise<DefinitionsView> {
+  return api<DefinitionsView>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions`);
+}
+
+export function findDefinitionUsages(slug: string, kind: DefinitionKind, name: string): Promise<DefinitionUsages> {
+  const qs = new URLSearchParams({ kind, name }).toString();
+  return api<DefinitionUsages>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/usages?${qs}`);
+}
+
+export function addDefinition(slug: string, req: AddDefinitionRequest): Promise<DefinitionMutationResult> {
+  return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/add`, { method: "POST", body: req });
+}
+
+export function renameDefinition(slug: string, req: RenameDefinitionRequest): Promise<DefinitionMutationResult> {
+  return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/rename`, { method: "POST", body: req });
+}
+
+export function deleteDefinition(slug: string, req: DeleteDefinitionRequest): Promise<DefinitionMutationResult> {
+  return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/delete`, { method: "POST", body: req });
+}
+
+export type CEFileType = "types" | "spawnabletypes" | "globals" | "economy" | "events" | "messages";
+
+export interface RootClassEntry {
+  name: string;
+  reportMemoryLOD?: string;
+  act?: string;
+  line?: number;
+}
+
+export interface EconomyCoreFileEntry {
+  name: string;
+  type: string;
+  path: string;
+  exists: boolean;
+  in_draft: boolean;
+  item_count?: number;
+  line?: number;
+}
+
+export interface EconomyCoreFolder {
+  folder: string;
+  line?: number;
+  files: EconomyCoreFileEntry[];
+}
+
+export interface EconomyCoreChainSummary {
+  total_types: number;
+  types_files: Array<{ path: string; type: string; source: string; folder?: string; exists: boolean }>;
+  duplicate_count: number;
+  override_count: number;
+  duplicates: Array<{ name: string; file: string; first_line: number; line: number }>;
+  overrides: Array<{ name: string; previous_file: string; previous_line: number; file: string; line: number }>;
+}
+
+export interface EconomyCoreView {
+  draft_rev: number;
+  exists: boolean;
+  in_draft: boolean;
+  rootclasses: RootClassEntry[];
+  ce_folders: EconomyCoreFolder[];
+  chain: EconomyCoreChainSummary;
+  warnings: string[];
+}
+
+export interface EconomyCoreCERequest {
+  action: "add" | "remove";
+  folder: string;
+  name: string;
+  type?: CEFileType;
+  draft_rev: number;
+}
+
+export interface RootClassRequest {
+  action: "add" | "update" | "delete";
+  name: string;
+  reportMemoryLOD?: string;
+  act?: string;
+  draft_rev: number;
+}
+
+export interface EconomyCoreMutationResult {
+  draft_rev: number;
+  files: string[];
+}
+
+export interface SplitTypesRequest {
+  source_file: string;
+  classnames: string[];
+  target_folder: string;
+  target_file: string;
+  mode: "move" | "copy";
+  draft_rev: number;
+}
+
+export interface SplitTypesResult {
+  draft_rev: number;
+  files: string[];
+  target_path: string;
+  mode: "move" | "copy";
+  count: number;
+}
+
+export function getEconomyCore(slug: string): Promise<EconomyCoreView> {
+  return api<EconomyCoreView>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core`);
+}
+
+export function saveEconomyCoreCE(slug: string, req: EconomyCoreCERequest): Promise<EconomyCoreMutationResult> {
+  return api<EconomyCoreMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/ce`, { method: "POST", body: req });
+}
+
+export function saveRootClass(slug: string, req: RootClassRequest): Promise<EconomyCoreMutationResult> {
+  return api<EconomyCoreMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/rootclasses`, { method: "POST", body: req });
+}
+
+export function splitTypes(slug: string, req: SplitTypesRequest): Promise<SplitTypesResult> {
+  return api<SplitTypesResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/split`, { method: "POST", body: req });
+}
+
+export interface MissionConfigEntry {
+  path: string;
+  display_name: string;
+  format: "json" | "xml";
+  in_draft: boolean;
+  size_bytes: number;
+}
+
+export interface BlockedConfigRule {
+  path: string;
+  editor: string;
+  editor_label: string;
+  redirect_path: string;
+}
+
+export interface MissionConfigsList {
+  draft_rev: number;
+  files: MissionConfigEntry[];
+  blocked: BlockedConfigRule[];
+}
+
+export interface MissionConfigFile {
+  path: string;
+  display_name: string;
+  format: "json" | "xml";
+  exists: boolean;
+  in_draft: boolean;
+  draft_rev: number;
+  content: string;
+}
+
+export interface SaveMissionConfigRequest {
+  path: string;
+  content: string;
+  draft_rev: number;
+}
+
+export interface SaveMissionConfigResult {
+  path: string;
+  format: "json" | "xml";
+  draft_rev: number;
+}
+
+export function listMissionConfigs(slug: string): Promise<MissionConfigsList> {
+  return api<MissionConfigsList>(`/v1/instances/${encodeURIComponent(slug)}/content/configs`);
+}
+
+export function readMissionConfig(slug: string, path: string): Promise<MissionConfigFile> {
+  const qs = new URLSearchParams({ path }).toString();
+  return api<MissionConfigFile>(`/v1/instances/${encodeURIComponent(slug)}/content/configs/file?${qs}`);
+}
+
+export function saveMissionConfig(slug: string, req: SaveMissionConfigRequest): Promise<SaveMissionConfigResult> {
+  return api<SaveMissionConfigResult>(`/v1/instances/${encodeURIComponent(slug)}/content/configs/file`, { method: "PUT", body: req });
+}
+
+export type TerritoryCategory = "infected" | "wolves" | "bears" | "fauna";
+
+export interface TerritoryZone {
+  group_index: number;
+  zone_index: number;
+  name: string;
+  smin: number;
+  smax: number;
+  dmin: number;
+  dmax: number;
+  x: number;
+  z: number;
+  r: number;
+  line?: number;
+}
+
+export interface TerritoryGroup {
+  index: number;
+  color_raw?: string;
+  color_hex: string;
+  line?: number;
+  zones: TerritoryZone[];
+}
+
+export interface EnvTerritoryDef {
+  type: string;
+  name: string;
+  behavior?: string;
+  usables: string[];
+  category: TerritoryCategory;
+}
+
+export interface TerritoryFile {
+  path: string;
+  name: string;
+  category: TerritoryCategory;
+  registered: boolean;
+  in_draft: boolean;
+  color_hex: string;
+  zone_count: number;
+  groups: TerritoryGroup[];
+  warnings?: string[];
+}
+
+export interface TerritoriesView {
+  draft_rev: number;
+  world: string;
+  world_size: number;
+  world_size_source: string;
+  has_map_image: boolean;
+  has_env_config: boolean;
+  env_config_in_draft: boolean;
+  definitions: EnvTerritoryDef[];
+  files: TerritoryFile[];
+  warnings: string[];
+}
+
+export interface SaveTerritoryZoneRequest {
+  action: "add" | "update" | "delete";
+  file: string;
+  group_index: number;
+  zone_index: number;
+  name: string;
+  smin: number;
+  smax: number;
+  dmin: number;
+  dmax: number;
+  x: number;
+  z: number;
+  r: number;
+  draft_rev: number;
+}
+
+export interface TerritoryMutationResult {
+  draft_rev: number;
+  files: string[];
+  file: string;
+  action: "add" | "update" | "delete";
+  group_index: number;
+  zone_index: number;
+}
+
+export function getTerritories(slug: string): Promise<TerritoriesView> {
+  return api<TerritoriesView>(`/v1/instances/${encodeURIComponent(slug)}/content/territories`);
+}
+
+export function saveTerritoryZone(slug: string, req: SaveTerritoryZoneRequest): Promise<TerritoryMutationResult> {
+  return api<TerritoryMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/territories/zone`, { method: "POST", body: req });
 }
 
 export interface DepotVersion {

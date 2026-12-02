@@ -127,20 +127,18 @@ func (s *Service) Catalog(ctx context.Context, id, q string) ([]Item, error) {
 	}
 	var out []Item
 	inMission := map[string]bool{}
-	for _, tf := range fs.typesFiles() {
-		d := fs.doc(tf)
-		if d == nil || d.Root == nil {
+	chain := fs.resolveCE()
+	for _, rt := range chain.Types {
+		if rt.node == nil {
 			continue
 		}
-		for _, t := range d.Root.ChildrenNamed("type") {
-			it := itemOf(t)
-			if it.Name == "" || inMission[strings.ToLower(it.Name)] {
-				continue
-			}
-			inMission[strings.ToLower(it.Name)] = true
-			it.Source, it.File, it.InMission = "mission", fs.key(tf), true
-			out = append(out, it)
+		it := itemOf(rt.node)
+		if it.Name == "" {
+			continue
 		}
+		inMission[strings.ToLower(it.Name)] = true
+		it.Source, it.File, it.InMission = "mission", rt.File, true
+		out = append(out, it)
 	}
 	mfs, err := s.modTypesFiles(ctx, inst)
 	if err != nil {

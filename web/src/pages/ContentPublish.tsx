@@ -115,8 +115,10 @@ export function ContentPublish() {
       {result && (
         <div className="card notice" role="status">
           {result.pending
-            ? `Agendado: ${result.files.length} arquivo(s) entram no próximo boot.`
-            : `Publicado (lote ${result.batch_id}): ${result.files.join(", ")}.`}
+            ? `Agendado: ${result.files.length} arquivo(s) entram no próximo boot. Reinicie a instância DayZServer_x64 para aplicar as alterações na Central Economy (storage_1/data/types.bin é preservado).`
+            : result.restarted
+              ? `Publicado e reiniciado (lote ${result.batch_id}): ${result.files.join(", ")}.`
+              : `Publicado (lote ${result.batch_id}): ${result.files.join(", ")}. Reinicie a instância DayZServer_x64 para que as alterações na Central Economy entrem em vigor (storage_1/data/types.bin não é apagado automaticamente).`}
         </div>
       )}
       {problems.some((p) => p.severity === "error") && (

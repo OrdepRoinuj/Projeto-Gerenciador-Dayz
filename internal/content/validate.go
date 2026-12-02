@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"math"
 	"path"
 	"path/filepath"
 	"sort"
@@ -18,38 +19,38 @@ import (
 
 // Regras do validador (spec §13.5).
 const (
-	RuleSyntax        = "syntax"
-	RuleMissingFile   = "registered_missing"
-	RuleUnregistered  = "types_unregistered"
-	RuleDuplicate     = "type_duplicate"
-	RuleLimits        = "limits_unknown"
-	RuleMinNominal    = "min_gt_nominal"
-	RuleUnknownClass  = "class_not_in_types"
-	RuleEventNoSpawn  = "event_without_spawn"
-	RuleOrphanSpawn   = "spawn_without_event"
-	RuleOutOfWorld    = "coordinate_out_of_world"
-	RuleModNoEconomy  = "mod_items_not_in_economy"
-	economyCore       = "cfgeconomycore.xml"
-	limitsFile        = "cfglimitsdefinition.xml"
-	limitsUserFile    = "cfglimitsdefinitionuser.xml"
-	baseTypes         = "db/types.xml"
-	eventsFile        = "db/events.xml"
-	eventSpawnsFile   = "cfgeventspawns.xml"
-	playerSpawnsFile  = "cfgplayerspawnpoints.xml"
-	spawnableFile     = "cfgspawnabletypes.xml"
-	randomPresetsFile = "cfgrandompresets.xml"
+	RuleSyntax            = "syntax"
+	RuleMissingFile       = "registered_missing"
+	RuleUnregistered      = "types_unregistered"
+	RuleDuplicate         = "type_duplicate"
+	RuleLimits            = "limits_unknown"
+	RuleMinNominal        = "min_gt_nominal"
+	RuleCraftedSpawn      = "crafted_with_spawn"
+	RuleTypeInvalid       = "type_invalid"
+	RuleUnknownClass      = "class_not_in_types"
+	RuleEventNoSpawn      = "event_without_spawn"
+	RuleOrphanSpawn       = "spawn_without_event"
+	RuleEventGroupMissing = "event_group_missing"
+	RuleWeatherInvalid    = "weather_invalid"
+	RuleOutOfWorld        = "coordinate_out_of_world"
+	RuleModNoEconomy      = "mod_items_not_in_economy"
+	economyCore           = "cfgeconomycore.xml"
+	limitsFile            = "cfglimitsdefinition.xml"
+	limitsUserFile        = "cfglimitsdefinitionuser.xml"
+	baseTypes             = "db/types.xml"
+	eventsFile            = "db/events.xml"
+	eventSpawnsFile       = "cfgeventspawns.xml"
+	eventGroupsFile       = "cfgeventgroups.xml"
+	weatherFile           = "cfgweather.xml"
+	playerSpawnsFile      = "cfgplayerspawnpoints.xml"
+	spawnableFile         = "cfgspawnabletypes.xml"
+	randomPresetsFile     = "cfgrandompresets.xml"
 )
 
 // Fix e uma correcao automatica proposta. Ela so altera o rascunho (spec §13.5).
 type Fix struct {
 	ID          string `json:"id"`
 	Description string `json:"description"`
-}
-
-// WorldSize e o lado do mapa em metros, pelo nome do mapa (dayzOffline.<mapa> / ord.<mapa>).
-// Mapas fora da tabela nao tem a regra de coordenada ate o tamanho ser configurado (fatia 6).
-var WorldSize = map[string]float64{
-	"chernarusplus": 15360, "enoch": 12800, "sakhal": 15360, "deerisle": 16384, "namalsk": 12800,
 }
 
 // fileSet e a visao efetiva da missao: o disco com o rascunho por cima.
@@ -159,7 +160,7 @@ func (fs *fileSet) registered() []typesRef {
 			if name == "" {
 				continue
 			}
-			out = append(out, typesRef{Path: path.Join(strings.Trim(strings.ReplaceAll(folder, `\`, "/"), "/"), name), Node: f})
+			out = append(out, typesRef{Path: ceJoinPath(folder, name), Node: f})
 		}
 	}
 	return out
@@ -170,15 +171,9 @@ func fileType(n *xmlpatch.Node) string {
 	return t
 }
 
-// typesFiles sao db/types.xml mais os <file type="types"> registrados.
+// typesFiles sao db/types.xml mais os <file type="types"> registrados na ordem declarada.
 func (fs *fileSet) typesFiles() []string {
-	out := []string{baseTypes}
-	for _, r := range fs.registered() {
-		if fileType(r.Node) == "types" && fs.key(r.Path) != baseTypes {
-			out = append(out, r.Path)
-		}
-	}
-	return out
+	return fs.ceFiles("types")
 }
 
 func lower(s string) string { return strings.ToLower(s) }
@@ -264,10 +259,23 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		fs.add(p)
 	}
 
-	// 4..6. tipos: duplicados, limites, min > nominal
+	// 4..6. tipos: duplicados, limites, min > nominal, crafted="1", invariantes de types.xml
 	limits := fs.limits()
 	unknown := map[string]*limitHit{}
 	var unknownOrder []string
+	recordLimitHit := func(h limitHit) {
+		k := h.key()
+		if prev, ok := unknown[k]; ok {
+			prev.count++
+			if len(prev.examples) < 3 {
+				prev.examples = append(prev.examples, h.examples...)
+			}
+			return
+		}
+		h.count = 1
+		unknown[k] = &h
+		unknownOrder = append(unknownOrder, k)
+	}
 	type seen struct {
 		file string
 		line int
@@ -296,45 +304,17 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 					return nil
 				})
 				fs.add(p)
-				continue
+			} else {
+				first[lower(name)] = seen{fs.key(tf), t.Line()}
 			}
-			first[lower(name)] = seen{fs.key(tf), t.Line()}
 			if limits != nil {
-				fs.checkLimits(tf, t, name, limits, func(h limitHit) {
-					k := h.key()
-					if prev, ok := unknown[k]; ok {
-						prev.count++
-						if len(prev.examples) < 3 {
-							prev.examples = append(prev.examples, name)
-						}
-						return
-					}
-					h.count, h.examples = 1, []string{name}
-					unknown[k] = &h
-					unknownOrder = append(unknownOrder, k)
-				})
+				fs.checkLimits(tf, t, name, limits, recordLimitHit)
 			}
-			nom, min := t.Child("nominal"), t.Child("min")
-			if nom != nil && min != nil {
-				nv, e1 := strconv.Atoi(nom.Text())
-				mv, e2 := strconv.Atoi(min.Text())
-				// nominal 0 desativa o item (o vanilla tem muitos com min 1): a regra so vale com nominal > 0
-				if e1 == nil && e2 == nil && nv > 0 && mv > nv {
-					p := Problem{Rule: RuleMinNominal, Path: fs.key(tf), Line: min.Line(), Severity: "error",
-						Message: fmt.Sprintf("%s: min %d maior que nominal %d", name, mv, nv)}
-					file, node, val := tf, min, nom.Text()
-					addFix(&p, fmt.Sprintf("%s:%s:%s", RuleMinNominal, fs.key(tf), lower(name)), "igualar min a nominal ("+val+")", func(b *fixBatch) error {
-						e, err := b.editor(file)
-						if err != nil {
-							return err
-						}
-						e.SetText(node, val)
-						return nil
-					})
-					fs.add(p)
-				}
-			}
+			fs.checkTypeInvariants(tf, t, name, addFix)
 		}
+	}
+	if limits != nil {
+		fs.checkLimitsUser(limits, recordLimitHit)
 	}
 
 	// limites desconhecidos: um problema por valor (com a contagem), nao um por tipo
@@ -353,20 +333,27 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 
 	// 7. classes em spawnabletypes/randompresets fora de todos os tipos
 	if len(first) > 0 {
-		fs.checkClasses(spawnableFile, first2set(first), func(n *xmlpatch.Node) bool { return n.Name == "type" || n.Name == "item" })
-		fs.checkClasses(randomPresetsFile, first2set(first), func(n *xmlpatch.Node) bool { return n.Name == "item" })
+		typeSet := first2set(first)
+		for _, sf := range fs.ceFiles("spawnabletypes") {
+			fs.checkClasses(sf, typeSet, func(n *xmlpatch.Node) bool { return n.Name == "type" || n.Name == "item" })
+		}
+		fs.checkClasses(randomPresetsFile, typeSet, func(n *xmlpatch.Node) bool { return n.Name == "item" })
 	}
 
-	// 8. eventos x pontos de spawn
+	// 8. eventos x pontos de spawn e grupos de eventos
 	fs.checkEvents(addFix)
+	fs.checkEventGroups()
 
-	// 9. coordenadas fora do mundo
+	// 9. clima (cfgweather.xml)
+	fs.checkWeather()
+
+	// 10. coordenadas fora do mundo
 	if size, ok := s.worldSize(ctx, mapName(fs.inst)); ok {
 		fs.checkCoords(eventSpawnsFile, size)
 		fs.checkCoords(playerSpawnsFile, size)
 	}
 
-	// 10. itens de mods ativos sem entrada na economia
+	// 11. itens de mods ativos sem entrada na economia
 	if err := s.checkModItems(ctx, fs, first2set(first), addFix); err != nil {
 		return nil, nil, err
 	}
@@ -473,7 +460,7 @@ type limitHit struct {
 
 func (h limitHit) key() string { return fmt.Sprintf("%s|%t|%s", h.elem, h.user, lower(h.value)) }
 
-func (fs *fileSet) checkLimits(tf string, t *xmlpatch.Node, _ string, l *limitSets, hit func(limitHit)) {
+func (fs *fileSet) checkLimits(tf string, t *xmlpatch.Node, typeName string, l *limitSets, hit func(limitHit)) {
 	type spec struct {
 		elem, list, child string
 		names, users      map[string]bool
@@ -486,11 +473,185 @@ func (fs *fileSet) checkLimits(tf string, t *xmlpatch.Node, _ string, l *limitSe
 	} {
 		for _, n := range t.ChildrenNamed(sp.elem) {
 			if v, ok := n.Attr("name"); ok && v != "" && !sp.names[lower(v)] {
-				hit(limitHit{elem: sp.child, list: sp.list, value: v, where: limitsFile, file: fs.key(tf), line: n.Line()})
+				hit(limitHit{elem: sp.child, list: sp.list, value: v, where: limitsFile, file: fs.key(tf), line: n.Line(), examples: []string{typeName}})
 			}
 			if u, ok := n.Attr("user"); ok && u != "" && sp.users != nil && !sp.users[lower(u)] {
-				hit(limitHit{elem: sp.child, list: sp.list, value: u, where: limitsUserFile + " (grupo user)", file: fs.key(tf), line: n.Line(), user: true})
+				hit(limitHit{elem: sp.child, list: sp.list, value: u, where: limitsUserFile + " (grupo user)", file: fs.key(tf), line: n.Line(), user: true, examples: []string{typeName}})
 			}
+		}
+	}
+}
+
+// checkLimitsUser confere se os <usage name> e <value name> dentro de cfglimitsdefinitionuser.xml
+// referenciam flags realmente definidas em cfglimitsdefinition.xml.
+func (fs *fileSet) checkLimitsUser(l *limitSets, hit func(limitHit)) {
+	u := fs.doc(limitsUserFile)
+	if u == nil || u.Root == nil {
+		return
+	}
+	type spec struct {
+		list, child string
+		names       map[string]bool
+	}
+	for _, sp := range []spec{
+		{"usageflags", "usage", l.usage},
+		{"valueflags", "value", l.value},
+	} {
+		parent := u.Root.Child(sp.list)
+		if parent == nil {
+			continue
+		}
+		for _, grp := range parent.ChildrenNamed("user") {
+			gname, _ := grp.Attr("name")
+			if gname == "" {
+				gname = "user"
+			}
+			for _, n := range grp.ChildrenNamed(sp.child) {
+				if v, ok := n.Attr("name"); ok && v != "" && !sp.names[lower(v)] {
+					hit(limitHit{elem: sp.child, list: sp.list, value: v, where: limitsFile, file: limitsUserFile, line: n.Line(), examples: []string{"user:" + gname}})
+				}
+			}
+		}
+	}
+}
+
+// checkTypeInvariants valida as invariantes de um <type> (spec §13.5 / CR-002):
+// nominal/min (>= 0 e min <= nominal quando nominal > 0), crafted="1" (aviso com autofix),
+// lifetime > 0, restock >= 0, quantmin/quantmax, cost em 0..100 e flags apenas 0 ou 1.
+func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string, addFix func(*Problem, string, string, fixer)) {
+	k := fs.key(tf)
+
+	// nominal e min
+	nom, minNode := t.Child("nominal"), t.Child("min")
+	var nv, mv int
+	var hasNom, hasMin bool
+	if nom != nil {
+		if v, err := strconv.Atoi(nom.Text()); err == nil {
+			nv, hasNom = v, true
+			if nv < 0 {
+				fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: nom.Line(), Severity: "error",
+					Message: fmt.Sprintf("%s: nominal %d negativo (precisa ser >= 0)", name, nv)})
+			}
+		}
+	}
+	if minNode != nil {
+		if v, err := strconv.Atoi(minNode.Text()); err != nil {
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: minNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: min invalido %q (precisa ser inteiro >= 0)", name, minNode.Text())})
+		} else {
+			mv, hasMin = v, true
+			if mv < 0 {
+				fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: minNode.Line(), Severity: "error",
+					Message: fmt.Sprintf("%s: min %d negativo (precisa ser >= 0)", name, mv)})
+			}
+		}
+	}
+	// nominal 0 desativa o item (o vanilla tem muitos com min 1): a regra so vale com nominal > 0
+	if hasNom && hasMin && nv > 0 && mv > nv {
+		p := Problem{Rule: RuleMinNominal, Path: k, Line: minNode.Line(), Severity: "error",
+			Message: fmt.Sprintf("%s: min %d maior que nominal %d", name, mv, nv)}
+		file, node, val := tf, minNode, nom.Text()
+		addFix(&p, fmt.Sprintf("%s:%s:%s", RuleMinNominal, k, lower(name)), "igualar min a nominal ("+val+")", func(b *fixBatch) error {
+			e, err := b.editor(file)
+			if err != nil {
+				return err
+			}
+			e.SetText(node, val)
+			return nil
+		})
+		fs.add(p)
+	}
+
+	// crafted="1" com nominal > 0 ou min > 0 -> Aviso + autofix zerando nominal e min
+	if fl := t.Child("flags"); fl != nil {
+		for _, a := range fl.Attrs {
+			v, _ := fl.Attr(a.Name)
+			if v != "0" && v != "1" {
+				fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: fl.Line(), Severity: "error",
+					Message: fmt.Sprintf("%s: flag %s=%q invalida (apenas 0 ou 1)", name, a.Name, v)})
+			}
+		}
+		if cv, ok := fl.Attr("crafted"); ok && cv == "1" {
+			nomPos := hasNom && nv > 0
+			minPos := hasMin && mv > 0
+			if nomPos || minPos {
+				p := Problem{Rule: RuleCraftedSpawn, Path: k, Line: t.Line(), Severity: "warning",
+					Message: fmt.Sprintf("%s: item crafted=\"1\" com nominal=%d e min=%d (itens craftados nao devem spawnar no mapa)", name, nv, mv)}
+				file, nNode, mNode := tf, nom, minNode
+				fixNom, fixMin := nomPos, minPos
+				addFix(&p, fmt.Sprintf("%s:%s:%s", RuleCraftedSpawn, k, lower(name)), "zerar nominal e min de "+name, func(b *fixBatch) error {
+					e, err := b.editor(file)
+					if err != nil {
+						return err
+					}
+					if fixNom && nNode != nil {
+						e.SetText(nNode, "0")
+					}
+					if fixMin && mNode != nil {
+						e.SetText(mNode, "0")
+					}
+					return nil
+				})
+				fs.add(p)
+			}
+		}
+	}
+
+	// lifetime > 0
+	if lt := t.Child("lifetime"); lt != nil {
+		if v, err := strconv.Atoi(lt.Text()); err != nil || v <= 0 {
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: lt.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: lifetime invalido %q (precisa ser > 0)", name, lt.Text())})
+		}
+	}
+
+	// restock >= 0
+	if rs := t.Child("restock"); rs != nil {
+		if v, err := strconv.Atoi(rs.Text()); err != nil || v < 0 {
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: rs.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: restock invalido %q (precisa ser >= 0)", name, rs.Text())})
+		}
+	}
+
+	// quantmin / quantmax: ambos -1 ou ambos em 0..100 com quantmin <= quantmax
+	qminNode, qmaxNode := t.Child("quantmin"), t.Child("quantmax")
+	switch {
+	case qminNode != nil && qmaxNode != nil:
+		qmin, e1 := strconv.Atoi(qminNode.Text())
+		qmax, e2 := strconv.Atoi(qmaxNode.Text())
+		switch {
+		case e1 != nil || e2 != nil:
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: qminNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: quantmin=%q / quantmax=%q invalidos (precisam ser inteiros)", name, qminNode.Text(), qmaxNode.Text())})
+		case qmin == -1 && qmax == -1:
+			// valido: sem quantidade
+		case qmin == -1 || qmax == -1:
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: qminNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: quantmin (%d) e quantmax (%d) devem ser ambos -1 ou ambos entre 0 e 100", name, qmin, qmax)})
+		case qmin < 0 || qmin > 100 || qmax < 0 || qmax > 100:
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: qminNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: quantmin (%d) e quantmax (%d) fora da faixa 0..100", name, qmin, qmax)})
+		case qmin > qmax:
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: qminNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: quantmin (%d) maior que quantmax (%d)", name, qmin, qmax)})
+		}
+	case qminNode != nil:
+		if v, err := strconv.Atoi(qminNode.Text()); err != nil || (v != -1 && (v < 0 || v > 100)) {
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: qminNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: quantmin invalido %q (precisa ser -1 ou 0..100)", name, qminNode.Text())})
+		}
+	case qmaxNode != nil:
+		if v, err := strconv.Atoi(qmaxNode.Text()); err != nil || (v != -1 && (v < 0 || v > 100)) {
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: qmaxNode.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: quantmax invalido %q (precisa ser -1 ou 0..100)", name, qmaxNode.Text())})
+		}
+	}
+
+	// cost em 0..100
+	if c := t.Child("cost"); c != nil {
+		if v, err := strconv.Atoi(c.Text()); err != nil || v < 0 || v > 100 {
+			fs.add(Problem{Rule: RuleTypeInvalid, Path: k, Line: c.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: cost invalido %q (precisa estar em 0..100)", name, c.Text())})
 		}
 	}
 }
@@ -512,15 +673,25 @@ func (fs *fileSet) checkClasses(rel string, types map[string]bool, match func(*x
 	}
 }
 
-// isTerritoryEvent: eventos de animais nascem pelos territorios (env/*.xml), nao pelo cfgeventspawns.
+// isNonEventGroupRef identifica nomes de entidades de infectados/animais que nao sao grupos em cfgeventgroups.xml.
+func isNonEventGroupRef(name string) bool {
+	n := lower(strings.TrimSpace(name))
+	for _, prefix := range []string{"zmbm", "zmbf", "animal", "infected", "ambient"} {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTerritoryEvent: eventos de animais e infectados nascem pelos territorios (env/*.xml), nao pelo cfgeventspawns.
 func isTerritoryEvent(name string, ev *xmlpatch.Node) bool {
-	n := lower(name)
-	if strings.HasPrefix(n, "animal") || strings.HasPrefix(n, "ambient") {
+	if isNonEventGroupRef(name) {
 		return true
 	}
 	if ch := ev.Child("children"); ch != nil {
 		for _, c := range ch.ChildrenNamed("child") {
-			if t, _ := c.Attr("type"); strings.HasPrefix(lower(t), "animal_") {
+			if t, _ := c.Attr("type"); isNonEventGroupRef(t) {
 				return true
 			}
 		}
@@ -529,8 +700,21 @@ func isTerritoryEvent(name string, ev *xmlpatch.Node) bool {
 }
 
 func (fs *fileSet) checkEvents(addFix func(*Problem, string, string, fixer)) {
-	ev, sp := fs.doc(eventsFile), fs.doc(eventSpawnsFile)
-	if ev == nil || ev.Root == nil || sp == nil || sp.Root == nil {
+	sp := fs.doc(eventSpawnsFile)
+	if sp == nil || sp.Root == nil {
+		return
+	}
+	type evDoc struct {
+		path string
+		doc  *xmlpatch.Doc
+	}
+	var evDocs []evDoc
+	for _, ef := range fs.ceFiles("events") {
+		if d := fs.doc(ef); d != nil && d.Root != nil {
+			evDocs = append(evDocs, evDoc{path: ef, doc: d})
+		}
+	}
+	if len(evDocs) == 0 {
 		return
 	}
 	spawns := map[string]bool{}
@@ -540,18 +724,23 @@ func (fs *fileSet) checkEvents(addFix func(*Problem, string, string, fixer)) {
 		}
 	}
 	events := map[string]bool{}
-	for _, e := range ev.Root.ChildrenNamed("event") {
-		name, _ := e.Attr("name")
-		events[lower(name)] = true
-		pos := e.Child("position")
-		active := e.Child("active")
-		nom := e.Child("nominal")
-		if pos == nil || pos.Text() != "fixed" || (active != nil && active.Text() == "0") || (nom != nil && nom.Text() == "0") {
-			continue
-		}
-		if !spawns[lower(name)] && !isTerritoryEvent(name, e) {
-			fs.add(Problem{Rule: RuleEventNoSpawn, Path: eventsFile, Line: e.Line(), Severity: "warning",
-				Message: fmt.Sprintf("evento %q (position fixed) sem pontos em %s", name, eventSpawnsFile)})
+	for _, ed := range evDocs {
+		for _, e := range ed.doc.Root.ChildrenNamed("event") {
+			name, _ := e.Attr("name")
+			if name == "" {
+				continue
+			}
+			events[lower(name)] = true
+			pos := e.Child("position")
+			active := e.Child("active")
+			nom := e.Child("nominal")
+			if pos == nil || pos.Text() != "fixed" || (active != nil && active.Text() == "0") || (nom != nil && nom.Text() == "0") {
+				continue
+			}
+			if !spawns[lower(name)] && !isTerritoryEvent(name, e) {
+				fs.add(Problem{Rule: RuleEventNoSpawn, Path: ed.path, Line: e.Line(), Severity: "warning",
+					Message: fmt.Sprintf("evento %q (position fixed) sem pontos em %s", name, eventSpawnsFile)})
+			}
 		}
 	}
 	for _, e := range sp.Root.ChildrenNamed("event") {
@@ -571,6 +760,157 @@ func (fs *fileSet) checkEvents(addFix func(*Problem, string, string, fixer)) {
 			return nil
 		})
 		fs.add(p)
+	}
+}
+
+// checkEventGroups valida referencias de grupo em cfgeventspawns.xml contra cfgeventgroups.xml (spec §13.5 / CR-002).
+// Ignora padroes de infectados e animais (ZmbM*, ZmbF*, Animal*, Infected*, Ambient*) sem gerar falsos positivos.
+func (fs *fileSet) checkEventGroups() {
+	sp := fs.doc(eventSpawnsFile)
+	if sp == nil || sp.Root == nil {
+		return
+	}
+	eg := fs.doc(eventGroupsFile)
+	if fs.bad[fs.key(eventGroupsFile)] {
+		return
+	}
+	groups := map[string]bool{}
+	if eg != nil && eg.Root != nil {
+		for _, g := range eg.Root.ChildrenNamed("group") {
+			if n, _ := g.Attr("name"); n != "" {
+				groups[lower(n)] = true
+			}
+		}
+	}
+	reported := map[string]bool{}
+	checkRef := func(evName, ref string, line int) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || isNonEventGroupRef(ref) || groups[lower(ref)] {
+			return
+		}
+		rk := lower(evName) + "|" + lower(ref)
+		if reported[rk] {
+			return
+		}
+		reported[rk] = true
+		fs.add(Problem{Rule: RuleEventGroupMissing, Path: eventSpawnsFile, Line: line, Severity: "warning",
+			Message: fmt.Sprintf("evento %q referencia grupo %q inexistente em %s", evName, ref, eventGroupsFile)})
+	}
+	for _, ev := range sp.Root.ChildrenNamed("event") {
+		evName, _ := ev.Attr("name")
+		for _, pos := range ev.ChildrenNamed("pos") {
+			if g, ok := pos.Attr("group"); ok && g != "" {
+				checkRef(evName, g, pos.Line())
+			}
+		}
+		for _, g := range ev.ChildrenNamed("group") {
+			if gn, ok := g.Attr("name"); ok && gn != "" {
+				checkRef(evName, gn, g.Line())
+			}
+		}
+	}
+}
+
+// checkWeather valida limites, timelimits, changelimits, thresholds e storm em cfgweather.xml (spec §13.5 / CR-002).
+func (fs *fileSet) checkWeather() {
+	w := fs.doc(weatherFile)
+	if w == nil || w.Root == nil {
+		return
+	}
+	parseFloat := func(n *xmlpatch.Node, attr string) (float64, bool, bool) {
+		raw, ok := n.Attr(attr)
+		if !ok {
+			return 0, false, true
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: n.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s: atributo %s=%q invalido (precisa ser numero)", n.Name, attr, raw)})
+			return 0, true, false
+		}
+		return v, true, true
+	}
+	checkRange := func(chName string, n *xmlpatch.Node, hasLo bool, lo float64, hasHi bool, hi float64) {
+		if n == nil {
+			return
+		}
+		minV, hasMin, okMin := parseFloat(n, "min")
+		maxV, hasMax, okMax := parseFloat(n, "max")
+		if !okMin || !okMax {
+			return
+		}
+		checkBound := func(attr string, v float64) {
+			if (hasLo && v < lo) || (hasHi && v > hi) {
+				var faixa string
+				switch {
+				case hasLo && hasHi:
+					faixa = fmt.Sprintf("[%.2f, %.2f]", lo, hi)
+				case hasLo:
+					faixa = fmt.Sprintf(">= %.2f", lo)
+				default:
+					faixa = fmt.Sprintf("<= %.2f", hi)
+				}
+				fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: n.Line(), Severity: "error",
+					Message: fmt.Sprintf("%s.%s: %s=%g fora da faixa permitida (%s)", chName, n.Name, attr, v, faixa)})
+			}
+		}
+		if hasMin {
+			checkBound("min", minV)
+		}
+		if hasMax {
+			checkBound("max", maxV)
+		}
+		if hasMin && hasMax && minV > maxV {
+			fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: n.Line(), Severity: "error",
+				Message: fmt.Sprintf("%s.%s: min (%g) maior que max (%g)", chName, n.Name, minV, maxV)})
+		}
+	}
+
+	type chanSpec struct {
+		name               string
+		limHasLo, limHasHi bool
+		limLo, limHi       float64
+		chgHasLo, chgHasHi bool
+		chgLo, chgHi       float64
+		thrHasLo, thrHasHi bool
+		thrLo, thrHi       float64
+	}
+	const piBound = math.Pi + 0.01
+	specs := []chanSpec{
+		{"overcast", true, true, 0, 1, true, true, 0, 1, true, true, 0, 1},
+		{"fog", true, true, 0, 1, true, true, 0, 1, true, true, 0, 1},
+		{"rain", true, true, 0, 1, true, true, 0, 1, true, true, 0, 1},
+		{"snowfall", true, true, 0, 1, true, true, 0, 1, true, true, 0, 1},
+		{"windMagnitude", true, false, 0, 0, true, false, 0, 0, true, false, 0, 0},
+		{"windDirection", true, true, -piBound, piBound, false, false, 0, 0, false, false, 0, 0},
+	}
+	for _, sp := range specs {
+		ch := w.Root.Child(sp.name)
+		if ch == nil {
+			continue
+		}
+		checkRange(sp.name, ch.Child("limits"), sp.limHasLo, sp.limLo, sp.limHasHi, sp.limHi)
+		checkRange(sp.name, ch.Child("timelimits"), true, 0, false, 0)
+		checkRange(sp.name, ch.Child("changelimits"), sp.chgHasLo, sp.chgLo, sp.chgHasHi, sp.chgHi)
+		if thr := ch.Child("thresholds"); thr != nil {
+			checkRange(sp.name, thr, sp.thrHasLo, sp.thrLo, sp.thrHasHi, sp.thrHi)
+			if endV, hasEnd, okEnd := parseFloat(thr, "end"); hasEnd && okEnd && endV < 0 {
+				fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: thr.Line(), Severity: "error",
+					Message: fmt.Sprintf("%s.thresholds: end=%g negativo (precisa ser >= 0)", sp.name, endV)})
+			}
+		}
+	}
+	if st := w.Root.Child("storm"); st != nil {
+		for _, attr := range []string{"density", "threshold"} {
+			if v, has, ok := parseFloat(st, attr); has && ok && (v < 0 || v > 1) {
+				fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: st.Line(), Severity: "error",
+					Message: fmt.Sprintf("storm: %s=%g fora da faixa [0, 1]", attr, v)})
+			}
+		}
+		if v, has, ok := parseFloat(st, "timeout"); has && ok && v < 0 {
+			fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: st.Line(), Severity: "error",
+				Message: fmt.Sprintf("storm: timeout=%g negativo (precisa ser >= 0)", v)})
+		}
 	}
 }
 

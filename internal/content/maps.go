@@ -20,6 +20,75 @@ var mapNameRe = regexp.MustCompile(`^[a-z0-9_]{2,40}$`)
 // MapImageMaxMB e o limite da imagem de mapa enviada.
 const MapImageMaxMB = 32
 
+// WorldSize e o lado do mapa em metros, pelo nome normalizado do mapa (dayzOffline.<mapa> / ord.<mapa>).
+// Mapas fora da tabela nao tem a regra de coordenada ate o tamanho ser configurado manualmente.
+var WorldSize = map[string]float64{
+	// Mapas oficiais DayZ
+	"chernarusplus": 15360,
+	"enoch":         12800,
+	"sakhal":        15360,
+
+	// Aliases e mapas da comunidade DayZ
+	"alteria":            8192,
+	"altis":              30720,
+	"anastara":           10240,
+	"antoria":            10240,
+	"arsteinen":          15360,
+	"avalon":             12288,
+	"banov":              15360,
+	"barrington":         10240,
+	"bitterroot":         12288,
+	"chernarus":          15360,
+	"chernarusplusgloom": 15360,
+	"chiemsee":           10240,
+	"deadfall":           10240,
+	"deerisle":           16384,
+	"esseker":            12800,
+	"exclusionzone":      20480,
+	"gryfen":             10240,
+	"hashima":            5120,
+	"iztek":              8192,
+	"livonia":            12800,
+	"lux":                15360,
+	"malden":             12800,
+	"melkart":            20480,
+	"namalsk":            12800,
+	"napf":               20480,
+	"nyheim":             5120,
+	"panthera":           10240,
+	"pnw":                10240,
+	"pripyat":            20480,
+	"rostow":             14336,
+	"sahrani":            20480,
+	"stuartisland":       5120,
+	"takistan":           12800,
+	"takistanplus":       12800,
+	"tanoa":              15360,
+	"taviana":            25600,
+	"valning":            10240,
+	"vela":               10240,
+	"vis_island":         20480,
+	"yiprit":             20480,
+}
+
+// LookupWorldSize resolve o lado do mundo (em metros) de forma case-insensitive pelo nome do
+// mapa ("Banov", "NYHEIM", "vis_island") ou nome de missao ("dayzOffline.Bitterroot", "ord.TakistanPlus").
+func LookupWorldSize(name string) (float64, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return 0, false
+	}
+	if size, ok := WorldSize[key]; ok {
+		return size, true
+	}
+	if i := strings.LastIndexByte(key, '.'); i >= 0 && i < len(key)-1 {
+		if size, ok := WorldSize[key[i+1:]]; ok {
+			return size, true
+		}
+	}
+	return 0, false
+}
+
 // imageExt aceita so formatos que o navegador mostra; o tipo vem dos primeiros bytes, nao do nome.
 func imageExt(head []byte) (string, string, bool) {
 	switch {
@@ -56,7 +125,7 @@ func (s *Service) Map(ctx context.Context, m string) (MapInfo, error) {
 		return MapInfo{}, err
 	}
 	out := MapInfo{Map: m, Source: "unknown"}
-	if size, ok := WorldSize[m]; ok {
+	if size, ok := LookupWorldSize(m); ok {
 		out.WorldSize, out.Source = size, "builtin"
 	}
 	ms, err := s.Store.R.GetMapSettings(ctx, m)

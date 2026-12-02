@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
@@ -20,6 +22,21 @@ type ContentControl interface {
 	Drop(ctx context.Context, id, rel string, expectRev int64, by string) (int64, error)
 	Discard(ctx context.Context, id string) (int64, error)
 	Validate(ctx context.Context, id string) ([]content.Problem, error)
+	EconomyHealth(ctx context.Context, id string) (content.EconomyHealthReport, error)
+	Definitions(ctx context.Context, id string) (content.DefinitionsView, error)
+	FindDefinitionUsages(ctx context.Context, id, kind, name string) (content.DefinitionUsages, error)
+	AddDefinition(ctx context.Context, id string, req content.AddDefinitionRequest, by string) (content.DefinitionMutationResult, error)
+	RenameDefinition(ctx context.Context, id string, req content.RenameDefinitionRequest, by string) (content.DefinitionMutationResult, error)
+	DeleteDefinition(ctx context.Context, id string, req content.DeleteDefinitionRequest, by string) (content.DefinitionMutationResult, error)
+	EconomyCore(ctx context.Context, id string) (content.EconomyCoreView, error)
+	SaveEconomyCoreCE(ctx context.Context, id string, req content.EconomyCoreCERequest, by string) (content.EconomyCoreMutationResult, error)
+	SaveRootClass(ctx context.Context, id string, req content.RootClassRequest, by string) (content.EconomyCoreMutationResult, error)
+	SplitTypes(ctx context.Context, id string, req content.SplitTypesRequest, by string) (content.SplitTypesResult, error)
+	ListMissionConfigs(ctx context.Context, id string) (content.MissionConfigsList, error)
+	ReadMissionConfig(ctx context.Context, id, relPath string) (content.MissionConfigFile, error)
+	SaveMissionConfig(ctx context.Context, id string, req content.SaveMissionConfigRequest, by string) (content.SaveMissionConfigResult, error)
+	Territories(ctx context.Context, id string) (content.TerritoriesView, error)
+	SaveTerritoryZone(ctx context.Context, id string, req content.SaveTerritoryZoneRequest, by string) (content.TerritoryMutationResult, error)
 	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
@@ -111,6 +128,21 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/instances/{id}/content/file", s.contentSave)
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/file", s.contentDrop)
 	mux.HandleFunc("GET /v1/instances/{id}/content/validate", s.contentValidate)
+	mux.HandleFunc("GET /v1/instances/{id}/content/health", s.contentHealth)
+	mux.HandleFunc("GET /v1/instances/{id}/content/definitions", s.contentDefinitions)
+	mux.HandleFunc("GET /v1/instances/{id}/content/definitions/usages", s.contentDefinitionUsages)
+	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/add", s.contentDefinitionAdd)
+	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/rename", s.contentDefinitionRename)
+	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/delete", s.contentDefinitionDelete)
+	mux.HandleFunc("GET /v1/instances/{id}/content/economy-core", s.contentEconomyCore)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/ce", s.contentEconomyCoreCE)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/rootclasses", s.contentEconomyCoreRootClass)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/split", s.contentEconomyCoreSplit)
+	mux.HandleFunc("GET /v1/instances/{id}/content/configs", s.contentConfigsList)
+	mux.HandleFunc("GET /v1/instances/{id}/content/configs/file", s.contentConfigRead)
+	mux.HandleFunc("PUT /v1/instances/{id}/content/configs/file", s.contentConfigSave)
+	mux.HandleFunc("GET /v1/instances/{id}/content/territories", s.contentTerritories)
+	mux.HandleFunc("POST /v1/instances/{id}/content/territories/zone", s.contentTerritoryZone)
 	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
@@ -363,6 +395,297 @@ func (s *Server) contentValidate(w http.ResponseWriter, r *http.Request) {
 		ps = []content.Problem{}
 	}
 	writeJSON(w, http.StatusOK, ps)
+}
+
+// contentHealth devolve o relatorio somente leitura de Saude da Economia (spec §13.8 / CR-002).
+func (s *Server) contentHealth(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	rep, err := s.Content.EconomyHealth(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) contentDefinitions(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.Definitions(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentDefinitionUsages(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	q := r.URL.Query()
+	res, err := s.Content.FindDefinitionUsages(r.Context(), r.PathValue("id"), q.Get("kind"), q.Get("name"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDefinitionAdd(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.AddDefinitionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.AddDefinition(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.definitions_add", err, map[string]any{
+		"action": "add", "kind": req.Kind, "name": req.Name, "members": req.Members, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDefinitionRename(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.RenameDefinitionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.RenameDefinition(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.definitions_rename", err, map[string]any{
+		"action": "rename", "kind": req.Kind, "old_name": req.OldName, "new_name": req.NewName,
+		"update_usages": req.UpdateUsages, "updated_usages": res.UpdatedUsages, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDefinitionDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.DeleteDefinitionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.DeleteDefinition(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.definitions_delete", err, map[string]any{
+		"action": "delete", "kind": req.Kind, "name": req.Name,
+		"force": req.Force, "remove_usages": req.RemoveUsages, "removed_usages": res.RemovedUsages, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCore(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.EconomyCore(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentEconomyCoreCE(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.EconomyCoreCERequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveEconomyCoreCE(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.economy_core_ce", err, map[string]any{
+		"action": req.Action, "folder": req.Folder, "name": req.Name, "type": req.Type, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCoreRootClass(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.RootClassRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveRootClass(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.economy_core_rootclass", err, map[string]any{
+		"action": req.Action, "name": req.Name, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCoreSplit(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.SplitTypesRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SplitTypes(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.types_split", err, map[string]any{
+		"source_file": req.SourceFile, "target_path": res.TargetPath, "mode": req.Mode,
+		"count": res.Count, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ConfigBlockedResponse e a resposta JSON 409 quando um arquivo possui editor estruturado proprio (T-50).
+type ConfigBlockedResponse struct {
+	Error        string `json:"error"`
+	ExitCode     int    `json:"exit_code"`
+	Blocked      bool   `json:"blocked"`
+	Path         string `json:"path"`
+	Editor       string `json:"editor"`
+	EditorLabel  string `json:"editor_label"`
+	RedirectPath string `json:"redirect_path"`
+}
+
+func writeConfigErr(w http.ResponseWriter, id string, err error) {
+	var blocked *content.ConfigBlockedError
+	if errors.As(err, &blocked) {
+		redir := strings.ReplaceAll(blocked.RedirectPath, ":slug", id)
+		writeJSON(w, http.StatusConflict, ConfigBlockedResponse{
+			Error:        blocked.Error(),
+			ExitCode:     cli.ExitConflict,
+			Blocked:      true,
+			Path:         blocked.Path,
+			Editor:       blocked.Editor,
+			EditorLabel:  blocked.EditorLabel,
+			RedirectPath: redir,
+		})
+		return
+	}
+	writeErr(w, err)
+}
+
+func (s *Server) contentConfigsList(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.ListMissionConfigs(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentConfigRead(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	id := r.PathValue("id")
+	v, err := s.Content.ReadMissionConfig(r.Context(), id, r.URL.Query().Get("path"))
+	if err != nil {
+		writeConfigErr(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentConfigSave(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	limit := int64(50) << 20
+	if s.ContentMaxMB > 0 {
+		limit = int64(s.ContentMaxMB) << 20
+	}
+	var req content.SaveMissionConfigRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*limit+4096)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveMissionConfig(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.config_save", err, map[string]any{
+		"path": req.Path, "format": res.Format, "size": len(req.Content),
+	})
+	if err != nil {
+		writeConfigErr(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentTerritories(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.Territories(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentTerritoryZone(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.SaveTerritoryZoneRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveTerritoryZone(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.territories_save", err, map[string]any{
+		"file":        req.File,
+		"action":      req.Action,
+		"group_index": res.GroupIndex,
+		"zone_index":  res.ZoneIndex,
+		"name":        req.Name,
+		"x":           req.X,
+		"z":           req.Z,
+		"r":           req.R,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // contentPublish publica pela fila instance (job content_publish, spec §13.3).

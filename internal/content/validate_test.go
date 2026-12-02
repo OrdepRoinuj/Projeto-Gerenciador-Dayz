@@ -271,3 +271,371 @@ func copyTree(src, dst string) error {
 		return os.WriteFile(target, b, 0o640)
 	})
 }
+
+// TestT49CraftedAutofixAndEventGroups e o criterio de aceitacao T-49 (CR-002 / §13.5):
+//   - item crafted="1" com nominal="5" (e min="2") gera Aviso com autofix via xmlpatch preservando o XML;
+//   - referencia quebrada cfgeventspawns.xml -> cfgeventgroups.xml gera Aviso sem falsos positivos
+//     em ZmbM*, ZmbF* e Animal*.
+func TestT49CraftedAutofixAndEventGroups(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	craftedXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<types>
+    <!-- item craftado com spawn indevido -->
+    <type name="ImprovisedExplosive">
+        <nominal>5</nominal>
+        <lifetime>14400</lifetime>
+        <restock>0</restock>
+        <min>2</min>
+        <quantmin>-1</quantmin>
+        <quantmax>-1</quantmax>
+        <cost>100</cost>
+        <flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="1" deloot="0"/>
+    </type>
+    <!-- item craftado ja zerado: nao deve acusar -->
+    <type name="Fireplace">
+        <nominal>0</nominal>
+        <lifetime>3600</lifetime>
+        <restock>0</restock>
+        <min>0</min>
+        <quantmin>-1</quantmin>
+        <quantmax>-1</quantmax>
+        <cost>100</cost>
+        <flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="1" deloot="0"/>
+    </type>
+</types>
+`
+	writeMission(t, e.mission, map[string]string{
+		"db/" + typesFile: craftedXML,
+		"db/events.xml": `<events>
+    <event name="StaticPoliceCar">
+        <nominal>3</nominal>
+        <position>fixed</position>
+        <active>1</active>
+    </event>
+    <event name="StaticBrokenEvent">
+        <nominal>2</nominal>
+        <position>fixed</position>
+        <active>1</active>
+    </event>
+    <event name="ZmbM_Patrol">
+        <nominal>5</nominal>
+        <position>fixed</position>
+        <active>1</active>
+    </event>
+    <event name="AnimalBear">
+        <nominal>2</nominal>
+        <position>fixed</position>
+        <active>1</active>
+    </event>
+</events>
+`,
+		"cfgeventspawns.xml": `<eventposdef>
+    <event name="StaticPoliceCar">
+        <pos x="1000" z="2000" a="0" group="PoliceCar"/>
+        <pos x="1010" z="2010" a="0" group="ZmbM_PolicemanFat"/>
+        <pos x="1020" z="2020" a="0" group="ZmbF_NurseFat"/>
+        <pos x="1030" z="2030" a="0" group="Animal_CanisLupus_Grey"/>
+    </event>
+    <event name="StaticBrokenEvent">
+        <pos x="3000" z="4000" a="90" group="GrupoInexistente"/>
+        <pos x="3010" z="4010" a="90" group="GrupoInexistente"/>
+    </event>
+</eventposdef>
+`,
+		"cfgeventgroups.xml": `<eventgroupdef>
+    <group name="PoliceCar">
+        <child type="Land_Wreck_sed01_aban1_police" x="0" z="0" a="0"/>
+    </group>
+</eventgroupdef>
+`,
+	})
+
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+
+	var craftedProbs, groupProbs []Problem
+	for _, p := range ps {
+		assert.NotEqual(t, "error", p.Severity, "T-49 deve reportar avisos, nao erros: %+v", p)
+		switch p.Rule {
+		case RuleCraftedSpawn:
+			craftedProbs = append(craftedProbs, p)
+		case RuleEventGroupMissing:
+			groupProbs = append(groupProbs, p)
+		case RuleEventNoSpawn:
+			t.Errorf("falso positivo de evento sem spawn (ZmbM*/Animal*): %+v", p)
+		}
+	}
+
+	// 1. crafted="1" com nominal="5" e min="2" -> exatamente 1 Aviso com autofix
+	require.Len(t, craftedProbs, 1)
+	assert.Equal(t, "warning", craftedProbs[0].Severity)
+	assert.Equal(t, "db/types.xml", craftedProbs[0].Path)
+	require.NotNil(t, craftedProbs[0].Fix)
+
+	// 2. referencia quebrada em cfgeventspawns.xml -> cfgeventgroups.xml sem falsos positivos em ZmbM*/ZmbF*/Animal*
+	require.Len(t, groupProbs, 1)
+	assert.Equal(t, "warning", groupProbs[0].Severity)
+	assert.Equal(t, "cfgeventspawns.xml", groupProbs[0].Path)
+	assert.Contains(t, groupProbs[0].Message, "GrupoInexistente")
+	assert.Nil(t, groupProbs[0].Fix)
+
+	// 3. autofix zera nominal e min preservando o restante do XML byte a byte via xmlpatch (sem tocar disco)
+	st, err := e.s.Status(ctx, "chernarus_1")
+	require.NoError(t, err)
+	_, changed, err := e.s.ApplyFixes(ctx, "chernarus_1", []string{craftedProbs[0].Fix.ID}, st.DraftRev, "dono")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db/types.xml"}, changed)
+	assert.Equal(t, craftedXML, e.disk(t, "db/"+typesFile), "autofix nunca escreve em disco")
+
+	f, err := e.s.Read(ctx, "chernarus_1", "db/types.xml")
+	require.NoError(t, err)
+	want := strings.NewReplacer(
+		"<nominal>5</nominal>", "<nominal>0</nominal>",
+		"<min>2</min>", "<min>0</min>",
+	).Replace(craftedXML)
+	assert.Equal(t, want, string(f.Content), "xmlpatch preserva comentarios, recuo e demais itens byte a byte")
+
+	// Apos aplicar o autofix, o aviso de crafted="1" some
+	ps2, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Zero(t, rules(ps2)[RuleCraftedSpawn])
+	assert.Equal(t, 1, rules(ps2)[RuleEventGroupMissing])
+}
+
+func TestWeatherValidation(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	validWeather := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<weather reset="0" enable="1">
+    <overcast>
+        <current actual="0.45" time="120" duration="240"/>
+        <limits min="0.0" max="1.0"/>
+        <timelimits min="900" max="1800"/>
+        <changelimits min="0.0" max="1.0"/>
+    </overcast>
+    <fog>
+        <current actual="0.05" time="0" duration="32768"/>
+        <limits min="0.0" max="1.0"/>
+        <timelimits min="900" max="1800"/>
+        <changelimits min="0.0" max="1.0"/>
+    </fog>
+    <rain>
+        <current actual="0.0" time="0" duration="32768"/>
+        <limits min="0.0" max="1.0"/>
+        <timelimits min="60" max="120"/>
+        <changelimits min="0.0" max="1.0"/>
+        <thresholds min="0.5" max="1.0" end="120"/>
+    </rain>
+    <snowfall>
+        <current actual="0.0" time="0" duration="32768"/>
+        <limits min="0.0" max="1.0"/>
+        <timelimits min="60" max="300"/>
+        <changelimits min="0.0" max="1.0"/>
+        <thresholds min="0.5" max="1.0" end="120"/>
+    </snowfall>
+    <windMagnitude>
+        <current actual="8.0" time="120" duration="240"/>
+        <limits min="0.0" max="20.0"/>
+        <timelimits min="120" max="240"/>
+        <changelimits min="0.0" max="20.0"/>
+    </windMagnitude>
+    <windDirection>
+        <current actual="0.0" time="120" duration="240"/>
+        <limits min="-3.14" max="3.14"/>
+        <timelimits min="60" max="120"/>
+        <changelimits min="-1.0" max="1.0"/>
+    </windDirection>
+    <storm density="1.0" threshold="0.9" timeout="45"/>
+</weather>
+`
+	writeMission(t, e.mission, map[string]string{"cfgweather.xml": validWeather})
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Zero(t, rules(ps)[RuleWeatherInvalid], "clima vanilla/Sakhal valido nao gera erro")
+
+	invalidWeather := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<weather reset="0" enable="1">
+    <overcast>
+        <limits min="0.8" max="0.2"/>
+        <timelimits min="-10" max="100"/>
+        <changelimits min="0.0" max="1.5"/>
+    </overcast>
+    <fog>
+        <limits min="-0.1" max="1.2"/>
+        <timelimits min="600" max="300"/>
+    </fog>
+    <rain>
+        <changelimits min="0.7" max="0.2"/>
+        <thresholds min="0.9" max="0.4" end="-5"/>
+    </rain>
+    <snowfall>
+        <limits min="0.0" max="1.3"/>
+        <thresholds min="-0.2" max="1.5"/>
+    </snowfall>
+    <windMagnitude>
+        <limits min="-2.0" max="10.0"/>
+        <changelimits min="15.0" max="5.0"/>
+    </windMagnitude>
+    <windDirection>
+        <limits min="-4.0" max="4.0"/>
+        <changelimits min="2.0" max="-1.0"/>
+    </windDirection>
+    <storm density="1.5" threshold="-0.1" timeout="-10"/>
+</weather>
+`
+	e.save(t, "cfgweather.xml", invalidWeather)
+	ps, err = e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+
+	var wErrs []Problem
+	for _, p := range ps {
+		if p.Rule == RuleWeatherInvalid {
+			assert.Equal(t, "error", p.Severity)
+			assert.Equal(t, "cfgweather.xml", p.Path)
+			wErrs = append(wErrs, p)
+		}
+	}
+	assert.GreaterOrEqual(t, len(wErrs), 14, "todos os limites/limiares invalidos devem gerar Erro")
+}
+
+func TestTypesAndLimitsInvariants(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	limitsUserXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<user_lists>
+    <usageflags>
+        <user name="MilGroup">
+            <usage name="Military"/>
+        </user>
+        <user name="BrokenGroup">
+            <usage name="FlagInexistente"/>
+        </user>
+    </usageflags>
+    <valueflags>
+        <user name="LowTier">
+            <value name="Tier1"/>
+        </user>
+    </valueflags>
+</user_lists>
+`
+	validTypes := `<types>
+    <type name="GoodItem">
+        <nominal>10</nominal>
+        <lifetime>14400</lifetime>
+        <restock>0</restock>
+        <min>5</min>
+        <quantmin>-1</quantmin>
+        <quantmax>-1</quantmax>
+        <cost>100</cost>
+        <flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/>
+        <category name="weapons"/>
+        <tag name="floor"/>
+        <usage user="MilGroup"/>
+        <value user="LowTier"/>
+    </type>
+    <type name="GoodQuant">
+        <nominal>4</nominal>
+        <lifetime>3600</lifetime>
+        <restock>1800</restock>
+        <min>2</min>
+        <quantmin>10</quantmin>
+        <quantmax>80</quantmax>
+        <cost>50</cost>
+        <flags count_in_cargo="1" count_in_map="1"/>
+        <category name="weapons"/>
+        <usage name="Military"/>
+        <value name="Tier1"/>
+    </type>
+</types>
+`
+	ceBadTypes := `<types>
+    <type name="BadFields">
+        <nominal>-1</nominal>
+        <lifetime>0</lifetime>
+        <restock>-5</restock>
+        <min>-2</min>
+        <quantmin>-1</quantmin>
+        <quantmax>50</quantmax>
+        <cost>150</cost>
+        <flags count_in_cargo="2" count_in_map="1"/>
+        <category name="desconhecida"/>
+        <tag name="tag_invalida"/>
+        <usage user="GrupoUserInexistente"/>
+        <value name="Tier99"/>
+    </type>
+    <type name="BadQuantOrder">
+        <nominal>5</nominal>
+        <lifetime>-10</lifetime>
+        <restock>0</restock>
+        <min>8</min>
+        <quantmin>80</quantmin>
+        <quantmax>20</quantmax>
+        <cost>-1</cost>
+    </type>
+    <type name="BadQuantRange">
+        <nominal>2</nominal>
+        <lifetime>600</lifetime>
+        <min>1</min>
+        <quantmin>0</quantmin>
+        <quantmax>101</quantmax>
+        <cost>100</cost>
+    </type>
+</types>
+`
+	writeMission(t, e.mission, map[string]string{
+		"cfglimitsdefinition.xml":     limitsXML,
+		"cfglimitsdefinitionuser.xml": limitsUserXML,
+		"cfgeconomycore.xml": `<economycore>
+    <ce folder="custom">
+        <file name="ce_types.xml" type="types"/>
+    </ce>
+</economycore>
+`,
+		"db/" + typesFile:     validTypes,
+		"custom/ce_types.xml": ceBadTypes,
+	})
+
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+
+	var invMsgs, limMsgs []string
+	for _, p := range ps {
+		switch p.Rule {
+		case RuleTypeInvalid:
+			assert.Equal(t, "error", p.Severity)
+			assert.Equal(t, "custom/ce_types.xml", p.Path, "GoodItem/GoodQuant nao devem gerar erro")
+			invMsgs = append(invMsgs, p.Message)
+		case RuleLimits:
+			assert.Equal(t, "error", p.Severity)
+			limMsgs = append(limMsgs, p.Message)
+		}
+	}
+
+	assert.Equal(t, 1, rules(ps)[RuleMinNominal], "BadQuantOrder min 8 > nominal 5")
+
+	// Verifica todas as invariantes de types.xml
+	allInv := strings.Join(invMsgs, "\n")
+	assert.Contains(t, allInv, "nominal -1 negativo")
+	assert.Contains(t, allInv, "min -2 negativo")
+	assert.Contains(t, allInv, `lifetime invalido "0"`)
+	assert.Contains(t, allInv, `lifetime invalido "-10"`)
+	assert.Contains(t, allInv, `restock invalido "-5"`)
+	assert.Contains(t, allInv, "devem ser ambos -1 ou ambos entre 0 e 100")
+	assert.Contains(t, allInv, "quantmin (80) maior que quantmax (20)")
+	assert.Contains(t, allInv, "fora da faixa 0..100")
+	assert.Contains(t, allInv, `cost invalido "150"`)
+	assert.Contains(t, allInv, `cost invalido "-1"`)
+	assert.Contains(t, allInv, `flag count_in_cargo="2" invalida`)
+
+	// Verifica referencias cruzadas em cfglimitsdefinition.xml e cfglimitsdefinitionuser.xml sobre arquivos CE
+	allLim := strings.Join(limMsgs, "\n")
+	assert.Contains(t, allLim, `category "desconhecida"`)
+	assert.Contains(t, allLim, `tag "tag_invalida"`)
+	assert.Contains(t, allLim, `usage "GrupoUserInexistente"`)
+	assert.Contains(t, allLim, `value "Tier99"`)
+	assert.Contains(t, allLim, `usage "FlagInexistente"`)
+}
