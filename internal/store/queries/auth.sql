@@ -74,5 +74,8 @@ UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, sqlc.arg(revoked_at)
 -- name: RevokeUserRefreshTokens :exec
 UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, sqlc.arg(revoked_at)) WHERE user_id = sqlc.arg(user_id);
 
+-- name: RevokeAllRefreshTokens :execrows
+UPDATE refresh_tokens SET revoked_at = sqlc.arg(revoked_at) WHERE revoked_at IS NULL;
+
 -- name: PruneRefreshTokens :exec
 DELETE FROM refresh_tokens WHERE expires_at < ?;

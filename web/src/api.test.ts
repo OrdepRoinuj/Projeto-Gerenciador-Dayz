@@ -1,11 +1,25 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError, setAccessToken } from "./api";
+import {
+  api,
+  ApiError,
+  apiText,
+  getAccessToken,
+  login,
+  logout,
+  refresh,
+  setAccessToken,
+  setUnauthenticatedHandler,
+} from "./api";
 
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setUnauthenticatedHandler(null);
   setAccessToken(null);
+  localStorage.clear();
+  sessionStorage.clear();
 });
 
 describe("cliente da API", () => {
@@ -23,12 +37,17 @@ describe("cliente da API", () => {
     expect(calls.map((c) => c.url)).toEqual(["/v1/instances", "/api/auth/refresh", "/v1/instances"]);
   });
 
-  it("propaga erro e exit code; 403 com TOTP pede MFA", async () => {
+  it("propaga erro e exit code; 403 com TOTP pede MFA sem derrubar a sessao", async () => {
+    setAccessToken("tok-ativo");
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
     vi.stubGlobal("fetch", vi.fn(async () => json(403, { error: "auth: esta acao exige o codigo TOTP (cabecalho X-Ord-OTP)", exit_code: 5 })));
     const err = (await api("/v1/instances/x", { method: "DELETE" }).catch((e: unknown) => e)) as ApiError;
     expect(err).toBeInstanceOf(ApiError);
     expect(err.exitCode).toBe(5);
     expect(err.needsOTP).toBe(true);
+    expect(onUnauth).not.toHaveBeenCalled();
+    expect(getAccessToken()).toBe("tok-ativo");
   });
 
   it("envia o codigo TOTP no cabecalho X-Ord-OTP", async () => {
@@ -37,5 +56,102 @@ describe("cliente da API", () => {
     await api("/v1/auth/keys", { method: "POST", body: { name: "ci" }, otp: "123456" });
     const init = (f.mock.calls[0] as unknown as [string, RequestInit])[1];
     expect((init.headers as Record<string, string>)["X-Ord-OTP"]).toBe("123456");
+  });
+
+  it("em 401 com refresh rejeitado (401) limpa token em memoria e aciona onUnauthenticated", async () => {
+    setAccessToken("expirado");
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/auth/refresh") return json(401, { error: "auth: sessao revogada", exit_code: 5 });
+      return json(401, { error: "auth: nao autenticado", exit_code: 5 });
+    }));
+
+    const err = (await api("/v1/health").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(401);
+    expect(getAccessToken()).toBeNull();
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("em 401 cujo refresh falha por 503 ou rede trata como indisponivel sem disparar onUnauthenticated", async () => {
+    setAccessToken("tok-velho");
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/auth/refresh") return json(503, { error: "service unavailable" });
+      return json(401, { error: "auth: nao autenticado", exit_code: 5 });
+    }));
+
+    const err = (await api("/v1/health").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(503);
+    expect(onUnauth).not.toHaveBeenCalled();
+  });
+
+  it("apiText tambem limpa sessao e aciona onUnauthenticated em 401 sem refresh valido", async () => {
+    setAccessToken("expirado");
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
+    vi.stubGlobal("fetch", vi.fn(async () => json(401, { error: "auth: nao autenticado", exit_code: 5 })));
+
+    const err = (await apiText("/v1/instances/x/logs").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(401);
+    expect(getAccessToken()).toBeNull();
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+  });
+
+  it("login mantem access_token apenas em memoria sem gravar em localStorage/sessionStorage", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json(200, {
+      access_token: "jwt-memoria",
+      expires_at: "2026-12-02T20:00:00Z",
+      user_id: "u1",
+      username: "dono",
+    })));
+
+    await login("dono", "segredo-super-forte");
+    expect(getAccessToken()).toBe("jwt-memoria");
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("logout limpa token em memoria, chama /api/auth/logout e impede refresh em voo de restaurar token", async () => {
+    setAccessToken("ativo");
+    let resolveRefresh!: (r: Response) => void;
+    const refreshPending = new Promise<Response>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      calls.push(url);
+      if (url === "/api/auth/refresh") return refreshPending;
+      if (url === "/api/auth/logout") return new Response(null, { status: 204 });
+      return json(200, {});
+    }));
+
+    const inflight = refresh();
+    await logout();
+    resolveRefresh(json(200, { access_token: "zumbi" }));
+    const ok = await inflight;
+
+    expect(ok).toBe(false);
+    expect(getAccessToken()).toBeNull();
+    expect(calls).toContain("/api/auth/logout");
+  });
+
+  it("refresh com notifyOnAuthFailure aciona onUnauthenticated em 401 e preserva sessao em falha de rede", async () => {
+    const onUnauth = vi.fn();
+    setUnauthenticatedHandler(onUnauth);
+
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Failed to fetch"))));
+    expect(await refresh({ notifyOnAuthFailure: true })).toBe(false);
+    expect(onUnauth).not.toHaveBeenCalled();
+
+    vi.stubGlobal("fetch", vi.fn(async () => json(401, { error: "auth: sessao encerrada", exit_code: 5 })));
+    expect(await refresh({ notifyOnAuthFailure: true })).toBe(false);
+    expect(onUnauth).toHaveBeenCalledTimes(1);
   });
 });

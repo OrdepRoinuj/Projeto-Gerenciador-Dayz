@@ -72,3 +72,37 @@ func TestRecordValidates(t *testing.T) {
 	st := openStore(t)
 	require.Error(t, audit.New(st).Record(context.Background(), audit.Entry{Action: "x"}))
 }
+
+func TestScrubsSessionSecrets(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	l := audit.New(st)
+
+	require.NoError(t, l.Record(ctx, audit.Entry{
+		ActorType: audit.ActorSystem,
+		ActorID:   "ordd",
+		Action:    "auth.sessions_revoked_on_boot",
+		Result:    audit.ResultSuccess,
+		Metadata: map[string]any{
+			"revoked_count": 3,
+			"reason":        "daemon_boot",
+			"refresh_token": "rt-secret-val",
+			"access_token":  "at-secret-val",
+			"cookie":        "ord_refresh=rt-secret-val",
+			"authorization": "Bearer eyJ.secret.jwt",
+			"jwt":           "eyJ.secret.jwt",
+			"bearer":        "eyJ.secret.jwt",
+			"totp_secret":   "JBSWY3DPEHPK3PXP",
+			"password_hash": "$argon2id$secret",
+		},
+	}))
+
+	n, err := audit.Verify(ctx, st)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	rows, err := st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, `{"reason":"daemon_boot","revoked_count":3}`, rows[0].MetadataJson)
+}

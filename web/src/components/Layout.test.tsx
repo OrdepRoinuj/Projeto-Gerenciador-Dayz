@@ -9,19 +9,27 @@ function jsonResp(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
 }
 
-function renderLayout(me: {
-  id: string;
-  name: string;
-  global_role: string;
-  max_role: string;
-  instance_roles?: Record<string, string>;
-}, healthHandler: () => Promise<Response>) {
+function renderLayout(
+  me: {
+    id: string;
+    name: string;
+    global_role: string;
+    max_role: string;
+    instance_roles?: Record<string, string>;
+  },
+  healthHandler: () => Promise<Response>,
+  refreshHandler?: (call: number) => Promise<Response>,
+) {
+  let refreshCalls = 0;
   vi.stubGlobal("WebSocket", class {
     send() {}
     close() {}
   });
   vi.stubGlobal("fetch", (url: string) => {
-    if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+    if (url.includes("/api/auth/refresh")) {
+      refreshCalls += 1;
+      return refreshHandler ? refreshHandler(refreshCalls) : jsonResp({ access_token: "tok", expires_in: 900 });
+    }
     if (url.includes("/api/auth/me")) {
       return jsonResp({
         kind: "user",
@@ -78,6 +86,19 @@ describe("Layout (tratamento de status de /v1/health)", () => {
     expect(screen.queryByText("ordd · sem resposta")).toBeNull();
   });
 
+  it("nao exibe banner de daemon sem resposta quando /v1/health retorna 401 (sessao expirada)", async () => {
+    renderLayout(
+      { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
+      () => jsonResp({ error: "auth: nao autenticado", exit_code: 5 }, 401),
+      (call) => (call === 1 ? jsonResp({ access_token: "tok", expires_in: 900 }) : jsonResp({ error: "auth: sessao expirada", exit_code: 5 }, 401)),
+    );
+
+    expect(await screen.findByText("ordd · acesso restrito")).toBeTruthy();
+    expect(screen.getByText("Sessão expirada")).toBeTruthy();
+    expect(screen.queryByText("ToxicLoopZDaemon sem resposta")).toBeNull();
+    expect(screen.queryByText("ordd · sem resposta")).toBeNull();
+  });
+
   it("exibe banner de daemon sem resposta quando /v1/health retorna 503", async () => {
     renderLayout(
       { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
@@ -93,6 +114,17 @@ describe("Layout (tratamento de status de /v1/health)", () => {
     renderLayout(
       { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
       () => Promise.reject(new TypeError("Failed to fetch")),
+    );
+
+    expect(await screen.findByText("ToxicLoopZDaemon sem resposta")).toBeTruthy();
+    expect(screen.getByText("ordd · sem resposta")).toBeTruthy();
+    expect(screen.queryByText("Acesso restrito")).toBeNull();
+  });
+
+  it("exibe banner de daemon sem resposta quando /v1/health sofre timeout (AbortError)", async () => {
+    renderLayout(
+      { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
+      () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
     );
 
     expect(await screen.findByText("ToxicLoopZDaemon sem resposta")).toBeTruthy();

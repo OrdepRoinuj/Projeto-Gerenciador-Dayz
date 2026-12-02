@@ -238,6 +238,11 @@ input:focus { border-color: var(--red); outline: none; }
 .primary:disabled { opacity: 0.6; cursor: progress; }
 .form-error { color: var(--bad); margin: 0; font-size: 13px; padding: 0 20px 12px; }
 .login-card .form-error { padding: 0; }
+.login-notice {
+  margin: 0; padding: 10px 12px; border-radius: 8px;
+  border: 1px solid rgba(242, 169, 59, 0.45); background: rgba(242, 169, 59, 0.08);
+  color: var(--warn); font-size: 13px; text-align: left;
+}
 
 /* ---------- responsivo (spec §12.4) ---------- */
 @media (max-width: 1100px) {
@@ -271,6 +276,8 @@ input:focus { border-color: var(--red); outline: none; }
   .content { padding: 20px 16px 40px; }
   .stats { grid-template-columns: 1fr; }
   .page-head h1 { font-size: 26px; }
+  .login-page { padding: 16px; }
+  .login-card { padding: 24px 20px; }
 }
 /* ---------- fatia 3: tabelas, abas, dialogos ---------- */
 .head-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
