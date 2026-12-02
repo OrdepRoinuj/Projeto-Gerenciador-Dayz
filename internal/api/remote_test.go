@@ -127,9 +127,11 @@ func TestRemoteLoginCookieAndRefresh(t *testing.T) {
 
 	tok, cookie := h.login("dono", ownerPW)
 	assert.True(t, cookie.HttpOnly)
-	assert.True(t, cookie.Secure)
+	assert.False(t, cookie.Secure, "HTTP local direto nao marca Secure")
 	assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
 	assert.Equal(t, "/api/auth", cookie.Path)
+	assert.Zero(t, cookie.MaxAge, "cookie de sessao sem Max-Age persistente")
+	assert.True(t, cookie.Expires.IsZero(), "cookie de sessao sem Expires persistente")
 
 	resp, body := h.do("GET", "/v1/instances", tok, nil, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
@@ -428,4 +430,178 @@ func TestRemoteContentDraft(t *testing.T) {
 
 	resp, _ = h.do("DELETE", "/v1/instances/chernarus_1/content", owner, nil, nil)
 	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+}
+
+func assertSessionCookieHeader(t *testing.T, resp *http.Response, wantSecure bool) *http.Cookie {
+	t.Helper()
+	var found *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == api.RefreshCookie {
+			found = c
+			break
+		}
+	}
+	require.NotNil(t, found, "cookie de sessao %s ausente", api.RefreshCookie)
+	assert.NotEmpty(t, found.Value)
+	assert.True(t, found.HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, found.SameSite)
+	assert.Equal(t, "/api/auth", found.Path)
+	assert.Equal(t, wantSecure, found.Secure)
+	assert.LessOrEqual(t, found.MaxAge, 0, "nao deve definir Max-Age > 0")
+	assert.Zero(t, found.MaxAge, "cookie ativo nao deve definir Max-Age")
+	assert.True(t, found.Expires.IsZero(), "cookie ativo nao deve definir Expires persistente")
+
+	raw := strings.ToLower(strings.Join(resp.Header.Values("Set-Cookie"), "\n"))
+	assert.NotContains(t, raw, "max-age=", "Set-Cookie ativo nao deve emitir Max-Age")
+	assert.NotContains(t, raw, "expires=", "Set-Cookie ativo nao deve emitir Expires")
+	return found
+}
+
+func assertClearedCookieHeader(t *testing.T, resp *http.Response, wantSecure bool) {
+	t.Helper()
+	var found *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == api.RefreshCookie {
+			found = c
+			break
+		}
+	}
+	require.NotNil(t, found, "cookie de limpeza %s ausente", api.RefreshCookie)
+	assert.Empty(t, found.Value)
+	assert.True(t, found.HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, found.SameSite)
+	assert.Equal(t, "/api/auth", found.Path)
+	assert.Equal(t, wantSecure, found.Secure)
+	assert.Less(t, found.MaxAge, 0, "limpeza do cookie deve expirar imediatamente (Max-Age=0)")
+}
+
+func TestSessionCookieAttributesAndLogout(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	key, err := secrets.GenerateKey()
+	require.NoError(t, err)
+	box, err := secrets.NewBox(key)
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	svc := &auth.Service{
+		Store: st, Box: box, Secret: []byte("0123456789abcdef0123456789abcdef"),
+		AccessTTL: 15 * time.Minute, RefreshTTL: 168 * time.Hour,
+		Now: func() time.Time { return now },
+	}
+	_, _, err = svc.InitOwner(ctx, "dono", ownerPW)
+	require.NoError(t, err)
+	srv := &api.Server{Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	handler := srv.RemoteHandler()
+
+	// 1. HTTPS direto (TLS): Secure=true, HttpOnly=true, SameSite=Strict, sem Max-Age/Expires persistente.
+	tlsSrv := httptest.NewTLSServer(handler)
+	t.Cleanup(tlsSrv.Close)
+	tlsClient := tlsSrv.Client()
+
+	post := func(client *http.Client, target string, body any, hdr map[string]string) *http.Response {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			require.NoError(t, err)
+			rd = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(http.MethodPost, target, rd)
+		require.NoError(t, err)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	resp := post(tlsClient, tlsSrv.URL+"/api/auth/login", api.LoginRequest{Username: "dono", Password: ownerPW}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	cTLS := assertSessionCookieHeader(t, resp, true)
+
+	// Refresh em TLS mantem o cookie como session cookie com Secure=true.
+	resp = post(tlsClient, tlsSrv.URL+"/api/auth/refresh", nil, map[string]string{"Cookie": api.RefreshCookie + "=" + cTLS.Value})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	cTLS2 := assertSessionCookieHeader(t, resp, true)
+
+	// Logout de origem nao permitida e recusado e nao revoga o token.
+	resp = post(tlsClient, tlsSrv.URL+"/api/auth/logout", nil, map[string]string{
+		"Cookie": api.RefreshCookie + "=" + cTLS2.Value,
+		"Origin": "https://malicioso.example",
+	})
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	// Logout valido limpa o cookie (Secure=true) e revoga o token no servidor.
+	resp = post(tlsClient, tlsSrv.URL+"/api/auth/logout", nil, map[string]string{
+		"Cookie": api.RefreshCookie + "=" + cTLS2.Value,
+	})
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assertClearedCookieHeader(t, resp, true)
+
+	// Tentar renovar apos logout falha com 401 e limpa o cookie.
+	resp = post(tlsClient, tlsSrv.URL+"/api/auth/refresh", nil, map[string]string{
+		"Cookie": api.RefreshCookie + "=" + cTLS2.Value,
+	})
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assertClearedCookieHeader(t, resp, true)
+
+	// 2. Proxy local confiavel (loopback + X-Forwarded-Proto: https) marca Secure=true.
+	httpSrv := httptest.NewServer(handler)
+	t.Cleanup(httpSrv.Close)
+
+	resp = post(httpSrv.Client(), httpSrv.URL+"/api/auth/login", api.LoginRequest{Username: "dono", Password: ownerPW}, map[string]string{
+		"X-Forwarded-Proto": "https",
+	})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	cProxy := assertSessionCookieHeader(t, resp, true)
+
+	// X-Forwarded-Proto terminado em http (spoof + proxy acrescentando http) nao marca Secure.
+	resp = post(httpSrv.Client(), httpSrv.URL+"/api/auth/login", api.LoginRequest{Username: "dono", Password: ownerPW}, map[string]string{
+		"X-Forwarded-Proto": "https, http",
+	})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = assertSessionCookieHeader(t, resp, false)
+
+	// 3. Peer nao-loopback tentando forjar X-Forwarded-Proto: https sem TLS nao marca Secure.
+	loginBody, err := json.Marshal(api.LoginRequest{Username: "dono", Password: ownerPW})
+	require.NoError(t, err)
+	spoofReq := httptest.NewRequest(http.MethodPost, "http://panel.local/api/auth/login", bytes.NewReader(loginBody))
+	spoofReq.RemoteAddr = "192.0.2.50:44321"
+	spoofReq.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, spoofReq)
+	require.Equal(t, http.StatusOK, rec.Code)
+	_ = assertSessionCookieHeader(t, rec.Result(), false)
+
+	// 4. Revogacao global no boot (store.RevokeActiveRefreshTokens) invalida o refresh cookie com 401.
+	revoked, err := st.RevokeActiveRefreshTokens(ctx, now.Add(time.Minute))
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, revoked, int64(3))
+
+	resp = post(httpSrv.Client(), httpSrv.URL+"/api/auth/refresh", nil, map[string]string{
+		"Cookie":            api.RefreshCookie + "=" + cProxy.Value,
+		"X-Forwarded-Proto": "https",
+	})
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assertClearedCookieHeader(t, resp, true)
+
+	// Cadeia de auditoria segue integra e sem vazamento de tokens.
+	nAudit, err := audit.Verify(ctx, st)
+	require.NoError(t, err)
+	assert.Greater(t, nAudit, 0)
+	rows, err := st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	for _, r := range rows {
+		assert.NotContains(t, r.MetadataJson, cTLS.Value)
+		assert.NotContains(t, r.MetadataJson, cTLS2.Value)
+		assert.NotContains(t, r.MetadataJson, cProxy.Value)
+		assert.NotContains(t, r.MetadataJson, ownerPW)
+	}
 }

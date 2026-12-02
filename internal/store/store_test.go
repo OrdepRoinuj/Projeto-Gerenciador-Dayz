@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -198,4 +199,71 @@ func TestPathWithHashAndPercent(t *testing.T) {
 	var v string
 	require.NoError(t, s.Read.QueryRow(`SELECT v FROM marca`).Scan(&v))
 	assert.Equal(t, a, v, "cada caminho e um banco proprio")
+}
+
+func TestRevokeActiveRefreshTokens(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+	insertInstance(t, s, "chernarus_1", 0)
+	_, err := s.Write.ExecContext(ctx, `UPDATE instances SET status = 'running', desired_state = 'running', pid = 99999 WHERE id = 'chernarus_1'`)
+	require.NoError(t, err)
+
+	require.NoError(t, s.W.InsertUser(ctx, dbq.InsertUserParams{
+		ID: "u1", Username: "dono", PasswordHash: "hash1", CreatedAt: 1,
+	}))
+	require.NoError(t, s.W.InsertUser(ctx, dbq.InsertUserParams{
+		ID: "u2", Username: "admin", PasswordHash: "hash2", CreatedAt: 1,
+	}))
+	require.NoError(t, s.W.InsertAPIKey(ctx, dbq.InsertAPIKeyParams{
+		ID: "k1", Name: "ci", KeyPrefix: "abcdef123456", KeyHash: "keyhash", Role: "viewer", CreatedBy: "u1", CreatedAt: 1,
+	}))
+
+	// Dois refresh tokens ativos (usuarios diferentes) e um ja revogado.
+	require.NoError(t, s.W.InsertRefreshToken(ctx, dbq.InsertRefreshTokenParams{
+		ID: "rt1", FamilyID: "fam1", UserID: "u1", TokenHash: "h1", CreatedAt: 100, ExpiresAt: 9999999999999,
+	}))
+	require.NoError(t, s.W.InsertRefreshToken(ctx, dbq.InsertRefreshTokenParams{
+		ID: "rt2", FamilyID: "fam2", UserID: "u2", TokenHash: "h2", CreatedAt: 100, ExpiresAt: 9999999999999,
+	}))
+	require.NoError(t, s.W.InsertRefreshToken(ctx, dbq.InsertRefreshTokenParams{
+		ID: "rt_old", FamilyID: "fam_old", UserID: "u1", TokenHash: "h3", CreatedAt: 50, ExpiresAt: 9999999999999,
+	}))
+	oldRevokedAt := int64(1000)
+	require.NoError(t, s.W.RevokeRefreshFamily(ctx, dbq.RevokeRefreshFamilyParams{RevokedAt: &oldRevokedAt, FamilyID: "fam_old"}))
+
+	bootAt := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	n, err := s.RevokeActiveRefreshTokens(ctx, bootAt)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, n, "apenas os refresh tokens ativos sao revogados")
+
+	rt1, err := s.R.GetRefreshByHash(ctx, "h1")
+	require.NoError(t, err)
+	require.NotNil(t, rt1.RevokedAt)
+	assert.Equal(t, bootAt.UnixMilli(), *rt1.RevokedAt)
+
+	rt2, err := s.R.GetRefreshByHash(ctx, "h2")
+	require.NoError(t, err)
+	require.NotNil(t, rt2.RevokedAt)
+	assert.Equal(t, bootAt.UnixMilli(), *rt2.RevokedAt)
+
+	rtOld, err := s.R.GetRefreshByHash(ctx, "h3")
+	require.NoError(t, err)
+	require.NotNil(t, rtOld.RevokedAt)
+	assert.Equal(t, oldRevokedAt, *rtOld.RevokedAt, "timestamp anterior de revogacao preservado")
+
+	// Idempotente em nova chamada.
+	n2, err := s.RevokeActiveRefreshTokens(ctx, bootAt.Add(time.Minute))
+	require.NoError(t, err)
+	assert.Zero(t, n2)
+
+	// Instancias em execucao e API keys permanecem intactas.
+	inst, err := s.R.GetInstance(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Equal(t, "running", inst.Status)
+	require.NotNil(t, inst.Pid)
+	assert.EqualValues(t, 99999, *inst.Pid)
+
+	k, err := s.R.GetAPIKeyByPrefix(ctx, "abcdef123456")
+	require.NoError(t, err)
+	assert.Nil(t, k.RevokedAt, "API key nao e revogada no boot")
 }

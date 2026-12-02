@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,17 +47,18 @@ import (
 
 // daemon junta o que o ordd run monta, para o modo console e o modo servico usarem o mesmo codigo.
 type daemon struct {
-	cfg  *config.Config
-	log  *slog.Logger
-	st   *store.Store
-	sup  *supervisor.Supervisor
-	q    *jobs.Queue
-	prov *provision.Provisioner
-	mods *mods.Manager
-	upd  *updates.Service
-	bk   *backup.Service
-	set  *settings.Service
-	auth *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
+	cfg       *config.Config
+	log       *slog.Logger
+	st        *store.Store
+	sup       *supervisor.Supervisor
+	q         *jobs.Queue
+	prov      *provision.Provisioner
+	mods      *mods.Manager
+	upd       *updates.Service
+	bk        *backup.Service
+	set       *settings.Service
+	aud       *audit.Logger
+	auth      *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
 	al        *alerts.Service
 	cs        *content.Service
 	pipe      string
@@ -169,13 +173,18 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Log: log}
-	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, pipe: pipe, al: al, cs: cs}
+	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
 	cs.EnableGameplay = func(ctx context.Context, id, by string) error {
 		_, err := d.set.Set(ctx, id, []string{"extra.enableCfgGameplayFile=1"}, "conteudo: cfggameplay.json publicado", by)
 		return err
 	}
 	if cfg.JWTSecret != "" {
-		d.auth = newAuth(cfg, st, box)
+		authSvc, err := newDaemonAuth(cfg, st, box)
+		if err != nil {
+			_ = st.Close()
+			return fail(cli.ExitConfig, err)
+		}
+		d.auth = authSvc
 	}
 	return d, closeLog, nil
 }
@@ -195,6 +204,12 @@ func (d *daemon) body(ctx context.Context) error {
 		return err
 	}
 	defer d.sup.Close()
+
+	// CR-004: invalida sessoes e refresh tokens persistidos de execucoes anteriores do daemon
+	// antes de abrir os listeners da API, sem tocar em instancias DayZServer_x64.exe.
+	if err := d.invalidateSessionsOnBoot(ctx); err != nil {
+		return err
+	}
 
 	var maintPaused atomic.Bool
 	qctx, stopQueue := context.WithCancel(ctx)
@@ -243,7 +258,7 @@ func (d *daemon) body(ctx context.Context) error {
 	if err != nil {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
-	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Updates: d.upd, Backups: d.bk, Settings: d.set, Audit: audit.New(d.st),
+	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Updates: d.upd, Backups: d.bk, Settings: d.set, Audit: d.aud,
 		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, Log: d.log, Version: version}
 
 	httpBind := ""
@@ -488,6 +503,56 @@ func logRestartSelfFailure(cmd *cobra.Command, load loader, waitPID int, runErr 
 		log = slog.New(slog.NewJSONHandler(lj, nil))
 	}
 	log.Error("helper restart-self falhou", "component", "servicecontrol", "wait_pid", waitPID, "err", runErr)
+}
+
+// invalidateSessionsOnBoot revoga todos os refresh tokens ativos de execucoes anteriores
+// em ord.db antes de aceitar requisicoes externas, sem afetar instancias DayZServer_x64.exe.
+func (d *daemon) invalidateSessionsOnBoot(ctx context.Context) error {
+	n, err := d.st.RevokeActiveRefreshTokens(ctx, time.Now())
+	if err != nil {
+		return fmt.Errorf("invalidando sessoes anteriores no boot: %w", err)
+	}
+	if n == 0 {
+		return nil
+	}
+	d.log.Info("sessoes anteriores invalidadas no boot", "revoked_count", n)
+	if d.aud != nil {
+		if err := d.aud.Record(ctx, audit.Entry{
+			ActorType: audit.ActorSystem,
+			ActorID:   "ordd",
+			ActorIP:   "local",
+			Action:    "auth.sessions_revoked_on_boot",
+			Result:    audit.ResultSuccess,
+			Metadata:  map[string]any{"revoked_count": n, "reason": "daemon_boot"},
+		}); err != nil {
+			d.log.Error("falha ao auditar invalidacao de sessoes no boot", "err", err)
+		}
+	}
+	return nil
+}
+
+// newBootJWTSecret deriva uma chave HS256 efemera por boot a partir de ORD_JWT_SECRET e de
+// entropia fresca, garantindo que JWTs de execucoes anteriores do daemon falhem com 401
+// sem invalidar API keys persistidas em ord.db.
+func newBootJWTSecret(baseSecret string) ([]byte, error) {
+	if len(baseSecret) < 32 {
+		return nil, errors.New("ORD_JWT_SECRET precisa ter pelo menos 32 bytes")
+	}
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, fmt.Errorf("gerando entropia de sessao no boot: %w", err)
+	}
+	mac := hmac.New(sha256.New, []byte(baseSecret))
+	mac.Write(nonce[:])
+	return mac.Sum(nil), nil
+}
+
+func newDaemonAuth(cfg *config.Config, st *store.Store, box *secrets.Box) (*auth.Service, error) {
+	secret, err := newBootJWTSecret(cfg.JWTSecret)
+	if err != nil {
+		return nil, err
+	}
+	return &auth.Service{Store: st, Box: box, Secret: secret, AccessTTL: cfg.JWTAccessTTL, RefreshTTL: cfg.JWTRefreshTTL}, nil
 }
 
 func newAuth(cfg *config.Config, st *store.Store, box *secrets.Box) *auth.Service {

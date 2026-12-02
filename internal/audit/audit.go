@@ -51,7 +51,7 @@ type Entry struct {
 }
 
 // sensitive sao trechos de chave que nunca entram em metadata_json.
-var sensitive = []string{"password", "passwd", "secret", "token", "key", "otp", "guard"}
+var sensitive = []string{"password", "passwd", "secret", "token", "key", "otp", "guard", "cookie", "authorization", "jwt", "bearer"}
 
 // Logger grava eventos. E seguro para uso concorrente (a escrita passa pelo pool de conexao unica).
 type Logger struct {

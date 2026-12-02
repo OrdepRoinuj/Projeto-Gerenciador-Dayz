@@ -120,6 +120,20 @@ func (s *Store) Close() error {
 	return errors.Join(s.Write.Close(), s.Read.Close())
 }
 
+// RevokeActiveRefreshTokens revoga todos os refresh tokens ainda ativos (revoked_at IS NULL)
+// em ord.db e devolve quantas sessoes foram invalidadas.
+func (s *Store) RevokeActiveRefreshTokens(ctx context.Context, at time.Time) (int64, error) {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	ms := at.UnixMilli()
+	n, err := s.W.RevokeAllRefreshTokens(ctx, &ms)
+	if err != nil {
+		return 0, fmt.Errorf("store: revogando refresh tokens ativos: %w", err)
+	}
+	return n, nil
+}
+
 // InTx executa fn numa transacao do pool de escrita (BEGIN IMMEDIATE).
 // Faz rollback se fn retornar erro ou entrar em panico.
 func (s *Store) InTx(ctx context.Context, fn func(q *dbq.Queries) error) (err error) {

@@ -15,7 +15,8 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 )
 
-// RefreshCookie guarda o refresh token (HttpOnly, Secure, SameSite=Strict, Path=/api/auth).
+// RefreshCookie guarda o refresh token como cookie de sessao (HttpOnly, SameSite=Strict,
+// Path=/api/auth, Secure em HTTPS, sem Max-Age/Expires persistente).
 const RefreshCookie = "ord_refresh"
 
 // RemoteHandler e a API HTTP [F2]: /api/auth/* (sessao) e /v1/* com autenticacao e RBAC.
@@ -36,6 +37,38 @@ func (s *Server) RemoteHandler() http.Handler {
 	return s.secure(root)
 }
 
+// isLoopbackPeer informa se a conexao TCP veio do proprio host (proxy/tunel local confiavel).
+func isLoopbackPeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isHTTPS informa se a requisicao chegou por HTTPS (TLS direto ou atras de proxy/tunel local
+// confiavel anunciando X-Forwarded-Proto: https).
+func isHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !isLoopbackPeer(r) {
+		return false
+	}
+	if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+		parts := strings.Split(xfp, ",")
+		return strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "https")
+	}
+	return false
+}
+
 // clientIP usa o endereco da conexao. Atras de um proxy/tunel local (conexao de loopback) usa
 // CF-Connecting-IP ou o ultimo X-Forwarded-For, que o proxy acrescenta.
 func clientIP(r *http.Request) string {
@@ -43,7 +76,7 @@ func clientIP(r *http.Request) string {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	if isLoopbackPeer(r) {
 		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
 			return cf
 		}
@@ -141,12 +174,19 @@ type LoginRequest struct {
 	Password string `json:"password"`
 }
 
-func (s *Server) setRefreshCookie(w http.ResponseWriter, value string, until time.Time) {
-	c := &http.Cookie{Name: RefreshCookie, Value: value, Path: "/api/auth", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode}
+func (s *Server) setRefreshCookie(w http.ResponseWriter, r *http.Request, value string) {
+	//nolint:gosec // G124: Secure segue isHTTPS(r) (TLS direto ou X-Forwarded-Proto: https de proxy local confiavel)
+	c := &http.Cookie{
+		Name:     RefreshCookie,
+		Value:    value,
+		Path:     "/api/auth",
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+	}
 	if value == "" {
 		c.MaxAge = -1
-	} else {
-		c.Expires = until
+		c.Expires = time.Unix(0, 0).UTC()
 	}
 	http.SetCookie(w, c)
 }
@@ -170,7 +210,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.record(r, "", "auth.login", nil, nil)
-	s.setRefreshCookie(w, sess.RefreshToken, sess.RefreshUntil)
+	s.setRefreshCookie(w, r, sess.RefreshToken)
 	writeJSON(w, http.StatusOK, sess)
 }
 
@@ -186,11 +226,11 @@ func (s *Server) refreshSession(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.Auth.Refresh(r.Context(), token)
 	if err != nil {
-		s.setRefreshCookie(w, "", time.Time{})
+		s.setRefreshCookie(w, r, "")
 		writeErr(w, err)
 		return
 	}
-	s.setRefreshCookie(w, sess.RefreshToken, sess.RefreshUntil)
+	s.setRefreshCookie(w, r, sess.RefreshToken)
 	writeJSON(w, http.StatusOK, sess)
 }
 
@@ -199,10 +239,14 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, cli.Codef(cli.ExitAuth, "origem nao permitida"))
 		return
 	}
-	if c, err := r.Cookie(RefreshCookie); err == nil {
-		_ = s.Auth.Logout(r.Context(), c.Value)
+	if c, err := r.Cookie(RefreshCookie); err == nil && c.Value != "" {
+		if err := s.Auth.Logout(r.Context(), c.Value); err != nil {
+			s.setRefreshCookie(w, r, "")
+			writeErr(w, err)
+			return
+		}
 	}
-	s.setRefreshCookie(w, "", time.Time{})
+	s.setRefreshCookie(w, r, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -252,7 +296,7 @@ func (s *Server) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	s.setRefreshCookie(w, "", time.Time{})
+	s.setRefreshCookie(w, r, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 
