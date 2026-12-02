@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
@@ -30,6 +32,9 @@ type ContentControl interface {
 	SaveEconomyCoreCE(ctx context.Context, id string, req content.EconomyCoreCERequest, by string) (content.EconomyCoreMutationResult, error)
 	SaveRootClass(ctx context.Context, id string, req content.RootClassRequest, by string) (content.EconomyCoreMutationResult, error)
 	SplitTypes(ctx context.Context, id string, req content.SplitTypesRequest, by string) (content.SplitTypesResult, error)
+	ListMissionConfigs(ctx context.Context, id string) (content.MissionConfigsList, error)
+	ReadMissionConfig(ctx context.Context, id, relPath string) (content.MissionConfigFile, error)
+	SaveMissionConfig(ctx context.Context, id string, req content.SaveMissionConfigRequest, by string) (content.SaveMissionConfigResult, error)
 	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
@@ -131,6 +136,9 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/ce", s.contentEconomyCoreCE)
 	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/rootclasses", s.contentEconomyCoreRootClass)
 	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/split", s.contentEconomyCoreSplit)
+	mux.HandleFunc("GET /v1/instances/{id}/content/configs", s.contentConfigsList)
+	mux.HandleFunc("GET /v1/instances/{id}/content/configs/file", s.contentConfigRead)
+	mux.HandleFunc("PUT /v1/instances/{id}/content/configs/file", s.contentConfigSave)
 	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
@@ -553,6 +561,85 @@ func (s *Server) contentEconomyCoreSplit(w http.ResponseWriter, r *http.Request)
 	})
 	if err != nil {
 		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ConfigBlockedResponse e a resposta JSON 409 quando um arquivo possui editor estruturado proprio (T-50).
+type ConfigBlockedResponse struct {
+	Error        string `json:"error"`
+	ExitCode     int    `json:"exit_code"`
+	Blocked      bool   `json:"blocked"`
+	Path         string `json:"path"`
+	Editor       string `json:"editor"`
+	EditorLabel  string `json:"editor_label"`
+	RedirectPath string `json:"redirect_path"`
+}
+
+func writeConfigErr(w http.ResponseWriter, id string, err error) {
+	var blocked *content.ConfigBlockedError
+	if errors.As(err, &blocked) {
+		redir := strings.ReplaceAll(blocked.RedirectPath, ":slug", id)
+		writeJSON(w, http.StatusConflict, ConfigBlockedResponse{
+			Error:        blocked.Error(),
+			ExitCode:     cli.ExitConflict,
+			Blocked:      true,
+			Path:         blocked.Path,
+			Editor:       blocked.Editor,
+			EditorLabel:  blocked.EditorLabel,
+			RedirectPath: redir,
+		})
+		return
+	}
+	writeErr(w, err)
+}
+
+func (s *Server) contentConfigsList(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.ListMissionConfigs(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentConfigRead(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	id := r.PathValue("id")
+	v, err := s.Content.ReadMissionConfig(r.Context(), id, r.URL.Query().Get("path"))
+	if err != nil {
+		writeConfigErr(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentConfigSave(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	limit := int64(50) << 20
+	if s.ContentMaxMB > 0 {
+		limit = int64(s.ContentMaxMB) << 20
+	}
+	var req content.SaveMissionConfigRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*limit+4096)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveMissionConfig(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.config_save", err, map[string]any{
+		"path": req.Path, "format": res.Format, "size": len(req.Content),
+	})
+	if err != nil {
+		writeConfigErr(w, id, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

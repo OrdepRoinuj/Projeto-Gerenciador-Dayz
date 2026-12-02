@@ -772,3 +772,77 @@ input.invalid { border-color: var(--red); }
     grid-template-columns: 1fr;
   }
 }
+
+/* F3.2: Configs da Missao (/content/:slug/configs) e Preview XML do Clima */
+.configs-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.configs-file-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.configs-file-btn:hover {
+  border-color: var(--red-line);
+}
+.configs-file-btn.active {
+  background: var(--red-soft);
+  border-color: var(--red);
+}
+.configs-editor .code-area {
+  min-height: 440px;
+}
+.weather-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.85fr);
+  gap: 16px;
+  align-items: start;
+}
+.weather-desc {
+  margin: -8px 0 0;
+}
+.weather-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.weather-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.weather-preview-card {
+  position: sticky;
+  top: 16px;
+}
+.weather-preview {
+  max-height: 70vh;
+  font-size: 12px;
+}
+@media (max-width: 1100px) {
+  .weather-layout {
+    grid-template-columns: 1fr;
+  }
+  .weather-preview-card {
+    position: static;
+  }
+}
+@media (max-width: 767px) {
+  .configs-layout {
+    grid-template-columns: 1fr;
+  }
+}

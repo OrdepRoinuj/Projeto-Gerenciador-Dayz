@@ -4,10 +4,12 @@
 export class ApiError extends Error {
   status: number;
   exitCode: number;
-  constructor(status: number, message: string, exitCode: number) {
+  body?: Record<string, unknown>;
+  constructor(status: number, message: string, exitCode: number, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.exitCode = exitCode;
+    this.body = body;
   }
   /** A acao pede o codigo TOTP (cabecalho X-Ord-OTP). */
   get needsOTP(): boolean {
@@ -180,14 +182,16 @@ export function getAccessToken(): string | null {
 async function parseError(resp: Response): Promise<ApiError> {
   let message = resp.statusText;
   let exitCode = 1;
+  let parsed: Record<string, unknown> | undefined;
   try {
-    const body = await resp.json();
-    if (body?.error) message = body.error;
+    const body = (await resp.json()) as Record<string, unknown>;
+    parsed = body;
+    if (typeof body?.error === "string") message = body.error;
     if (typeof body?.exit_code === "number") exitCode = body.exit_code;
   } catch {
     /* corpo sem JSON */
   }
-  return new ApiError(resp.status, message, exitCode);
+  return new ApiError(resp.status, message, exitCode, parsed);
 }
 
 /** Troca o refresh token (cookie) por um access token novo. Chamadas simultaneas compartilham a troca. */
@@ -705,6 +709,62 @@ export function saveRootClass(slug: string, req: RootClassRequest): Promise<Econ
 
 export function splitTypes(slug: string, req: SplitTypesRequest): Promise<SplitTypesResult> {
   return api<SplitTypesResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/split`, { method: "POST", body: req });
+}
+
+export interface MissionConfigEntry {
+  path: string;
+  display_name: string;
+  format: "json" | "xml";
+  in_draft: boolean;
+  size_bytes: number;
+}
+
+export interface BlockedConfigRule {
+  path: string;
+  editor: string;
+  editor_label: string;
+  redirect_path: string;
+}
+
+export interface MissionConfigsList {
+  draft_rev: number;
+  files: MissionConfigEntry[];
+  blocked: BlockedConfigRule[];
+}
+
+export interface MissionConfigFile {
+  path: string;
+  display_name: string;
+  format: "json" | "xml";
+  exists: boolean;
+  in_draft: boolean;
+  draft_rev: number;
+  content: string;
+}
+
+export interface SaveMissionConfigRequest {
+  path: string;
+  content: string;
+  draft_rev: number;
+}
+
+export interface SaveMissionConfigResult {
+  path: string;
+  format: "json" | "xml";
+  draft_rev: number;
+}
+
+export function listMissionConfigs(slug: string): Promise<MissionConfigsList> {
+  return api<MissionConfigsList>(`/v1/instances/${encodeURIComponent(slug)}/content/configs`);
+}
+
+export function readMissionConfig(slug: string, path: string): Promise<MissionConfigFile> {
+  const qs = new URLSearchParams({ path }).toString();
+  return api<MissionConfigFile>(`/v1/instances/${encodeURIComponent(slug)}/content/configs/file?${qs}`);
+}
+
+export function saveMissionConfig(slug: string, req: SaveMissionConfigRequest): Promise<SaveMissionConfigResult> {
+  return api<SaveMissionConfigResult>(`/v1/instances/${encodeURIComponent(slug)}/content/configs/file`, { method: "PUT", body: req });
 }
 
 export interface DepotVersion {

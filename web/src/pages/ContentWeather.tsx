@@ -1,18 +1,101 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useParams } from "react-router";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { kid, kids, useXmlFile, type TreeNode, type XMLOp } from "../xml";
 import { FileHead } from "../components/FileHead";
 
-const channels: Array<{ id: string; label: string }> = [
-  { id: "overcast", label: "Nuvens" },
-  { id: "fog", label: "Neblina" },
-  { id: "rain", label: "Chuva" },
-  { id: "windMagnitude", label: "Vento (m/s)" },
-  { id: "windDirection", label: "Direção do vento (rad)" },
-  { id: "snowfall", label: "Neve" },
+const channels: Array<{ id: string; label: string; desc: string; limitsHint: string; changeHint: string }> = [
+  {
+    id: "overcast",
+    label: "Nuvens",
+    desc: "Cobertura de nuvens (0.0 = céu limpo, 1.0 = totalmente nublado).",
+    limitsHint: "min e max em 0.0–1.0 (min ≤ max).",
+    changeHint: "variação máxima por ciclo em 0.0–1.0 (min ≤ max).",
+  },
+  {
+    id: "fog",
+    label: "Neblina",
+    desc: "Densidade de neblina (0.0 = sem neblina, 1.0 = visibilidade mínima).",
+    limitsHint: "min e max em 0.0–1.0 (min ≤ max).",
+    changeHint: "variação máxima por ciclo em 0.0–1.0 (min ≤ max).",
+  },
+  {
+    id: "rain",
+    label: "Chuva",
+    desc: "Intensidade de chuva (0.0 = seco, 1.0 = forte; depende dos thresholds de nuvens).",
+    limitsHint: "min e max em 0.0–1.0 (min ≤ max).",
+    changeHint: "variação máxima por ciclo em 0.0–1.0 (min ≤ max).",
+  },
+  {
+    id: "windMagnitude",
+    label: "Vento (m/s)",
+    desc: "Velocidade do vento em m/s (valores ≥ 0; padrão vanilla 0.0 a 20.0 m/s).",
+    limitsHint: "min e max em m/s ≥ 0 (min ≤ max).",
+    changeHint: "variação máxima em m/s ≥ 0 (min ≤ max).",
+  },
+  {
+    id: "windDirection",
+    label: "Direção do vento (rad)",
+    desc: "Direção do vento em radianos (-3.14 a +3.14 rad, equivalente a -π a +π).",
+    limitsHint: "min e max em -3.14 a +3.14 rad (min ≤ max).",
+    changeHint: "variação máxima em radianos (min ≤ max; ex.: -1.0 a 1.0).",
+  },
+  {
+    id: "snowfall",
+    label: "Neve",
+    desc: "Intensidade de neve (0.0 = sem neve, 1.0 = nevasca; mapas com neve como Sakhal).",
+    limitsHint: "min e max em 0.0–1.0 (min ≤ max).",
+    changeHint: "variação máxima por ciclo em 0.0–1.0 (min ≤ max).",
+  },
 ];
+
+function rowDescription(channel: (typeof channels)[number], elemName: string): string {
+  switch (elemName) {
+    case "current":
+      return "Estado inicial: actual (valor), time (segundos de transição) e duration (segundos mantido).";
+    case "limits":
+      return `Faixa permitida: ${channel.limitsHint}`;
+    case "timelimits":
+      return "Tempo de transição em segundos: min ≥ 0 e min ≤ max.";
+    case "changelimits":
+      return `Variação por ciclo: ${channel.changeHint}`;
+    case "thresholds":
+      return "Limiares de nuvens (overcast) para ativar: min e max em 0.0–1.0 (min ≤ max); end em segundos (≥ 0).";
+    default:
+      return "";
+  }
+}
+
+function escapeXmlAttr(v: string): string {
+  return v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Monta preview XML ao vivo de cfgweather.xml refletindo instantaneamente as alteracoes do formulario. */
+export function buildWeatherXMLPreview(root: TreeNode, vals: Vals): string {
+  const rootAttrs = root.attrs.map(([k]) => `${k}="${escapeXmlAttr(vals[`//${k}`] ?? "")}"`).join(" ");
+  const lines: string[] = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    rootAttrs ? `<${root.name} ${rootAttrs}>` : `<${root.name}>`,
+  ];
+  for (const ch of channels) {
+    const chNode = kid(root, ch.id);
+    if (!chNode) continue;
+    lines.push(`    <${ch.id}>`);
+    for (const el of kids(chNode)) {
+      const attrs = el.attrs.map(([a]) => `${a}="${escapeXmlAttr(vals[`${ch.id}/${el.name}/${a}`] ?? "")}"`).join(" ");
+      lines.push(attrs ? `        <${el.name} ${attrs}/>` : `        <${el.name}/>`);
+    }
+    lines.push(`    </${ch.id}>`);
+  }
+  const storm = kid(root, "storm");
+  if (storm) {
+    const attrs = storm.attrs.map(([a]) => `${a}="${escapeXmlAttr(vals[`storm//${a}`] ?? "")}"`).join(" ");
+    lines.push(attrs ? `    <storm ${attrs}/>` : "    <storm/>");
+  }
+  lines.push(`</${root.name}>`);
+  return lines.join("\n");
+}
 
 // Predefinicoes: so mexem no estado inicial (current) e em limites diretamente ligados.
 const presets: Array<{ label: string; set: Record<string, Record<string, Record<string, string>>> }> = [
@@ -53,9 +136,21 @@ export function ContentWeather() {
 function WeatherForm({ root, canEdit, file }: { root: TreeNode; canEdit: boolean; file: ReturnType<typeof useXmlFile> }) {
   const original = collect(root);
   const [vals, setVals] = useState<Vals>(original);
+  const [copied, setCopied] = useState(false);
   const set = (k: string, v: string) => setVals({ ...vals, [k]: v });
   const enabled = vals["//enable"] === undefined || truthy(vals["//enable"]);
   const changed = Object.keys(vals).filter((k) => vals[k] !== original[k]);
+  const previewXML = useMemo(() => buildWeatherXMLPreview(root, vals), [root, vals]);
+
+  const copyPreview = async () => {
+    try {
+      await navigator.clipboard?.writeText(previewXML);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      /* ambiente sem clipboard */
+    }
+  };
 
   const applyPreset = (p: (typeof presets)[number]) => {
     const n = { ...vals };
@@ -96,38 +191,79 @@ function WeatherForm({ root, canEdit, file }: { root: TreeNode; canEdit: boolean
           </span>
         )}
       </div>
-      <div className="detail-grid">
-        {channels
-          .filter((c) => kid(root, c.id))
-          .map((c) => (
-            <div key={c.id} className="card stack">
-              <h2>{c.label}</h2>
-              {kids(kid(root, c.id)).map((el) => (
-                <div key={el.name} className="weather-row">
-                  <span className="mono small muted">{el.name}</span>
-                  {el.attrs.map(([a]) => (
-                    <label key={a} className="inline-label">
-                      {a}
-                      <input aria-label={`${c.id} ${el.name} ${a}`} className="num-input" value={vals[`${c.id}/${el.name}/${a}`] ?? ""} disabled={!canEdit} onChange={(e) => set(`${c.id}/${el.name}/${a}`, e.target.value)} />
-                    </label>
-                  ))}
+      <div className="weather-layout">
+        <div className="detail-grid">
+          {channels
+            .filter((c) => kid(root, c.id))
+            .map((c) => (
+              <div key={c.id} className="card stack">
+                <div>
+                  <h2>{c.label}</h2>
+                  <p className="small muted weather-desc">{c.desc}</p>
                 </div>
-              ))}
+                {kids(kid(root, c.id)).map((el) => {
+                  const hint = rowDescription(c, el.name);
+                  return (
+                    <div key={el.name} className="weather-field-group">
+                      <div className="weather-row">
+                        <span className="mono small muted">{el.name}</span>
+                        {el.attrs.map(([a]) => (
+                          <label key={a} className="inline-label">
+                            {a}
+                            <input
+                              aria-label={`${c.id} ${el.name} ${a}`}
+                              className="num-input"
+                              value={vals[`${c.id}/${el.name}/${a}`] ?? ""}
+                              disabled={!canEdit}
+                              onChange={(e) => set(`${c.id}/${el.name}/${a}`, e.target.value)}
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      {hint && <p className="weather-hint">{hint}</p>}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          {kid(root, "storm") && (
+            <div className="card stack">
+              <div>
+                <h2>Tempestade</h2>
+                <p className="small muted weather-desc">
+                  Raios e trovoadas: density e threshold em 0.0–1.0; timeout em segundos (≥ 0).
+                </p>
+              </div>
+              <div className="weather-row">
+                {(kid(root, "storm")?.attrs ?? []).map(([a]) => (
+                  <label key={a} className="inline-label">
+                    {a}
+                    <input
+                      aria-label={`storm ${a}`}
+                      className="num-input"
+                      value={vals[`storm//${a}`] ?? ""}
+                      disabled={!canEdit}
+                      onChange={(e) => set(`storm//${a}`, e.target.value)}
+                    />
+                  </label>
+                ))}
+              </div>
             </div>
-          ))}
-        {kid(root, "storm") && (
-          <div className="card stack">
-            <h2>Tempestade</h2>
-            <div className="weather-row">
-              {(kid(root, "storm")?.attrs ?? []).map(([a]) => (
-                <label key={a} className="inline-label">
-                  {a}
-                  <input aria-label={`storm ${a}`} className="num-input" value={vals[`storm//${a}`] ?? ""} disabled={!canEdit} onChange={(e) => set(`storm//${a}`, e.target.value)} />
-                </label>
-              ))}
-            </div>
+          )}
+        </div>
+
+        <aside className="card stack weather-preview-card" aria-label="Preview XML ao vivo">
+          <div className="inline-form">
+            <h2 className="grow">Preview XML ao vivo</h2>
+            <button type="button" className="btn defs-add-btn" onClick={() => void copyPreview()}>
+              {copied ? "Copiado!" : "Copiar XML"}
+            </button>
           </div>
-        )}
+          <p className="small muted">Reflete instantaneamente as edições antes de salvar no rascunho.</p>
+          <pre className="log weather-preview" data-testid="weather-xml-preview">
+            {previewXML}
+          </pre>
+        </aside>
       </div>
       {canEdit && (
         <div className="inline-form">

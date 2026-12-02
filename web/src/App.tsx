@@ -18,6 +18,7 @@ import { ContentLoot } from "./pages/ContentLoot";
 import { ContentHealth } from "./pages/ContentHealth";
 import { ContentDefinitions } from "./pages/ContentDefinitions";
 import { ContentEconomyCore } from "./pages/ContentEconomyCore";
+import { ContentConfigs } from "./pages/ContentConfigs";
 import { ContentValidate } from "./pages/ContentValidate";
 import { ContentPublish } from "./pages/ContentPublish";
 import { ContentEvents } from "./pages/ContentEvents";
@@ -68,9 +69,11 @@ export function App() {
         <Route path="/ops/settings" element={<Settings />} />
         <Route path="/ops/account" element={<Account />} />
         <Route path="/content/:slug/types" element={<ContentLoot />} />
+        <Route path="/content/:slug/loot" element={<ContentLoot />} />
         <Route path="/content/:slug/health" element={<ContentHealth />} />
         <Route path="/content/:slug/definitions" element={<ContentDefinitions />} />
         <Route path="/content/:slug/economy-core" element={<ContentEconomyCore />} />
+        <Route path="/content/:slug/configs" element={<ContentConfigs />} />
         <Route path="/content/:slug/validate" element={<ContentValidate />} />
         <Route path="/content/:slug/publish" element={<ContentPublish />} />
         <Route path="/content/:slug/events" element={<ContentEvents />} />
