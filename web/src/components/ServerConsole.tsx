@@ -153,7 +153,7 @@ export function ServerConsole({ instanceId, canCommand, running }: ServerConsole
 
     const connect = async () => {
       if (stopped) return;
-      if (!getAccessToken() && !(await refresh())) {
+      if (!getAccessToken() && !(await refresh({ notifyOnAuthFailure: true }))) {
         schedule();
         return;
       }
@@ -199,7 +199,7 @@ export function ServerConsole({ instanceId, canCommand, running }: ServerConsole
       ws.onclose = (ev) => {
         if (wsRef.current === ws) wsRef.current = null;
         setConnected(false);
-        if (ev.code === 1008) void refresh();
+        if (ev.code === 1008) void refresh({ notifyOnAuthFailure: true });
         schedule();
       };
     };

@@ -1,5 +1,6 @@
-// Cliente da API do ordd. O access token fica so em memoria; o refresh token vive no cookie
-// HttpOnly (Path=/api/auth), que o JavaScript nao le (spec §3.4).
+// Cliente da API do ordd. O access token fica apenas em memoria (nunca em localStorage/sessionStorage);
+// o refresh token vive em cookie HttpOnly de sessao (Path=/api/auth, sem persistencia apos fechar
+// o navegador e revogado no boot do ordd — CR-004 / spec §3.4).
 
 export class ApiError extends Error {
   status: number;
@@ -168,8 +169,16 @@ export interface ServiceStatus {
   doctor_summary: DoctorSummary | null;
 }
 
+type RefreshOutcome = "ok" | "unauthenticated" | "unavailable";
+
+export interface RefreshOptions {
+  /** Aciona onUnauthenticated apenas quando o servidor rejeitar a sessao (401/403), nunca em 5xx/rede. */
+  notifyOnAuthFailure?: boolean;
+}
+
 let accessToken: string | null = null;
-let refreshing: Promise<boolean> | null = null;
+let refreshing: Promise<RefreshOutcome> | null = null;
+let authEpoch = 0;
 
 export function setAccessToken(t: string | null) {
   accessToken = t;
@@ -194,33 +203,80 @@ async function parseError(resp: Response): Promise<ApiError> {
   return new ApiError(resp.status, message, exitCode, parsed);
 }
 
-/** Troca o refresh token (cookie) por um access token novo. Chamadas simultaneas compartilham a troca. */
-export function refresh(): Promise<boolean> {
+function refreshWithOutcome(): Promise<RefreshOutcome> {
   if (!refreshing) {
-    refreshing = (async () => {
+    const epoch = authEpoch;
+    let p: Promise<RefreshOutcome> | null = null;
+    p = (async (): Promise<RefreshOutcome> => {
       try {
-        const resp = await fetch("/api/auth/refresh", { method: "POST", credentials: "same-origin" });
-        if (!resp.ok) {
+        const resp = await fetch("/api/auth/refresh", {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (epoch !== authEpoch) return "unauthenticated";
+        if (resp.status === 401 || resp.status === 403) {
           accessToken = null;
-          return false;
+          return "unauthenticated";
         }
-        const s: Session = await resp.json();
+        if (!resp.ok) {
+          return "unavailable";
+        }
+        const s = (await resp.json()) as Partial<Session> | null;
+        if (epoch !== authEpoch) return "unauthenticated";
+        if (!s || typeof s.access_token !== "string" || !s.access_token) {
+          accessToken = null;
+          return "unauthenticated";
+        }
         accessToken = s.access_token;
-        return true;
+        return "ok";
       } catch {
-        return false;
+        return "unavailable";
       } finally {
-        refreshing = null;
+        if (refreshing === p) refreshing = null;
       }
     })();
+    refreshing = p;
   }
   return refreshing;
+}
+
+/** Troca o refresh token (cookie de sessao) por um access token novo. Chamadas simultaneas compartilham a troca. */
+export async function refresh(opt?: RefreshOptions): Promise<boolean> {
+  const outcome = await refreshWithOutcome();
+  if (outcome === "ok") return true;
+  if (outcome === "unauthenticated" && opt?.notifyOnAuthFailure) {
+    accessToken = null;
+    onUnauthenticated?.();
+  }
+  return false;
 }
 
 export interface CallOptions {
   method?: string;
   body?: unknown;
   otp?: string;
+}
+
+async function sendWithAuth(send: () => Promise<Response>): Promise<Response> {
+  let resp = await send();
+  if (resp.status === 401) {
+    const outcome = await refreshWithOutcome();
+    if (outcome === "ok") {
+      resp = await send();
+    } else if (outcome === "unauthenticated") {
+      accessToken = null;
+      onUnauthenticated?.();
+      return resp;
+    } else {
+      throw new ApiError(503, "serviço indisponível", 1);
+    }
+  }
+  if (resp.status === 401) {
+    accessToken = null;
+    onUnauthenticated?.();
+  }
+  return resp;
 }
 
 /** Chama a API com o Bearer atual; num 401 tenta um refresh e repete uma vez. */
@@ -235,14 +291,11 @@ export async function api<T>(path: string, opt: CallOptions = {}): Promise<T> {
       headers,
       body: opt.body === undefined ? undefined : JSON.stringify(opt.body),
       credentials: "same-origin",
+      cache: "no-store",
     });
   };
-  let resp = await send();
-  if (resp.status === 401 && (await refresh())) {
-    resp = await send();
-  }
+  const resp = await sendWithAuth(send);
   if (!resp.ok) {
-    if (resp.status === 401) onUnauthenticated?.();
     throw await parseError(resp);
   }
   if (resp.status === 204) return undefined as T;
@@ -261,9 +314,14 @@ export function setUnauthenticatedHandler(fn: (() => void) | null) {
  * Termina quando o servidor fecha ou o signal e abortado.
  */
 export async function follow(path: string, onChunk: (text: string) => void, signal: AbortSignal): Promise<void> {
-  const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin", signal });
-  let resp = await send();
-  if (resp.status === 401 && (await refresh())) resp = await send();
+  const send = () =>
+    fetch(path, {
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+      credentials: "same-origin",
+      cache: "no-store",
+      signal,
+    });
+  const resp = await sendWithAuth(send);
   if (!resp.ok || !resp.body) throw await parseError(resp);
   const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
   for (;;) {
@@ -275,18 +333,26 @@ export async function follow(path: string, onChunk: (text: string) => void, sign
 
 /** Como api(), mas devolve texto (logs). */
 export async function apiText(path: string): Promise<string> {
-  const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin" });
-  let resp = await send();
-  if (resp.status === 401 && (await refresh())) resp = await send();
+  const send = () =>
+    fetch(path, {
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  const resp = await sendWithAuth(send);
   if (!resp.ok) throw await parseError(resp);
   return resp.text();
 }
 
 /** Baixa um binario autenticado (ex.: imagem do mapa, que um img nao pediria com o token). */
 export async function apiBlob(path: string): Promise<Blob> {
-  const send = () => fetch(path, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}, credentials: "same-origin" });
-  let resp = await send();
-  if (resp.status === 401 && (await refresh())) resp = await send();
+  const send = () =>
+    fetch(path, {
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  const resp = await sendWithAuth(send);
   if (!resp.ok) throw await parseError(resp);
   return resp.blob();
 }
@@ -299,9 +365,9 @@ export async function apiUpload<T>(path: string, file: Blob): Promise<T> {
       headers: { ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}), "Content-Type": file.type || "application/octet-stream" },
       body: file,
       credentials: "same-origin",
+      cache: "no-store",
     });
-  let resp = await send();
-  if (resp.status === 401 && (await refresh())) resp = await send();
+  const resp = await sendWithAuth(send);
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as T;
 }
@@ -908,14 +974,23 @@ export async function login(username: string, password: string): Promise<Session
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ username, password }),
     credentials: "same-origin",
+    cache: "no-store",
   });
   if (!resp.ok) throw await parseError(resp);
   const s: Session = await resp.json();
+  authEpoch += 1;
+  refreshing = null;
   accessToken = s.access_token;
   return s;
 }
 
 export async function logout(): Promise<void> {
+  authEpoch += 1;
   accessToken = null;
-  await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+  refreshing = null;
+  await fetch("/api/auth/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+  }).catch(() => undefined);
 }

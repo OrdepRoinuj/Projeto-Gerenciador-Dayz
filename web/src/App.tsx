@@ -44,9 +44,12 @@ export function App() {
       </div>
     );
   }
+  const stateFrom = (location.state as { from?: string } | null)?.from;
+  const targetAfterLogin = stateFrom && !stateFrom.startsWith("/login") ? stateFrom : "/ops/overview";
+
   if (status === "anon") {
     // Guarda o link direto para voltar a ele depois do login (spec §12.3).
-    const from = location.pathname === "/login" ? "/ops/overview" : location.pathname + location.search;
+    const from = location.pathname === "/login" ? targetAfterLogin : location.pathname + location.search;
     return (
       <Routes>
         <Route path="/login" element={<Login from={from} />} />
@@ -56,6 +59,7 @@ export function App() {
   }
   return (
     <Routes>
+      <Route path="/login" element={<Navigate to={targetAfterLogin} replace />} />
       <Route element={<Layout />}>
         <Route path="/ops/overview" element={<Overview />} />
         <Route path="/ops/instances" element={<Instances />} />

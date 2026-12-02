@@ -51,7 +51,7 @@ export function useLiveEvents(): boolean {
 
     const connect = async () => {
       if (stopped) return;
-      if (!getAccessToken() && !(await refresh())) {
+      if (!getAccessToken() && !(await refresh({ notifyOnAuthFailure: true }))) {
         schedule();
         return;
       }
@@ -70,7 +70,7 @@ export function useLiveEvents(): boolean {
       };
       ws.onclose = (ev) => {
         setOnline(false);
-        if (ev.code === 1008) void refresh(); // token recusado ou vencido
+        if (ev.code === 1008) void refresh({ notifyOnAuthFailure: true }); // token recusado ou vencido
         schedule();
       };
     };

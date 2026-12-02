@@ -192,6 +192,7 @@ export function Layout() {
   );
 
   const healthAuthErr = health.isError && isHealthAuthError(health.error) ? health.error : null;
+  const healthUnauthorized = healthAuthErr?.status === 401;
   const healthForbidden = healthAuthErr?.status === 403;
   const healthUnreachable = health.isError && isHealthUnavailableError(health.error);
   const healthState: DaemonHealthState = health.isSuccess
@@ -227,6 +228,15 @@ export function Layout() {
               <strong>ToxicLoopZDaemon sem resposta</strong>
               <p className="muted small">Reconectando automaticamente… As instâncias DayZ em execução permanecem online.</p>
             </div>
+          </div>
+        )}
+
+        {healthUnauthorized && (
+          <div className="card restricted-banner" role="alert">
+            <strong>Sessão expirada</strong>
+            <p className="muted small">
+              Sua sessão não está mais autenticada no ToxicLoopZDaemon. Faça login novamente para continuar.
+            </p>
           </div>
         )}
 
