@@ -464,6 +464,62 @@ export interface ContentRevision {
   trigger: string;
 }
 
+export type EconomyHealthStatus = "ok" | "dead" | "overloaded" | "dynamic_event" | "attachment_preset" | "crafted" | "inactive";
+export type EconomyHealthSource = "map_spawn" | "dynamic_event" | "attachment_preset" | "crafted" | "inactive";
+export type EconomyHealthRarity = "muito_raro" | "raro" | "incomum" | "comum" | "abundante" | "sem_spawn";
+
+export interface EconomyHealthItem {
+  name: string;
+  source_file: string;
+  category?: string;
+  nominal: number;
+  min: number;
+  lifetime: number;
+  restock: number;
+  cost: number;
+  crafted: boolean;
+  deloot: boolean;
+  eligible_groups: number;
+  eligible_points: number;
+  load_ratio: number;
+  deficit: number;
+  status: EconomyHealthStatus;
+  sources: EconomyHealthSource[];
+  rarity_score: number;
+  rarity: EconomyHealthRarity;
+  usage?: string[];
+  value?: string[];
+  tag?: string[];
+}
+
+export interface EconomyHealthSummary {
+  total_types: number;
+  active_types: number;
+  dead_loot: number;
+  overloaded_loot: number;
+  dynamic_events: number;
+  attachment_preset: number;
+  crafted: number;
+  inactive: number;
+  map_groups_proto: number;
+  map_group_instances: number;
+  unique_pos_groups: number;
+  by_source: Record<string, number>;
+  by_rarity: Record<string, number>;
+}
+
+export interface EconomyHealthReport {
+  instance_id: string;
+  has_map_data: boolean;
+  warnings: string[];
+  summary: EconomyHealthSummary;
+  items: EconomyHealthItem[];
+}
+
+export function getEconomyHealth(slug: string): Promise<EconomyHealthReport> {
+  return api<EconomyHealthReport>(`/v1/instances/${encodeURIComponent(slug)}/content/health`);
+}
+
 export interface DepotVersion {
   workshop_id: string;
   name: string;

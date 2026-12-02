@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState, type FormEvent } from "react";
-import { useParams } from "react-router";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { api, ApiError, type TypeChange, type TypeRow, type TypesView } from "../api";
@@ -13,13 +13,28 @@ const err = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de r
 
 export function ContentLoot() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialQ = searchParams.get("q") ?? "";
+  const initialFile = searchParams.get("file") ?? "";
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const q = useQuery({ queryKey: ["content", slug, "types"], queryFn: () => api<TypesView>(`/v1/instances/${slug}/content/types`), enabled: !!slug });
-  const [search, setSearch] = useState("");
-  const [file, setFile] = useState("");
+  const [search, setSearch] = useState(initialQ);
+  const [file, setFile] = useState(initialFile);
   const [category, setCategory] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const autoPicked = useRef(false);
+
+  useEffect(() => {
+    if (!initialQ || autoPicked.current || !q.data) return;
+    const match = q.data.types.find(
+      (t) => t.name.toLowerCase() === initialQ.toLowerCase() && (!initialFile || t.file === initialFile),
+    );
+    if (match) {
+      autoPicked.current = true;
+      setSelected(key(match));
+    }
+  }, [initialQ, initialFile, q.data]);
 
   const rows = useMemo(() => {
     const s = search.trim().toLowerCase();

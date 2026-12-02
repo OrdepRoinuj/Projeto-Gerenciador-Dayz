@@ -46,6 +46,7 @@ export const areas: Area[] = [
     perInstance: true,
     screens: [
       { id: "types", label: "Loot (types.xml)", path: "/content/:slug/types", min: "viewer", scope: "any", icon: "box" },
+      { id: "health", label: "Saúde da economia", path: "/content/:slug/health", min: "viewer", scope: "any", icon: "activity" },
       { id: "events", label: "Eventos", path: "/content/:slug/events", min: "viewer", scope: "any", icon: "grid" },
       { id: "attachments", label: "Anexos e cargas", path: "/content/:slug/attachments", min: "viewer", scope: "any", icon: "archive" },
       { id: "presets", label: "Presets", path: "/content/:slug/presets", min: "viewer", scope: "any", icon: "box" },

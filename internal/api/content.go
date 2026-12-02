@@ -20,6 +20,7 @@ type ContentControl interface {
 	Drop(ctx context.Context, id, rel string, expectRev int64, by string) (int64, error)
 	Discard(ctx context.Context, id string) (int64, error)
 	Validate(ctx context.Context, id string) ([]content.Problem, error)
+	EconomyHealth(ctx context.Context, id string) (content.EconomyHealthReport, error)
 	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
@@ -111,6 +112,7 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/instances/{id}/content/file", s.contentSave)
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/file", s.contentDrop)
 	mux.HandleFunc("GET /v1/instances/{id}/content/validate", s.contentValidate)
+	mux.HandleFunc("GET /v1/instances/{id}/content/health", s.contentHealth)
 	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
@@ -363,6 +365,19 @@ func (s *Server) contentValidate(w http.ResponseWriter, r *http.Request) {
 		ps = []content.Problem{}
 	}
 	writeJSON(w, http.StatusOK, ps)
+}
+
+// contentHealth devolve o relatorio somente leitura de Saude da Economia (spec §13.8 / CR-002).
+func (s *Server) contentHealth(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	rep, err := s.Content.EconomyHealth(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 // contentPublish publica pela fila instance (job content_publish, spec §13.3).

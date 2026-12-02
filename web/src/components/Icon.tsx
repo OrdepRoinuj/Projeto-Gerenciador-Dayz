@@ -7,6 +7,7 @@ const paths: Record<string, string> = {
   archive: "M3 5h18v4H3zM5 9v10h14V9M10 13h4",
   terminal: "M4 6l6 6-6 6M12 18h8",
   shield: "M12 3l8 3v6c0 4.5-3.4 8.4-8 9-4.6-.6-8-4.5-8-9V6l8-3z",
+  activity: "M3 12h4l3-7 4 14 3-7h4",
   sliders: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4",
   menu: "M4 7h16M4 12h16M4 17h16",
   chevron: "M6 9l6 6 6-6",

@@ -527,3 +527,65 @@ input.invalid { border-color: var(--red); }
   flex-direction: column;
   gap: 0.5rem;
 }
+
+/* F3.2: Saude da Economia (/content/:slug/health) */
+.health-warnings {
+  margin-bottom: 16px;
+}
+.health-warn-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--text-2);
+}
+.health-source-chips {
+  margin-top: 8px;
+}
+.health-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.health-head,
+.health-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.8fr) minmax(130px, 1.2fr) 130px 100px 130px minmax(120px, 1.2fr) 150px;
+  gap: 12px;
+  align-items: center;
+  padding: 0 16px;
+}
+.health-head {
+  height: 42px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.health-body {
+  height: calc(100vh - 420px);
+  min-height: 320px;
+  overflow: auto;
+}
+.health-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 52px;
+  border-bottom: 1px solid var(--line);
+}
+.health-row:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+.health-row-chips {
+  gap: 4px;
+}
+.health-row-chips .chip {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.bad {
+  color: var(--bad);
+}
