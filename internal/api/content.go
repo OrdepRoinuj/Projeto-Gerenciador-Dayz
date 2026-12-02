@@ -26,6 +26,10 @@ type ContentControl interface {
 	AddDefinition(ctx context.Context, id string, req content.AddDefinitionRequest, by string) (content.DefinitionMutationResult, error)
 	RenameDefinition(ctx context.Context, id string, req content.RenameDefinitionRequest, by string) (content.DefinitionMutationResult, error)
 	DeleteDefinition(ctx context.Context, id string, req content.DeleteDefinitionRequest, by string) (content.DefinitionMutationResult, error)
+	EconomyCore(ctx context.Context, id string) (content.EconomyCoreView, error)
+	SaveEconomyCoreCE(ctx context.Context, id string, req content.EconomyCoreCERequest, by string) (content.EconomyCoreMutationResult, error)
+	SaveRootClass(ctx context.Context, id string, req content.RootClassRequest, by string) (content.EconomyCoreMutationResult, error)
+	SplitTypes(ctx context.Context, id string, req content.SplitTypesRequest, by string) (content.SplitTypesResult, error)
 	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
@@ -123,6 +127,10 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/add", s.contentDefinitionAdd)
 	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/rename", s.contentDefinitionRename)
 	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/delete", s.contentDefinitionDelete)
+	mux.HandleFunc("GET /v1/instances/{id}/content/economy-core", s.contentEconomyCore)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/ce", s.contentEconomyCoreCE)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/rootclasses", s.contentEconomyCoreRootClass)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/split", s.contentEconomyCoreSplit)
 	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
@@ -469,6 +477,79 @@ func (s *Server) contentDefinitionDelete(w http.ResponseWriter, r *http.Request)
 	s.record(r, id, "content.definitions_delete", err, map[string]any{
 		"action": "delete", "kind": req.Kind, "name": req.Name,
 		"force": req.Force, "remove_usages": req.RemoveUsages, "removed_usages": res.RemovedUsages, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCore(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.EconomyCore(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentEconomyCoreCE(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.EconomyCoreCERequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveEconomyCoreCE(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.economy_core_ce", err, map[string]any{
+		"action": req.Action, "folder": req.Folder, "name": req.Name, "type": req.Type, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCoreRootClass(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.RootClassRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveRootClass(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.economy_core_rootclass", err, map[string]any{
+		"action": req.Action, "name": req.Name, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCoreSplit(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.SplitTypesRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SplitTypes(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.types_split", err, map[string]any{
+		"source_file": req.SourceFile, "target_path": res.TargetPath, "mode": req.Mode,
+		"count": res.Count, "files": res.Files,
 	})
 	if err != nil {
 		writeErr(w, err)

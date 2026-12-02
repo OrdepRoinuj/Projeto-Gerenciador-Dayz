@@ -609,6 +609,104 @@ export function deleteDefinition(slug: string, req: DeleteDefinitionRequest): Pr
   return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/delete`, { method: "POST", body: req });
 }
 
+export type CEFileType = "types" | "spawnabletypes" | "globals" | "economy" | "events" | "messages";
+
+export interface RootClassEntry {
+  name: string;
+  reportMemoryLOD?: string;
+  act?: string;
+  line?: number;
+}
+
+export interface EconomyCoreFileEntry {
+  name: string;
+  type: string;
+  path: string;
+  exists: boolean;
+  in_draft: boolean;
+  item_count?: number;
+  line?: number;
+}
+
+export interface EconomyCoreFolder {
+  folder: string;
+  line?: number;
+  files: EconomyCoreFileEntry[];
+}
+
+export interface EconomyCoreChainSummary {
+  total_types: number;
+  types_files: Array<{ path: string; type: string; source: string; folder?: string; exists: boolean }>;
+  duplicate_count: number;
+  override_count: number;
+  duplicates: Array<{ name: string; file: string; first_line: number; line: number }>;
+  overrides: Array<{ name: string; previous_file: string; previous_line: number; file: string; line: number }>;
+}
+
+export interface EconomyCoreView {
+  draft_rev: number;
+  exists: boolean;
+  in_draft: boolean;
+  rootclasses: RootClassEntry[];
+  ce_folders: EconomyCoreFolder[];
+  chain: EconomyCoreChainSummary;
+  warnings: string[];
+}
+
+export interface EconomyCoreCERequest {
+  action: "add" | "remove";
+  folder: string;
+  name: string;
+  type?: CEFileType;
+  draft_rev: number;
+}
+
+export interface RootClassRequest {
+  action: "add" | "update" | "delete";
+  name: string;
+  reportMemoryLOD?: string;
+  act?: string;
+  draft_rev: number;
+}
+
+export interface EconomyCoreMutationResult {
+  draft_rev: number;
+  files: string[];
+}
+
+export interface SplitTypesRequest {
+  source_file: string;
+  classnames: string[];
+  target_folder: string;
+  target_file: string;
+  mode: "move" | "copy";
+  draft_rev: number;
+}
+
+export interface SplitTypesResult {
+  draft_rev: number;
+  files: string[];
+  target_path: string;
+  mode: "move" | "copy";
+  count: number;
+}
+
+export function getEconomyCore(slug: string): Promise<EconomyCoreView> {
+  return api<EconomyCoreView>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core`);
+}
+
+export function saveEconomyCoreCE(slug: string, req: EconomyCoreCERequest): Promise<EconomyCoreMutationResult> {
+  return api<EconomyCoreMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/ce`, { method: "POST", body: req });
+}
+
+export function saveRootClass(slug: string, req: RootClassRequest): Promise<EconomyCoreMutationResult> {
+  return api<EconomyCoreMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/rootclasses`, { method: "POST", body: req });
+}
+
+export function splitTypes(slug: string, req: SplitTypesRequest): Promise<SplitTypesResult> {
+  return api<SplitTypesResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/split`, { method: "POST", body: req });
+}
+
 export interface DepotVersion {
   workshop_id: string;
   name: string;

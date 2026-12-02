@@ -1,0 +1,497 @@
+import { useMemo, useState, type FormEvent } from "react";
+import { Link, useParams } from "react-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  api,
+  ApiError,
+  getEconomyCore,
+  saveEconomyCoreCE,
+  saveRootClass,
+  splitTypes,
+  type CEFileType,
+  type TypesView,
+} from "../api";
+import { useAuth } from "../auth";
+import { atLeast, roleFor } from "../roles";
+
+const ceTypes: CEFileType[] = ["types", "spawnabletypes", "globals", "economy", "events", "messages"];
+
+const errText = (e: unknown) => {
+  if (e instanceof ApiError) {
+    if (e.status === 401) return `Não autenticado (401): ${e.message}`;
+    if (e.status === 403) return `Acesso restrito (403): ${e.message}`;
+    return e.message;
+  }
+  return e ? "falha de rede" : null;
+};
+
+export function ContentEconomyCore() {
+  const { slug = "" } = useParams();
+  const { me } = useAuth();
+  const qc = useQueryClient();
+  const canEdit = atLeast(roleFor(me, slug), "admin");
+
+  const coreQ = useQuery({
+    queryKey: ["content", slug, "economy-core"],
+    queryFn: () => getEconomyCore(slug),
+    enabled: !!slug,
+  });
+
+  const typesQ = useQuery({
+    queryKey: ["content", slug, "types"],
+    queryFn: () => api<TypesView>(`/v1/instances/${encodeURIComponent(slug)}/content/types`),
+    enabled: !!slug,
+  });
+
+  // Seção 1: novo registro <ce><file>
+  const [ceFolder, setCeFolder] = useState("custom");
+  const [ceName, setCeName] = useState("");
+  const [ceType, setCeType] = useState<CEFileType>("types");
+
+  // Seção 2: novo <rootclass>
+  const [rcName, setRcName] = useState("");
+  const [rcLod, setRcLod] = useState("");
+  const [rcAct, setRcAct] = useState("");
+
+  // Seção 3: Type Splitter
+  const [sourceFile, setSourceFile] = useState("db/types.xml");
+  const [splitterSearch, setSplitterSearch] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [targetFolder, setTargetFolder] = useState("custom");
+  const [targetFile, setTargetFile] = useState("");
+  const [splitMode, setSplitMode] = useState<"move" | "copy">("move");
+
+  const [feedback, setFeedback] = useState<{ text: string; files: string[] } | null>(null);
+
+  const draftRev = coreQ.data?.draft_rev ?? typesQ.data?.draft_rev ?? 0;
+
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ["content", slug] });
+
+  const ceMut = useMutation({
+    mutationFn: (vars: { action: "add" | "remove"; folder: string; name: string; type?: CEFileType }) =>
+      saveEconomyCoreCE(slug, { ...vars, draft_rev: draftRev }),
+    onSuccess: (res, vars) => {
+      setFeedback({
+        text: vars.action === "add" ? `Registrado ${vars.folder}/${vars.name} em cfgeconomycore.xml` : `Removido registro ${vars.folder}/${vars.name}`,
+        files: res.files,
+      });
+      if (vars.action === "add") setCeName("");
+      invalidate();
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) invalidate();
+    },
+  });
+
+  const rcMut = useMutation({
+    mutationFn: (vars: { action: "add" | "delete"; name: string; reportMemoryLOD?: string; act?: string }) =>
+      saveRootClass(slug, { ...vars, draft_rev: draftRev }),
+    onSuccess: (res, vars) => {
+      setFeedback({
+        text: vars.action === "add" ? `Adicionada rootclass "${vars.name}"` : `Removida rootclass "${vars.name}"`,
+        files: res.files,
+      });
+      if (vars.action === "add") {
+        setRcName("");
+        setRcLod("");
+        setRcAct("");
+      }
+      invalidate();
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) invalidate();
+    },
+  });
+
+  const splitMut = useMutation({
+    mutationFn: () =>
+      splitTypes(slug, {
+        source_file: sourceFile,
+        classnames: [...selected],
+        target_folder: targetFolder.trim(),
+        target_file: targetFile.trim(),
+        mode: splitMode,
+        draft_rev: draftRev,
+      }),
+    onSuccess: (res) => {
+      setFeedback({
+        text: `Type Splitter (${res.mode === "move" ? "mover" : "copiar"}): ${res.count} item(ns) extraído(s) para ${res.target_path}`,
+        files: res.files,
+      });
+      setSelected(new Set());
+      setTargetFile("");
+      invalidate();
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) invalidate();
+    },
+  });
+
+  const sourceFiles = useMemo(() => {
+    const list = (typesQ.data?.files ?? []).map((f) => f.path);
+    return list.length > 0 ? list : ["db/types.xml"];
+  }, [typesQ.data]);
+
+  const sourceItems = useMemo(() => {
+    const term = splitterSearch.trim().toLowerCase();
+    return (typesQ.data?.types ?? []).filter((t) => {
+      if (t.file !== sourceFile) return false;
+      if (!term) return true;
+      return t.name.toLowerCase().includes(term) || t.category.toLowerCase().includes(term);
+    });
+  }, [typesQ.data, sourceFile, splitterSearch]);
+
+  const toggleItem = (name: string) => {
+    const next = new Set(selected);
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+    setSelected(next);
+  };
+
+  const handleAddCE = (e: FormEvent) => {
+    e.preventDefault();
+    ceMut.mutate({ action: "add", folder: ceFolder.trim(), name: ceName.trim(), type: ceType });
+  };
+
+  const handleAddRC = (e: FormEvent) => {
+    e.preventDefault();
+    rcMut.mutate({ action: "add", name: rcName.trim(), reportMemoryLOD: rcLod.trim() || undefined, act: rcAct.trim() || undefined });
+  };
+
+  const handleSplit = (e: FormEvent) => {
+    e.preventDefault();
+    splitMut.mutate();
+  };
+
+  const mutErr = ceMut.error ?? rcMut.error ?? splitMut.error;
+
+  return (
+    <>
+      <header className="page-head">
+        <div>
+          <h1>Economy Core &amp; Type Splitter</h1>
+          <p className="muted">
+            {slug} · cfgeconomycore.xml · alterações ficam apenas no rascunho até a publicação (disco intacto)
+          </p>
+        </div>
+        <div className="head-actions">
+          <button type="button" className="btn" onClick={invalidate} disabled={coreQ.isFetching}>
+            Atualizar
+          </button>
+        </div>
+      </header>
+
+      {coreQ.isError && (
+        <div className="card alert" role="alert">
+          {errText(coreQ.error)}
+        </div>
+      )}
+
+      {mutErr && (
+        <div className="card alert" role="alert">
+          {errText(mutErr)}
+        </div>
+      )}
+
+      {feedback && (
+        <div className="card notice" role="status">
+          <strong>{feedback.text}</strong> · rascunho atualizado em {feedback.files.join(", ")}. Revise e publique em{" "}
+          <Link to={`/content/${encodeURIComponent(slug)}/publish`}>Publicar / Diff</Link> (lembre-se de reiniciar o DayZServer após publicar).
+        </div>
+      )}
+
+      {coreQ.data && (
+        <div className="stack">
+          <div className="chips files-bar">
+            <span className={coreQ.data.in_draft ? "chip draft-chip" : "chip"}>
+              cfgeconomycore.xml{!coreQ.data.exists ? " · ausente" : coreQ.data.in_draft ? " · rascunho" : ""}
+            </span>
+            <span className="chip">{coreQ.data.chain.total_types} tipos efetivos</span>
+            <span className="chip">{coreQ.data.chain.types_files.length} arquivo(s) de tipos na cadeia</span>
+            {coreQ.data.chain.override_count > 0 && <span className="chip">{coreQ.data.chain.override_count} override(s)</span>}
+            {coreQ.data.chain.duplicate_count > 0 && <span className="chip bad-chip">{coreQ.data.chain.duplicate_count} duplicata(s)</span>}
+            {!canEdit && <span className="chip">Somente leitura (Admin+ para editar)</span>}
+          </div>
+
+          {/* Seção 1: Pastas <ce> e arquivos extras registrados */}
+          <section className="card stack" aria-label="Pastas CE e arquivos registrados">
+            <h2>Pastas &lt;ce&gt; e Arquivos Extras</h2>
+            {coreQ.data.ce_folders.length === 0 ? (
+              <p className="small muted">Nenhum bloco &lt;ce folder&gt; registrado em cfgeconomycore.xml.</p>
+            ) : (
+              <div className="eco-folders">
+                {coreQ.data.ce_folders.map((grp) => (
+                  <div key={`${grp.folder}-${grp.line}`} className="eco-folder-card">
+                    <div className="eco-folder-head">
+                      <span className="mono strong">folder=&quot;{grp.folder || "."}&quot;</span>
+                      <span className="small muted">{grp.files.length} arquivo(s)</span>
+                    </div>
+                    <table className="table compact">
+                      <thead>
+                        <tr>
+                          <th>Arquivo</th>
+                          <th>Tipo</th>
+                          <th>Status</th>
+                          <th className="num">Itens</th>
+                          <th aria-label="Ações" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {grp.files.map((f) => (
+                          <tr key={`${f.path}-${f.type}`}>
+                            <td className="mono small">{f.name}</td>
+                            <td>
+                              <span className="chip">{f.type || "—"}</span>
+                            </td>
+                            <td>
+                              {!f.exists ? (
+                                <span className="badge bad">ausente</span>
+                              ) : f.in_draft ? (
+                                <span className="badge warn">rascunho</span>
+                              ) : (
+                                <span className="badge ok">ok</span>
+                              )}
+                            </td>
+                            <td className="num mono small">{f.type === "types" ? f.item_count ?? 0 : "—"}</td>
+                            <td className="row-actions">
+                              {canEdit && (
+                                <button
+                                  type="button"
+                                  className="defs-act bad"
+                                  disabled={ceMut.isPending}
+                                  onClick={() => ceMut.mutate({ action: "remove", folder: grp.folder, name: f.name, type: f.type as CEFileType })}
+                                >
+                                  Remover
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {canEdit && (
+              <form className="inline-form" onSubmit={handleAddCE} aria-label="Registrar arquivo CE">
+                <input
+                  aria-label="Pasta CE"
+                  placeholder="Pasta (ex.: custom)"
+                  value={ceFolder}
+                  onChange={(e) => setCeFolder(e.target.value)}
+                />
+                <input
+                  aria-label="Nome do arquivo CE"
+                  placeholder="Arquivo (ex.: extra_types.xml)"
+                  value={ceName}
+                  onChange={(e) => setCeName(e.target.value)}
+                  required
+                />
+                <select aria-label="Tipo CE" value={ceType} onChange={(e) => setCeType(e.target.value as CEFileType)}>
+                  {ceTypes.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+                <button type="submit" className="btn primary-btn" disabled={ceMut.isPending || !ceName.trim()}>
+                  Registrar arquivo CE
+                </button>
+              </form>
+            )}
+          </section>
+
+          {/* Seção 2: CE Managed Classes (<classes>) */}
+          <section className="card stack" aria-label="CE Managed Classes">
+            <h2>CE Managed Classes (&lt;classes&gt;)</h2>
+            <div className="card warn-card eco-didactic" role="note">
+              <strong>Atenção — não liste itens comuns de loot aqui:</strong> a seção <code>&lt;classes&gt;</code> (<code>&lt;rootclass&gt;</code>)
+              destina-se apenas a classes raiz/especiais do motor DayZ (como <code>DefaultWeapon</code>, <code>DefaultMagazine</code>,{" "}
+              <code>Inventory_Base</code>, <code>HouseNoDestruct</code>, <code>SurvivorBase</code>, <code>ZombieBase</code> e <code>CarScript</code>).
+              Listar itens comuns de loot aqui pode desativar ou corromper o spawn da Central Economy.
+            </div>
+            <div className="table-card">
+              <table className="table compact">
+                <thead>
+                  <tr>
+                    <th>Rootclass</th>
+                    <th>reportMemoryLOD</th>
+                    <th>act</th>
+                    <th aria-label="Ações" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {coreQ.data.rootclasses.map((rc) => (
+                    <tr key={rc.name}>
+                      <td className="mono strong">{rc.name}</td>
+                      <td className="mono small">{rc.reportMemoryLOD || <span className="muted">—</span>}</td>
+                      <td className="mono small">{rc.act || <span className="muted">—</span>}</td>
+                      <td className="row-actions">
+                        {canEdit && (
+                          <button
+                            type="button"
+                            className="defs-act bad"
+                            disabled={rcMut.isPending}
+                            onClick={() => rcMut.mutate({ action: "delete", name: rc.name })}
+                          >
+                            Remover
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {coreQ.data.rootclasses.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="small muted">
+                        Nenhuma rootclass listada em &lt;classes&gt;.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {canEdit && (
+              <form className="inline-form" onSubmit={handleAddRC} aria-label="Adicionar rootclass">
+                <input
+                  aria-label="Nome da rootclass"
+                  placeholder="Classe raiz (ex.: DefaultWeapon)"
+                  value={rcName}
+                  onChange={(e) => setRcName(e.target.value)}
+                  required
+                />
+                <input
+                  aria-label="reportMemoryLOD"
+                  placeholder="reportMemoryLOD (opcional: no)"
+                  value={rcLod}
+                  onChange={(e) => setRcLod(e.target.value)}
+                />
+                <input
+                  aria-label="act"
+                  placeholder="act (opcional: character/car)"
+                  value={rcAct}
+                  onChange={(e) => setRcAct(e.target.value)}
+                />
+                <button type="submit" className="btn" disabled={rcMut.isPending || !rcName.trim()}>
+                  Adicionar rootclass
+                </button>
+              </form>
+            )}
+          </section>
+
+          {/* Seção 3: Assistente Type Splitter */}
+          <section className="card stack" aria-label="Assistente Type Splitter">
+            <h2>Assistente Type Splitter</h2>
+            <p className="small muted">
+              Mova ou copie itens selecionados para arquivos modulares no rascunho com registro automático em <code>cfgeconomycore.xml</code>. O
+              disco só muda ao publicar.
+            </p>
+            <form className="stack" onSubmit={handleSplit}>
+              <div className="eco-split-controls">
+                <label>
+                  Arquivo de origem
+                  <select
+                    aria-label="Arquivo de origem"
+                    value={sourceFile}
+                    onChange={(e) => {
+                      setSourceFile(e.target.value);
+                      setSelected(new Set());
+                    }}
+                  >
+                    {sourceFiles.map((f) => (
+                      <option key={f} value={f}>
+                        {f}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Pasta destino
+                  <input
+                    aria-label="Pasta destino"
+                    value={targetFolder}
+                    onChange={(e) => setTargetFolder(e.target.value)}
+                    placeholder="custom"
+                  />
+                </label>
+                <label>
+                  Arquivo destino (.xml)
+                  <input
+                    aria-label="Arquivo destino"
+                    value={targetFile}
+                    onChange={(e) => setTargetFile(e.target.value)}
+                    placeholder="weapons_types.xml"
+                    required
+                  />
+                </label>
+                <label>
+                  Modo
+                  <select aria-label="Modo do Type Splitter" value={splitMode} onChange={(e) => setSplitMode(e.target.value as "move" | "copy")}>
+                    <option value="move">Mover (remove da origem)</option>
+                    <option value="copy">Copiar (mantém na origem)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="inline-form">
+                <input
+                  type="search"
+                  aria-label="Buscar itens para o Type Splitter"
+                  placeholder="Filtrar itens por classname ou categoria"
+                  value={splitterSearch}
+                  onChange={(e) => setSplitterSearch(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setSelected(new Set(sourceItems.slice(0, 200).map((t) => t.name)))}
+                  disabled={sourceItems.length === 0}
+                >
+                  Marcar visíveis ({Math.min(sourceItems.length, 200)})
+                </button>
+                <button type="button" className="btn" onClick={() => setSelected(new Set())} disabled={selected.size === 0}>
+                  Limpar seleção ({selected.size})
+                </button>
+              </div>
+
+              <div className="eco-picker-list" role="group" aria-label="Itens selecionáveis">
+                {sourceItems.slice(0, 200).map((t) => (
+                  <label key={t.name} className="check eco-picker-item">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(t.name)}
+                      disabled={!canEdit}
+                      onChange={() => toggleItem(t.name)}
+                    />
+                    <span className="mono">{t.name}</span>
+                    {t.category && <span className="small muted">· {t.category}</span>}
+                  </label>
+                ))}
+                {sourceItems.length === 0 && <p className="small muted">Nenhum item neste arquivo/filtro.</p>}
+                {sourceItems.length > 200 && (
+                  <p className="small muted">Mostrando 200 de {sourceItems.length} itens — refine a busca para selecionar outros.</p>
+                )}
+              </div>
+
+              {canEdit && (
+                <div className="inline-form">
+                  <button
+                    type="submit"
+                    className="btn primary-btn"
+                    disabled={splitMut.isPending || selected.size === 0 || !targetFile.trim()}
+                  >
+                    {splitMut.isPending
+                      ? "Extraindo no rascunho…"
+                      : `${splitMode === "move" ? "Mover" : "Copiar"} ${selected.size} item(ns) no rascunho`}
+                  </button>
+                </div>
+              )}
+            </form>
+          </section>
+        </div>
+      )}
+    </>
+  );
+}
