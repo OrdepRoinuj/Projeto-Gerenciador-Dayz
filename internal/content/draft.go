@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
@@ -32,7 +33,8 @@ type Service struct {
 	// EnableGameplay grava enableCfgGameplayFile = 1 na publicacao (spec 13.2, Gameplay).
 	EnableGameplay func(ctx context.Context, id, by string) error
 
-	faultAfterSwap func(i int) error // testes: simula falha entre as trocas
+	faultAfterSwap func(i int) error      // testes: simula falha entre as trocas
+	faultPatchFile func(rel string) error // testes: simula falha de patch em lote no rascunho
 }
 
 func (s *Service) now() time.Time {
@@ -270,6 +272,102 @@ func (s *Service) change(ctx context.Context, id, rel string, expectRev int64, b
 		return 0, err
 	}
 	return rev, nil
+}
+
+// saveBatch grava varios arquivos no rascunho numa unica transacao SQLite com concorrencia
+// otimista: ou todos os arquivos do lote sao gravados juntos, ou nenhum muda no rascunho.
+func (s *Service) saveBatch(ctx context.Context, id string, files map[string][]byte, expectRev int64, by string) (int64, []string, error) {
+	if len(files) == 0 {
+		return expectRev, []string{}, nil
+	}
+	inst, err := s.instance(ctx, id)
+	if err != nil {
+		return 0, nil, err
+	}
+	type prepared struct {
+		key     string
+		content []byte
+		disk    []byte
+		exists  bool
+	}
+	paths := make([]string, 0, len(files))
+	for rel := range files {
+		paths = append(paths, rel)
+	}
+	sort.Strings(paths)
+
+	items := make([]prepared, 0, len(paths))
+	for _, rel := range paths {
+		key, err := CleanRelPath(rel)
+		if err != nil {
+			return 0, nil, err
+		}
+		data := files[rel]
+		if data == nil {
+			data = []byte{}
+		}
+		if len(data) > s.Cfg.ContentMaxFileMB<<20 {
+			return 0, nil, cli.Codef(cli.ExitUsage, "%s acima de ORD_CONTENT_MAX_FILE_MB=%d", key, s.Cfg.ContentMaxFileMB)
+		}
+		disk, exists, err := s.readDisk(inst, rel)
+		if err != nil {
+			return 0, nil, err
+		}
+		items = append(items, prepared{key: key, content: data, disk: disk, exists: exists})
+	}
+
+	var rev int64
+	outPaths := make([]string, 0, len(items))
+	err = s.Store.InTx(ctx, func(q *dbq.Queries) error {
+		now := s.now().UnixMilli()
+		if err := q.EnsureDraft(ctx, dbq.EnsureDraftParams{InstanceID: id, UpdatedAt: now}); err != nil {
+			return err
+		}
+		n, err := q.BumpDraft(ctx, dbq.BumpDraftParams{UpdatedBy: &by, UpdatedAt: now, InstanceID: id, DraftRev: expectRev})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return cli.WithCode(cli.ExitConflict, ErrStaleDraft)
+		}
+		for _, it := range items {
+			prev, err := q.GetDraftFile(ctx, dbq.GetDraftFileParams{InstanceID: id, RelPath: it.key})
+			inDraft := err == nil
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if it.exists && bytes.Equal(it.content, it.disk) && (!inDraft || sameSHA(prev.BaseSha256, ptr(sha(it.disk)))) {
+				if _, err := q.DeleteDraftFile(ctx, dbq.DeleteDraftFileParams{InstanceID: id, RelPath: it.key}); err != nil {
+					return err
+				}
+			} else {
+				var base *string
+				var baseContent []byte
+				switch {
+				case inDraft:
+					base, baseContent = prev.BaseSha256, prev.BaseContent
+				case it.exists:
+					base, baseContent = ptr(sha(it.disk)), gz(it.disk)
+				}
+				if err := q.UpsertDraftFile(ctx, dbq.UpsertDraftFileParams{
+					InstanceID: id, RelPath: it.key, BaseSha256: base, BaseContent: baseContent,
+					NewContent: it.content, UpdatedBy: by, UpdatedAt: now,
+				}); err != nil {
+					return err
+				}
+				if err := markGameplay(ctx, q, id, it.key); err != nil {
+					return err
+				}
+			}
+			outPaths = append(outPaths, it.key)
+		}
+		rev = expectRev + 1
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	return rev, outPaths, nil
 }
 
 // Discard apaga o rascunho inteiro.

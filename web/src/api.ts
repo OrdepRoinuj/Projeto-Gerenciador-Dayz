@@ -520,6 +520,95 @@ export function getEconomyHealth(slug: string): Promise<EconomyHealthReport> {
   return api<EconomyHealthReport>(`/v1/instances/${encodeURIComponent(slug)}/content/health`);
 }
 
+export type DefinitionKind = "category" | "usage" | "value" | "tag" | "user_usage" | "user_value";
+
+export interface UserDefGroup {
+  name: string;
+  members: string[];
+  line?: number;
+}
+
+export interface DefinitionsView {
+  draft_rev: number;
+  has_limits_file: boolean;
+  has_user_file: boolean;
+  limits_in_draft: boolean;
+  user_in_draft: boolean;
+  categories: string[];
+  usages: string[];
+  values: string[];
+  tags: string[];
+  user_usages: UserDefGroup[];
+  user_values: UserDefGroup[];
+  warnings: string[];
+}
+
+export interface DefinitionUsage {
+  file: string;
+  context: string;
+  line?: number;
+  kind: "type" | "user_group" | "mapgroupproto";
+}
+
+export interface DefinitionUsages {
+  kind: DefinitionKind;
+  name: string;
+  total: number;
+  by_file: Record<string, number>;
+  usages: DefinitionUsage[];
+}
+
+export interface DefinitionMutationResult {
+  draft_rev: number;
+  files: string[];
+  updated_usages?: number;
+  removed_usages?: number;
+}
+
+export interface AddDefinitionRequest {
+  kind: DefinitionKind;
+  name: string;
+  members?: string[];
+  draft_rev: number;
+}
+
+export interface RenameDefinitionRequest {
+  kind: DefinitionKind;
+  old_name: string;
+  new_name: string;
+  update_usages: boolean;
+  draft_rev: number;
+}
+
+export interface DeleteDefinitionRequest {
+  kind: DefinitionKind;
+  name: string;
+  force?: boolean;
+  remove_usages?: boolean;
+  draft_rev: number;
+}
+
+export function getDefinitions(slug: string): Promise<DefinitionsView> {
+  return api<DefinitionsView>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions`);
+}
+
+export function findDefinitionUsages(slug: string, kind: DefinitionKind, name: string): Promise<DefinitionUsages> {
+  const qs = new URLSearchParams({ kind, name }).toString();
+  return api<DefinitionUsages>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/usages?${qs}`);
+}
+
+export function addDefinition(slug: string, req: AddDefinitionRequest): Promise<DefinitionMutationResult> {
+  return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/add`, { method: "POST", body: req });
+}
+
+export function renameDefinition(slug: string, req: RenameDefinitionRequest): Promise<DefinitionMutationResult> {
+  return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/rename`, { method: "POST", body: req });
+}
+
+export function deleteDefinition(slug: string, req: DeleteDefinitionRequest): Promise<DefinitionMutationResult> {
+  return api<DefinitionMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/definitions/delete`, { method: "POST", body: req });
+}
+
 export interface DepotVersion {
   workshop_id: string;
   name: string;

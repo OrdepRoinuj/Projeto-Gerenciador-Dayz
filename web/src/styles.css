@@ -589,3 +589,129 @@ input.invalid { border-color: var(--red); }
 .bad {
   color: var(--bad);
 }
+
+/* F3.2: Definicoes (/content/:slug/definitions) */
+.defs-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+.defs-user-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.defs-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.defs-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.defs-col-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.defs-add-btn {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.defs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 55vh;
+  overflow: auto;
+}
+.defs-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.defs-user-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.defs-user-item .defs-item {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.defs-members {
+  gap: 4px;
+}
+.defs-members .chip {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.defs-item-actions {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.defs-act {
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.defs-act:hover {
+  border-color: var(--red-line);
+  color: #fff;
+}
+.defs-act.bad {
+  color: #ff6b6e;
+}
+.defs-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  z-index: 60;
+}
+.defs-usage-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+@media (max-width: 1100px) {
+  .defs-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 767px) {
+  .defs-grid,
+  .defs-user-grid {
+    grid-template-columns: 1fr;
+  }
+}

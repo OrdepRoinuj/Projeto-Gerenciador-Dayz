@@ -13,10 +13,10 @@ const ids = (m: Me) => visibleAreas(m).flatMap((a) => a.screens.map((s) => s.id)
 
 describe("menu por papel (spec §3.5, §12.2)", () => {
   it("owner ve todas as telas de Infra & Operacoes", () => {
-    expect(ids(me("owner"))).toEqual(["overview", "instances", "services", "mods", "queue", "backups", "rcon", "audit", "settings", "types", "health", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
+    expect(ids(me("owner"))).toEqual(["overview", "instances", "services", "mods", "queue", "backups", "rcon", "audit", "settings", "types", "health", "definitions", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
   });
   it("viewer nao ve RCon, Auditoria nem Configuracoes", () => {
-    expect(ids(me("viewer"))).toEqual(["overview", "instances", "mods", "queue", "backups", "types", "health", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
+    expect(ids(me("viewer"))).toEqual(["overview", "instances", "mods", "queue", "backups", "types", "health", "definitions", "events", "attachments", "presets", "globals", "weather", "gameplay", "loadout", "map", "validate", "publish"]);
   });
   it("moderador de uma instancia ve RCon, mas nao a auditoria global nem servicos", () => {
     const v = ids(me("none", { chernarus_1: "moderator" }));

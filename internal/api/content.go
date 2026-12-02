@@ -21,6 +21,11 @@ type ContentControl interface {
 	Discard(ctx context.Context, id string) (int64, error)
 	Validate(ctx context.Context, id string) ([]content.Problem, error)
 	EconomyHealth(ctx context.Context, id string) (content.EconomyHealthReport, error)
+	Definitions(ctx context.Context, id string) (content.DefinitionsView, error)
+	FindDefinitionUsages(ctx context.Context, id, kind, name string) (content.DefinitionUsages, error)
+	AddDefinition(ctx context.Context, id string, req content.AddDefinitionRequest, by string) (content.DefinitionMutationResult, error)
+	RenameDefinition(ctx context.Context, id string, req content.RenameDefinitionRequest, by string) (content.DefinitionMutationResult, error)
+	DeleteDefinition(ctx context.Context, id string, req content.DeleteDefinitionRequest, by string) (content.DefinitionMutationResult, error)
 	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
@@ -113,6 +118,11 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/file", s.contentDrop)
 	mux.HandleFunc("GET /v1/instances/{id}/content/validate", s.contentValidate)
 	mux.HandleFunc("GET /v1/instances/{id}/content/health", s.contentHealth)
+	mux.HandleFunc("GET /v1/instances/{id}/content/definitions", s.contentDefinitions)
+	mux.HandleFunc("GET /v1/instances/{id}/content/definitions/usages", s.contentDefinitionUsages)
+	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/add", s.contentDefinitionAdd)
+	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/rename", s.contentDefinitionRename)
+	mux.HandleFunc("POST /v1/instances/{id}/content/definitions/delete", s.contentDefinitionDelete)
 	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
@@ -378,6 +388,93 @@ func (s *Server) contentHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) contentDefinitions(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.Definitions(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentDefinitionUsages(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	q := r.URL.Query()
+	res, err := s.Content.FindDefinitionUsages(r.Context(), r.PathValue("id"), q.Get("kind"), q.Get("name"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDefinitionAdd(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.AddDefinitionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.AddDefinition(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.definitions_add", err, map[string]any{
+		"action": "add", "kind": req.Kind, "name": req.Name, "members": req.Members, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDefinitionRename(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.RenameDefinitionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.RenameDefinition(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.definitions_rename", err, map[string]any{
+		"action": "rename", "kind": req.Kind, "old_name": req.OldName, "new_name": req.NewName,
+		"update_usages": req.UpdateUsages, "updated_usages": res.UpdatedUsages, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentDefinitionDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.DeleteDefinitionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.DeleteDefinition(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.definitions_delete", err, map[string]any{
+		"action": "delete", "kind": req.Kind, "name": req.Name,
+		"force": req.Force, "remove_usages": req.RemoveUsages, "removed_usages": res.RemovedUsages, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // contentPublish publica pela fila instance (job content_publish, spec §13.3).
