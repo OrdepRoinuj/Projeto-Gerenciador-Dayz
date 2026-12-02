@@ -119,3 +119,30 @@ func TestDraftLifecycle(t *testing.T) {
 	assert.Empty(t, st.Files)
 	assert.Zero(t, st.DraftRev)
 }
+
+func TestMapOfPrioritizesActiveMissionFolder(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	root := filepath.Join(dir, "inst")
+	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{
+		ID: "m1", Name: "M1", RootPath: root,
+		MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "custom.namalsk",
+		GamePort: 2302, QueryPort: 27016, RconPort: 2310, RconPasswordEnc: "x",
+		CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1,
+	}))
+	s := &content.Service{Cfg: &config.Config{DataDir: dir, ContentMaxFileMB: 1}, Store: st}
+
+	m, err := s.MapOf(ctx, "m1")
+	require.NoError(t, err)
+	assert.Equal(t, "namalsk", m)
+
+	info, err := s.Map(ctx, m)
+	require.NoError(t, err)
+	assert.Equal(t, float64(12800), info.WorldSize)
+}

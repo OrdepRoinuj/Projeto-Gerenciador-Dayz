@@ -55,6 +55,9 @@ VALUES (?, ?, ?, ?, 'gzip', ?, ?, ?, ?);
 -- name: ListApplyingBatches :many
 SELECT * FROM content_batches WHERE status = 'applying' ORDER BY created_at;
 
+-- name: CountApplyingBatchesForInstance :one
+SELECT COUNT(*) FROM content_batches WHERE instance_id = ? AND status = 'applying';
+
 -- name: ListBatchRevisions :many
 SELECT * FROM content_revisions WHERE batch_id = ? ORDER BY rel_path;
 

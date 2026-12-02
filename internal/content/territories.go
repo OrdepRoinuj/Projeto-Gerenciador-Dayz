@@ -564,6 +564,12 @@ func setAttrIfChanged(ed *xmlpatch.Editor, n *xmlpatch.Node, attr, value string)
 // SaveTerritoryZone adiciona, atualiza ou remove um elemento <zone .../> em env/*_territories.xml,
 // preservando comentarios/formatacao byte a byte via xmlpatch e gravando exclusivamente no rascunho.
 func (s *Service) SaveTerritoryZone(ctx context.Context, id string, req SaveTerritoryZoneRequest, by string) (TerritoryMutationResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return TerritoryMutationResult{}, err
+	}
+	defer leave()
+
 	action := lower(strings.TrimSpace(req.Action))
 	if action != "add" && action != "update" && action != "delete" {
 		return TerritoryMutationResult{}, cli.Codef(cli.ExitUsage, "acao invalida %q (use add, update ou delete)", req.Action)

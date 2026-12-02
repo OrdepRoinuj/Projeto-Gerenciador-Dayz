@@ -6,6 +6,9 @@ UPDATE instances SET
     restart_when_empty = ?, restart_max_defer_min = ?, mem_restart_mb = ?, updated_at = ?
 WHERE id = ?;
 
+-- name: UpdateInstanceMissionFolder :exec
+UPDATE instances SET mission_folder = ?, updated_at = ? WHERE id = ?;
+
 -- name: UpdateServerSettings :exec
 UPDATE instance_server_cfg SET
     hostname = ?, max_players = ?, instance_id_cfg = ?, verify_signatures = ?, disable_3rd_person = ?,

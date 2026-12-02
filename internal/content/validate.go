@@ -379,9 +379,10 @@ func first2set[T any](m map[string]T) map[string]bool {
 	return out
 }
 
-// mapName extrai o mapa do template (dayzOffline.<mapa>) ou da pasta (ord.<mapa>).
+// mapName extrai o mapa da pasta de missao ativa (ex.: ord.<mapa>, dayzOffline.<mapa>),
+// usando o template original como fallback quando a pasta ativa nao tem sufixo .<mapa>.
 func mapName(inst dbq.Instance) string {
-	for _, s := range []string{inst.MissionTemplate, inst.MissionFolder} {
+	for _, s := range []string{inst.MissionFolder, inst.MissionTemplate} {
 		if i := strings.LastIndexByte(s, '.'); i >= 0 && i < len(s)-1 {
 			return lower(s[i+1:])
 		}
@@ -1040,6 +1041,12 @@ func (b *fixBatch) addLimit(list, child, v string) error {
 // ApplyFixes aplica as correcoes escolhidas (pelos ids devolvidos em Validate) como alteracoes do
 // rascunho, sem tocar no disco (spec §13.5). Devolve o draft_rev novo e os arquivos alterados.
 func (s *Service) ApplyFixes(ctx context.Context, id string, ids []string, expectRev int64, by string) (int64, []string, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer leave()
+
 	inst, err := s.instance(ctx, id)
 	if err != nil {
 		return 0, nil, err

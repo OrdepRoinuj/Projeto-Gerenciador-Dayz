@@ -206,6 +206,21 @@ func (q *Queries) SetRconPassword(ctx context.Context, arg SetRconPasswordParams
 	return err
 }
 
+const updateInstanceMissionFolder = `-- name: UpdateInstanceMissionFolder :exec
+UPDATE instances SET mission_folder = ?, updated_at = ? WHERE id = ?
+`
+
+type UpdateInstanceMissionFolderParams struct {
+	MissionFolder string
+	UpdatedAt     int64
+	ID            string
+}
+
+func (q *Queries) UpdateInstanceMissionFolder(ctx context.Context, arg UpdateInstanceMissionFolderParams) error {
+	_, err := q.db.ExecContext(ctx, updateInstanceMissionFolder, arg.MissionFolder, arg.UpdatedAt, arg.ID)
+	return err
+}
+
 const updateInstanceSettings = `-- name: UpdateInstanceSettings :exec
 UPDATE instances SET
     name = ?, cpu_count = ?, limit_fps = ?, cpu_affinity_mask = ?, extra_cli_flags_json = ?,

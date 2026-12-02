@@ -47,6 +47,13 @@ type Store struct {
 	// W executa as queries do sqlc no pool de escrita; R no pool de leitura.
 	W *dbq.Queries
 	R *dbq.Queries
+
+	locks InstanceLocks
+}
+
+// InstanceLocks devolve o coordenador de travas por instancia compartilhado entre settings e content.
+func (s *Store) InstanceLocks() *InstanceLocks {
+	return &s.locks
 }
 
 // DSN monta a string de conexao do modernc.org/sqlite com os pragmas da spec.

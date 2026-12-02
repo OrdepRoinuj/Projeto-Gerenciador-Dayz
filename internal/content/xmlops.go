@@ -134,6 +134,12 @@ func resolve(root *xmlpatch.Node, path []Step) (*xmlpatch.Node, error) {
 
 // ApplyXMLOps aplica operacoes minimas (xmlpatch) a um arquivo e grava no rascunho.
 func (s *Service) ApplyXMLOps(ctx context.Context, id, rel string, ops []XMLOp, expectRev int64, by string) (int64, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+
 	key, err := CleanRelPath(rel)
 	if err != nil {
 		return 0, err

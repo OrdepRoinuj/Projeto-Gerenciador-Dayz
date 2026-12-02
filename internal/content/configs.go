@@ -455,6 +455,12 @@ func validateStrictXML(raw []byte) error {
 // SaveMissionConfig valida o caminho, aplica o bloqueio de arquivos estruturados, valida a sintaxe
 // JSON ou XML completa e grava o conteudo bruto exclusivamente no rascunho (nunca no disco).
 func (s *Service) SaveMissionConfig(ctx context.Context, id string, req SaveMissionConfigRequest, by string) (SaveMissionConfigResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return SaveMissionConfigResult{}, err
+	}
+	defer leave()
+
 	inst, err := s.instance(ctx, id)
 	if err != nil {
 		return SaveMissionConfigResult{}, err

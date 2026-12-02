@@ -385,6 +385,12 @@ func (s *Service) applyPatchBatch(editors map[string]*xmlpatch.Editor, created m
 // AddDefinition adiciona uma definicao em cfglimitsdefinition.xml ou grupo/membros em
 // cfglimitsdefinitionuser.xml no rascunho via xmlpatch.
 func (s *Service) AddDefinition(ctx context.Context, id string, req AddDefinitionRequest, by string) (DefinitionMutationResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return DefinitionMutationResult{}, err
+	}
+	defer leave()
+
 	meta, err := resolveDefKind(req.Kind)
 	if err != nil {
 		return DefinitionMutationResult{}, err
@@ -535,6 +541,12 @@ func (s *Service) AddDefinition(ctx context.Context, id string, req AddDefinitio
 // cfglimitsdefinitionuser.xml no rascunho via xmlpatch, podendo propagar o rename em cascata
 // para todos os arquivos de types (db/ + <ce>) e cfglimitsdefinitionuser.xml de forma atomica.
 func (s *Service) RenameDefinition(ctx context.Context, id string, req RenameDefinitionRequest, by string) (DefinitionMutationResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return DefinitionMutationResult{}, err
+	}
+	defer leave()
+
 	meta, err := resolveDefKind(req.Kind)
 	if err != nil {
 		return DefinitionMutationResult{}, err
@@ -666,6 +678,12 @@ func (s *Service) RenameDefinition(ctx context.Context, id string, req RenameDef
 // cfglimitsdefinitionuser.xml) no rascunho via xmlpatch. Bloqueia com ErrDefinitionInUse (412)
 // se houver referencias ativas e nem force nem remove_usages estiverem marcados.
 func (s *Service) DeleteDefinition(ctx context.Context, id string, req DeleteDefinitionRequest, by string) (DefinitionMutationResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return DefinitionMutationResult{}, err
+	}
+	defer leave()
+
 	meta, err := resolveDefKind(req.Kind)
 	if err != nil {
 		return DefinitionMutationResult{}, err
