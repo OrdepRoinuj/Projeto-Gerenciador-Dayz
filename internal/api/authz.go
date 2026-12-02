@@ -102,6 +102,8 @@ var policies = map[string]policy{
 	"GET /v1/instances/{id}/content/configs":                   inst(auth.RoleViewer),
 	"GET /v1/instances/{id}/content/configs/file":              inst(auth.RoleViewer),
 	"PUT /v1/instances/{id}/content/configs/file":              inst(auth.RoleAdmin),
+	"GET /v1/instances/{id}/content/territories":               inst(auth.RoleViewer),
+	"POST /v1/instances/{id}/content/territories/zone":         inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/content/publish":                  inst(auth.RoleAdmin),
 	"GET /v1/instances/{id}/content/diff":                      inst(auth.RoleViewer),
 	"GET /v1/instances/{id}/content/history":                   inst(auth.RoleViewer),

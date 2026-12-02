@@ -29,8 +29,9 @@ import { ContentWeather } from "./pages/ContentWeather";
 import { ContentGameplay } from "./pages/ContentGameplay";
 import { ContentLoadout } from "./pages/ContentLoadout";
 
-// O Leaflet so baixa quando alguem abre Spawns no mapa.
+// O Leaflet so baixa quando alguem abre Spawns no mapa ou Territorios.
 const ContentMap = lazy(() => import("./pages/ContentMap").then((m) => ({ default: m.ContentMap })));
+const ContentTerritories = lazy(() => import("./pages/ContentTerritories").then((m) => ({ default: m.ContentTerritories })));
 
 export function App() {
   const { status } = useAuth();
@@ -84,6 +85,7 @@ export function App() {
         <Route path="/content/:slug/gameplay" element={<ContentGameplay />} />
         <Route path="/content/:slug/loadout" element={<ContentLoadout />} />
         <Route path="/content/:slug/map" element={<Suspense fallback={<p className="muted">Carregando o mapa…</p>}><ContentMap /></Suspense>} />
+        <Route path="/content/:slug/territories" element={<Suspense fallback={<p className="muted">Carregando territórios…</p>}><ContentTerritories /></Suspense>} />
         <Route path="*" element={<Navigate to="/ops/overview" replace />} />
       </Route>
     </Routes>

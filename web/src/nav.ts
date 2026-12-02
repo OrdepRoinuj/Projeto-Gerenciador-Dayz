@@ -58,6 +58,7 @@ export const areas: Area[] = [
       { id: "loadout", label: "Loadout de spawn", path: "/content/:slug/loadout", min: "viewer", scope: "any", icon: "box" },
       { id: "configs", label: "Configs da missão", path: "/content/:slug/configs", min: "viewer", scope: "any", icon: "sliders" },
       { id: "map", label: "Spawns no mapa", path: "/content/:slug/map", min: "viewer", scope: "any", icon: "grid" },
+      { id: "territories", label: "Territórios", path: "/content/:slug/territories", min: "viewer", scope: "any", icon: "grid" },
       { id: "validate", label: "Validador", path: "/content/:slug/validate", min: "viewer", scope: "any", icon: "shield" },
       { id: "publish", label: "Rascunho e publicação", path: "/content/:slug/publish", min: "viewer", scope: "any", icon: "archive" },
     ],

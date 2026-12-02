@@ -35,6 +35,8 @@ type ContentControl interface {
 	ListMissionConfigs(ctx context.Context, id string) (content.MissionConfigsList, error)
 	ReadMissionConfig(ctx context.Context, id, relPath string) (content.MissionConfigFile, error)
 	SaveMissionConfig(ctx context.Context, id string, req content.SaveMissionConfigRequest, by string) (content.SaveMissionConfigResult, error)
+	Territories(ctx context.Context, id string) (content.TerritoriesView, error)
+	SaveTerritoryZone(ctx context.Context, id string, req content.SaveTerritoryZoneRequest, by string) (content.TerritoryMutationResult, error)
 	Publish(ctx context.Context, id, by string, restart bool) (content.PublishResult, error)
 	Diff(ctx context.Context, id, rel string) (content.ThreeWay, error)
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
@@ -139,6 +141,8 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/instances/{id}/content/configs", s.contentConfigsList)
 	mux.HandleFunc("GET /v1/instances/{id}/content/configs/file", s.contentConfigRead)
 	mux.HandleFunc("PUT /v1/instances/{id}/content/configs/file", s.contentConfigSave)
+	mux.HandleFunc("GET /v1/instances/{id}/content/territories", s.contentTerritories)
+	mux.HandleFunc("POST /v1/instances/{id}/content/territories/zone", s.contentTerritoryZone)
 	mux.HandleFunc("POST /v1/instances/{id}/content/publish", s.contentPublish)
 	mux.HandleFunc("GET /v1/instances/{id}/content/diff", s.contentDiff)
 	mux.HandleFunc("GET /v1/instances/{id}/content/history", s.contentHistory)
@@ -640,6 +644,45 @@ func (s *Server) contentConfigSave(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		writeConfigErr(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentTerritories(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	v, err := s.Content.Territories(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) contentTerritoryZone(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.SaveTerritoryZoneRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.SaveTerritoryZone(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.territories_save", err, map[string]any{
+		"file":        req.File,
+		"action":      req.Action,
+		"group_index": res.GroupIndex,
+		"zone_index":  res.ZoneIndex,
+		"name":        req.Name,
+		"x":           req.X,
+		"z":           req.Z,
+		"r":           req.R,
+	})
+	if err != nil {
+		writeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

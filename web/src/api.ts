@@ -767,6 +767,96 @@ export function saveMissionConfig(slug: string, req: SaveMissionConfigRequest): 
   return api<SaveMissionConfigResult>(`/v1/instances/${encodeURIComponent(slug)}/content/configs/file`, { method: "PUT", body: req });
 }
 
+export type TerritoryCategory = "infected" | "wolves" | "bears" | "fauna";
+
+export interface TerritoryZone {
+  group_index: number;
+  zone_index: number;
+  name: string;
+  smin: number;
+  smax: number;
+  dmin: number;
+  dmax: number;
+  x: number;
+  z: number;
+  r: number;
+  line?: number;
+}
+
+export interface TerritoryGroup {
+  index: number;
+  color_raw?: string;
+  color_hex: string;
+  line?: number;
+  zones: TerritoryZone[];
+}
+
+export interface EnvTerritoryDef {
+  type: string;
+  name: string;
+  behavior?: string;
+  usables: string[];
+  category: TerritoryCategory;
+}
+
+export interface TerritoryFile {
+  path: string;
+  name: string;
+  category: TerritoryCategory;
+  registered: boolean;
+  in_draft: boolean;
+  color_hex: string;
+  zone_count: number;
+  groups: TerritoryGroup[];
+  warnings?: string[];
+}
+
+export interface TerritoriesView {
+  draft_rev: number;
+  world: string;
+  world_size: number;
+  world_size_source: string;
+  has_map_image: boolean;
+  has_env_config: boolean;
+  env_config_in_draft: boolean;
+  definitions: EnvTerritoryDef[];
+  files: TerritoryFile[];
+  warnings: string[];
+}
+
+export interface SaveTerritoryZoneRequest {
+  action: "add" | "update" | "delete";
+  file: string;
+  group_index: number;
+  zone_index: number;
+  name: string;
+  smin: number;
+  smax: number;
+  dmin: number;
+  dmax: number;
+  x: number;
+  z: number;
+  r: number;
+  draft_rev: number;
+}
+
+export interface TerritoryMutationResult {
+  draft_rev: number;
+  files: string[];
+  file: string;
+  action: "add" | "update" | "delete";
+  group_index: number;
+  zone_index: number;
+}
+
+export function getTerritories(slug: string): Promise<TerritoriesView> {
+  return api<TerritoriesView>(`/v1/instances/${encodeURIComponent(slug)}/content/territories`);
+}
+
+export function saveTerritoryZone(slug: string, req: SaveTerritoryZoneRequest): Promise<TerritoryMutationResult> {
+  return api<TerritoryMutationResult>(`/v1/instances/${encodeURIComponent(slug)}/content/territories/zone`, { method: "POST", body: req });
+}
+
 export interface DepotVersion {
   workshop_id: string;
   name: string;
