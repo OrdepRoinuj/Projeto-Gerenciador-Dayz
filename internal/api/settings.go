@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -18,6 +20,8 @@ import (
 type SettingsControl interface {
 	Current(ctx context.Context, id string) (settings.Snapshot, dbq.Instance, error)
 	Set(ctx context.Context, id string, assignments []string, reason, by string) (settings.Result, error)
+	ListMissions(ctx context.Context, id string) (settings.MissionsView, error)
+	SetMission(ctx context.Context, id, mission, by string) (settings.MissionResult, error)
 	Record(ctx context.Context, id, reason, by string) (int64, error)
 	History(ctx context.Context, id string) ([]dbq.ConfigRevision, error)
 	Diff(ctx context.Context, id string, a, b int64) (string, error)
@@ -35,6 +39,11 @@ type ConfigView struct {
 type ConfigSet struct {
 	Set    []string `json:"set"`
 	Reason string   `json:"reason,omitempty"`
+}
+
+// MissionSet e o corpo exclusivo de PUT /v1/instances/{id}/config/mission.
+type MissionSet struct {
+	Mission string `json:"mission"`
 }
 
 // ConfigRestore e o corpo de POST .../config/restore.
@@ -64,6 +73,8 @@ type RConResponse struct {
 func (s *Server) routesSettings(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/instances/{id}/config", s.getConfig)
 	mux.HandleFunc("POST /v1/instances/{id}/config", s.setConfig)
+	mux.HandleFunc("GET /v1/instances/{id}/missions", s.listMissions)
+	mux.HandleFunc("PUT /v1/instances/{id}/config/mission", s.setMission)
 	mux.HandleFunc("GET /v1/instances/{id}/config/history", s.configHistory)
 	mux.HandleFunc("GET /v1/instances/{id}/config/diff", s.configDiff)
 	mux.HandleFunc("POST /v1/instances/{id}/config/restore", s.configRestore)
@@ -138,6 +149,58 @@ func (s *Server) setConfig(w http.ResponseWriter, r *http.Request) {
 func keyOf(a string) string {
 	k, _, _ := strings.Cut(a, "=")
 	return k
+}
+
+// decodeStrict decodifica JSON rejeitando campos desconhecidos e objetos extras.
+func decodeStrict(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: conteudo extra apos o objeto JSON"))
+		return false
+	}
+	return true
+}
+
+func (s *Server) listMissions(w http.ResponseWriter, r *http.Request) {
+	if !s.settingsOrErr(w) {
+		return
+	}
+	view, err := s.Settings.ListMissions(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) setMission(w http.ResponseWriter, r *http.Request) {
+	if !s.settingsOrErr(w) {
+		return
+	}
+	var req MissionSet
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Settings.SetMission(s.opCtx(), id, req.Mission, actorOf(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if res.Changed {
+		s.record(r, id, "instance.mission_change", nil, map[string]any{
+			"previous_mission": res.PreviousMission,
+			"mission":          res.Mission,
+			"rev":              res.Rev,
+			"pending_restart":  res.PendingRestart,
+		})
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) configHistory(w http.ResponseWriter, r *http.Request) {

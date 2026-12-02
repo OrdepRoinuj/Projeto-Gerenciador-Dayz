@@ -574,3 +574,53 @@ func TestContentCommands(t *testing.T) {
 	assert.Contains(t, actions, "content.discard")
 	assert.Contains(t, actions, "content.fix")
 }
+
+func TestInstanceConfigMissionsCLI(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	_, errOut, code := h.ord(t, "Senha#Admin\n", "instance", "create", "mis_1", "--name", "Missao CLI",
+		"--map", "chernarusplus", "--admin-password-stdin", "--wait")
+	require.Zero(t, code, errOut)
+
+	inst, err := h.st.R.GetInstance(ctx, "mis_1")
+	require.NoError(t, err)
+	mpDir := filepath.Join(inst.RootPath, "server", "mpmissions")
+	altDir := filepath.Join(mpDir, "custom.chernarusplus")
+	require.NoError(t, os.MkdirAll(filepath.Join(altDir, "db"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(altDir, "init.c"), []byte("void main(){}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(altDir, "db", "types.xml"), []byte("<types/>\n"), 0o600))
+
+	// Lista missoes com --json.
+	out, errOut, code := h.ord(t, "", "instance", "config", "missions", "mis_1", "--json")
+	require.Zero(t, code, errOut)
+	var view settings.MissionsView
+	require.NoError(t, json.Unmarshal([]byte(out), &view))
+	assert.Equal(t, inst.MissionFolder, view.Current)
+	assert.False(t, view.HasContentDraft)
+	var names []string
+	for _, m := range view.Missions {
+		names = append(names, m.Name)
+	}
+	assert.Contains(t, names, "custom.chernarusplus")
+
+	// Recusa flags de outros parametros ou argumentos extras na mesma invocacao.
+	_, _, code = h.ord(t, "", "instance", "config", "set-mission", "mis_1", "custom.chernarusplus", "--reason", "extra")
+	assert.Equal(t, cli.ExitUsage, code)
+	_, _, code = h.ord(t, "", "instance", "config", "set-mission", "mis_1", "custom.chernarusplus", "hostname=Outro")
+	assert.Equal(t, cli.ExitUsage, code)
+	_, _, code = h.ord(t, "", "instance", "config", "set-mission", "mis_1", "mission_folder=custom.chernarusplus")
+	assert.Equal(t, cli.ExitUsage, code)
+
+	// Fluxo generico config set tambem recusa chave de missao.
+	_, _, code = h.ord(t, "", "instance", "config", "set", "mis_1", "mission_folder=custom.chernarusplus")
+	assert.Equal(t, cli.ExitUsage, code)
+
+	// Altera exclusivamente a missao com --json.
+	out, errOut, code = h.ord(t, "", "instance", "config", "set-mission", "mis_1", "custom.chernarusplus", "--json")
+	require.Zero(t, code, errOut)
+	var res settings.MissionResult
+	require.NoError(t, json.Unmarshal([]byte(out), &res))
+	assert.True(t, res.Changed)
+	assert.Equal(t, "custom.chernarusplus", res.Mission)
+	assert.Equal(t, inst.MissionFolder, res.PreviousMission)
+}

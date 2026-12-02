@@ -316,6 +316,40 @@ export interface Settings {
   keys: string[];
 }
 
+export interface InstanceMission {
+  name: string;
+  has_init: boolean;
+  has_economy_core: boolean;
+  has_types: boolean;
+  has_storage: boolean;
+}
+
+export interface InstanceMissionsResponse {
+  current: string;
+  has_content_draft: boolean;
+  missions: InstanceMission[];
+}
+
+export interface SetInstanceMissionResponse {
+  rev: number;
+  changed: boolean;
+  previous_mission: string;
+  mission: string;
+  pending_restart: boolean;
+}
+
+export function getInstanceMissions(slug: string): Promise<InstanceMissionsResponse> {
+  return api<InstanceMissionsResponse>(`/v1/instances/${encodeURIComponent(slug)}/missions`);
+}
+
+export function setInstanceMission(slug: string, mission: string, otp?: string): Promise<SetInstanceMissionResponse> {
+  return api<SetInstanceMissionResponse>(`/v1/instances/${encodeURIComponent(slug)}/config/mission`, {
+    method: "PUT",
+    body: { mission },
+    otp,
+  });
+}
+
 export interface Revision {
   rev: number;
   reason: string | null;
