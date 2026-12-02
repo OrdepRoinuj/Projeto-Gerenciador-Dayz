@@ -44,6 +44,14 @@ func (s *Service) now() time.Time {
 	return time.Now()
 }
 
+func (s *Service) enterMutation(id string) (func(), error) {
+	leave, ok := s.Store.InstanceLocks().TryEnterMutation(id)
+	if !ok {
+		return nil, cli.Codef(cli.ExitConflict, "troca de missao em andamento na instancia %s; tente novamente apos a conclusao", id)
+	}
+	return leave, nil
+}
+
 // MissionDir e a pasta da missao da instancia (spec §4.4).
 func MissionDir(inst dbq.Instance) string {
 	return filepath.Join(inst.RootPath, "server", "mpmissions", inst.MissionFolder)
@@ -237,6 +245,12 @@ func ptr(s string) *string { return &s }
 // change roda fn numa transacao com a concorrencia otimista do rascunho.
 func (s *Service) change(ctx context.Context, id, rel string, expectRev int64, by string,
 	fn func(q *dbq.Queries, key string, disk []byte, exists bool) error) (int64, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+
 	key, err := CleanRelPath(rel)
 	if err != nil {
 		return 0, err
@@ -277,6 +291,12 @@ func (s *Service) change(ctx context.Context, id, rel string, expectRev int64, b
 // saveBatch grava varios arquivos no rascunho numa unica transacao SQLite com concorrencia
 // otimista: ou todos os arquivos do lote sao gravados juntos, ou nenhum muda no rascunho.
 func (s *Service) saveBatch(ctx context.Context, id string, files map[string][]byte, expectRev int64, by string) (int64, []string, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer leave()
+
 	if len(files) == 0 {
 		return expectRev, []string{}, nil
 	}
@@ -372,6 +392,12 @@ func (s *Service) saveBatch(ctx context.Context, id string, files map[string][]b
 
 // Discard apaga o rascunho inteiro.
 func (s *Service) Discard(ctx context.Context, id string) (int64, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, err
+	}
+	defer leave()
+
 	if _, err := s.instance(ctx, id); err != nil {
 		return 0, err
 	}

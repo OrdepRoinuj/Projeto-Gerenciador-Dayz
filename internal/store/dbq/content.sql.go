@@ -36,6 +36,17 @@ func (q *Queries) BumpDraft(ctx context.Context, arg BumpDraftParams) (int64, er
 	return result.RowsAffected()
 }
 
+const countApplyingBatchesForInstance = `-- name: CountApplyingBatchesForInstance :one
+SELECT COUNT(*) FROM content_batches WHERE instance_id = ? AND status = 'applying'
+`
+
+func (q *Queries) CountApplyingBatchesForInstance(ctx context.Context, instanceID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countApplyingBatchesForInstance, instanceID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countDraftFiles = `-- name: CountDraftFiles :one
 SELECT COUNT(*) FROM content_draft_files WHERE instance_id = ?
 `

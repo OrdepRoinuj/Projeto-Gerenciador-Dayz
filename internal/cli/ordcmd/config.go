@@ -170,7 +170,82 @@ func configCmd(g *globals) *cobra.Command {
 			return g.emit(res, func(io.Writer) {})
 		},
 	}
-	c.AddCommand(get, set, history, diff, restore)
+
+	missions := &cobra.Command{
+		Use:   "missions <slug>",
+		Short: "Lista as pastas de missao disponiveis em server/mpmissions/",
+		Args:  exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cl, err := g.client()
+			if err != nil {
+				return err
+			}
+			view, err := cl.ListMissions(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			return g.emit(view, func(w io.Writer) {
+				fmt.Fprintf(w, "Missao ativa: %s\n", view.Current)
+				if view.HasContentDraft {
+					fmt.Fprintln(w, "Aviso: ha rascunho ativo no Editor de Conteudo (troca de missao bloqueada ate publicar ou descartar).")
+				}
+				if len(view.Missions) == 0 {
+					fmt.Fprintln(w, "nenhuma pasta de missao encontrada em server/mpmissions/")
+					return
+				}
+				tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(tw, "ATIVA\tPASTA\tINIT.C\tECONOMY_CORE\tTYPES.XML\tSTORAGE_1")
+				yn := func(b bool) string {
+					if b {
+						return "sim"
+					}
+					return "nao"
+				}
+				for _, m := range view.Missions {
+					mark := ""
+					if m.Name == view.Current {
+						mark = "*"
+					}
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", mark, m.Name, yn(m.HasInit), yn(m.HasEconomyCore), yn(m.HasTypes), yn(m.HasStorage))
+				}
+				_ = tw.Flush()
+			})
+		},
+	}
+
+	var missionOTP string
+	setMission := &cobra.Command{
+		Use:   "set-mission <slug> <pasta>",
+		Short: "Altera exclusivamente o diretorio da missao ativa (sem outros parametros; vale no proximo restart)",
+		Args:  exactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.Contains(args[1], "=") {
+				return cli.Codef(cli.ExitUsage, "uso exclusivo: informe apenas o nome da pasta de missao (sem chave=valor)")
+			}
+			cl, err := g.client()
+			if err != nil {
+				return err
+			}
+			res, err := cl.SetMission(cmd.Context(), args[0], args[1], missionOTP)
+			if err != nil {
+				return err
+			}
+			if !res.Changed {
+				g.info("instancia %s ja esta usando a missao %s (nenhuma alteracao)", args[0], res.Mission)
+			} else {
+				msg := fmt.Sprintf("missao de %s alterada: %s -> %s (revisao %d)", args[0], res.PreviousMission, res.Mission, res.Rev)
+				if res.PendingRestart {
+					msg += "; a instancia esta rodando: a mudanca vale no proximo restart"
+				}
+				g.info("%s", msg)
+				g.info("aviso: storage_1 permanece na pasta anterior (%s) e nao e movido nem apagado automaticamente", res.PreviousMission)
+			}
+			return g.emit(res, func(io.Writer) {})
+		},
+	}
+	setMission.Flags().StringVar(&missionOTP, "otp", "", "codigo TOTP para autenticacao MFA (quando exigido)")
+
+	c.AddCommand(get, set, history, diff, restore, missions, setMission)
 	return c
 }
 

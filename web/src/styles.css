@@ -950,3 +950,128 @@ input.invalid { border-color: var(--red); }
     grid-template-columns: 1fr;
   }
 }
+
+/* CR-003: Card isolado de Diretorio da Missao (mpmissions) */
+.mission-card {
+  border-color: var(--red-line);
+  background: linear-gradient(180deg, rgba(229, 56, 59, 0.05), transparent 120px), var(--panel);
+}
+.mission-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mission-head h2 {
+  margin-bottom: 4px;
+}
+.mission-head p {
+  margin: 0;
+}
+.mission-current {
+  border-color: var(--red-line);
+  color: var(--text);
+}
+.mission-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mission-select-label {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.mission-select-label select {
+  width: 100%;
+}
+.mission-submit-btn {
+  flex: none;
+  white-space: nowrap;
+}
+.mission-integrity {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mission-badge {
+  height: auto;
+  min-height: 26px;
+  padding: 4px 10px;
+  text-transform: none;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--line-2);
+}
+.mission-badge.ok {
+  border-color: rgba(91, 214, 140, 0.35);
+}
+.mission-badge.warn {
+  border-color: rgba(242, 169, 59, 0.4);
+}
+.mission-badge.neutral {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.mission-badge-state {
+  font-size: 11px;
+  opacity: 0.85;
+}
+.mission-banner {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.mission-banner.warn-banner {
+  border-color: rgba(242, 169, 59, 0.45);
+  background: rgba(242, 169, 59, 0.08);
+  color: var(--text);
+}
+.mission-banner.warn-banner strong {
+  color: var(--warn);
+}
+.mission-banner.bad-banner {
+  border-color: var(--red-line);
+  background: var(--red-soft);
+  color: var(--bad);
+  font-weight: 600;
+}
+.mission-banner.info-banner {
+  border-color: var(--line-2);
+  color: var(--text-2);
+}
+.mission-lifecycle-note {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-2);
+}
+.mission-lifecycle-note p {
+  margin: 0;
+  line-height: 1.5;
+}
+.mission-pending-banner {
+  margin-bottom: 0;
+}
+.form-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+@media (max-width: 767px) {
+  .mission-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .mission-select-label {
+    flex-basis: auto;
+  }
+  .mission-submit-btn {
+    width: 100%;
+  }
+}

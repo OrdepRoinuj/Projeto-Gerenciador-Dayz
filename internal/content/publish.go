@@ -131,6 +131,12 @@ func running(status string) bool {
 // pending_publish (aplicado no proximo boot); com restart, confere conflitos antes de parar e
 // aplica com a instancia parada, antes de subir de novo.
 func (s *Service) Publish(ctx context.Context, id, by string, restart bool) (PublishResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	defer leave()
+
 	inst, err := s.instance(ctx, id)
 	if err != nil {
 		return PublishResult{}, err
@@ -223,6 +229,13 @@ func (s *Service) markConflict(ctx context.Context, id string, paths []string) e
 // pending_publish e aplicado agora. Conflito ou falha nunca impedem o boot: o rascunho vira
 // conflict, sai um alerta e o servidor sobe com os arquivos do disco.
 func (s *Service) ApplyPending(ctx context.Context, inst dbq.Instance) {
+	leave, err := s.enterMutation(inst.ID)
+	if err != nil {
+		s.event(inst.ID, "content.publish_failed", map[string]any{"error": err.Error()})
+		return
+	}
+	defer leave()
+
 	d, err := s.Store.R.GetDraft(ctx, inst.ID)
 	if err != nil || d.Status != "pending_publish" {
 		return
@@ -567,6 +580,12 @@ func (s *Service) History(ctx context.Context, id, rel string) ([]Revision, erro
 // Revert cria um rascunho com o conteudo anterior a uma revisao (ou a todo um lote, de forma
 // atomica). O rascunho passa pelo mesmo ciclo de validacao e publicacao (spec 13.3).
 func (s *Service) Revert(ctx context.Context, id, revisionID, batchID, by string) (int64, []string, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer leave()
+
 	inst, err := s.instance(ctx, id)
 	if err != nil {
 		return 0, nil, err

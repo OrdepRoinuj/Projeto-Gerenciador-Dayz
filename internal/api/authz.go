@@ -76,6 +76,8 @@ var policies = map[string]policy{
 	"GET /v1/instances/{id}/players":                inst(auth.RoleViewer), // IP e GUID so para Moderator+
 	"GET /v1/instances/{id}/config":                 inst(auth.RoleViewer), // senhas sempre mascaradas
 	"POST /v1/instances/{id}/config":                inst(auth.RoleAdmin),  // chaves de senha pedem MFA no handler
+	"GET /v1/instances/{id}/missions":               inst(auth.RoleViewer),
+	"PUT /v1/instances/{id}/config/mission":         inst(auth.RoleAdmin).withMFA(),
 	"GET /v1/instances/{id}/config/history":         inst(auth.RoleViewer),
 	"GET /v1/instances/{id}/config/diff":            inst(auth.RoleViewer),
 	"POST /v1/instances/{id}/config/restore":        inst(auth.RoleAdmin),

@@ -251,6 +251,12 @@ func (s *Service) EconomyCore(ctx context.Context, id string) (EconomyCoreView, 
 // SaveEconomyCoreCE adiciona ou remove um <file name="..." type="..."/> dentro de <ce folder="...">
 // em cfgeconomycore.xml no rascunho via xmlpatch.
 func (s *Service) SaveEconomyCoreCE(ctx context.Context, id string, req EconomyCoreCERequest, by string) (EconomyCoreMutationResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return EconomyCoreMutationResult{}, err
+	}
+	defer leave()
+
 	action := lower(strings.TrimSpace(req.Action))
 	if action != "add" && action != "remove" {
 		return EconomyCoreMutationResult{}, cli.Codef(cli.ExitUsage, "acao invalida: %q (use add ou remove)", req.Action)
@@ -385,6 +391,12 @@ func validateRootClassAttr(val, label string) (string, error) {
 // SaveRootClass adiciona, atualiza ou remove um <rootclass> dentro de <classes> em
 // cfgeconomycore.xml no rascunho via xmlpatch, preservando o restante do arquivo byte a byte.
 func (s *Service) SaveRootClass(ctx context.Context, id string, req RootClassRequest, by string) (EconomyCoreMutationResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return EconomyCoreMutationResult{}, err
+	}
+	defer leave()
+
 	action := lower(strings.TrimSpace(req.Action))
 	if action != "add" && action != "update" && action != "delete" {
 		return EconomyCoreMutationResult{}, cli.Codef(cli.ExitUsage, "acao invalida: %q (use add, update ou delete)", req.Action)
@@ -509,6 +521,12 @@ func indentFragment(frag, indent, nl string) string {
 // dentro do rascunho e registra automaticamente o destino em cfgeconomycore.xml via xmlpatch.
 // Operacao 100% atomica em 2 fases via applyPatchBatch + saveBatch; nunca toca o disco.
 func (s *Service) SplitTypes(ctx context.Context, id string, req SplitTypesRequest, by string) (SplitTypesResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return SplitTypesResult{}, err
+	}
+	defer leave()
+
 	mode := lower(strings.TrimSpace(req.Mode))
 	if mode != "move" && mode != "copy" {
 		return SplitTypesResult{}, cli.Codef(cli.ExitUsage, "modo invalido: %q (use move ou copy)", req.Mode)

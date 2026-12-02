@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -27,9 +28,13 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
+// ErrMissionExclusive indica tentativa de alterar a missao pelo fluxo generico de configuracao.
+var ErrMissionExclusive = errors.New("settings: o diretorio da missao so pode ser alterado pela operacao exclusiva de troca de missao")
+
 // InstanceSettings sao os campos de instances que afetam o boot ou a automacao.
 type InstanceSettings struct {
 	Name               string   `json:"name"`
+	MissionFolder      string   `json:"mission_folder,omitempty"`
 	CPUCount           int64    `json:"cpu_count"`
 	LimitFPS           int64    `json:"limit_fps"`
 	CPUAffinityMask    *string  `json:"cpu_affinity_mask"`
@@ -104,6 +109,37 @@ type Service struct {
 	Mods  Downloader
 	Log   *slog.Logger
 	Now   func() time.Time
+
+	mu          sync.Mutex
+	instMu      map[string]*sync.Mutex
+	beforeWrite func(instanceID string) // gancho interno para testes de concorrencia
+}
+
+func (s *Service) instanceMutex(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.instMu == nil {
+		s.instMu = map[string]*sync.Mutex{}
+	}
+	m := s.instMu[id]
+	if m == nil {
+		m = &sync.Mutex{}
+		s.instMu[id] = m
+	}
+	return m
+}
+
+func (s *Service) enterMutation(id string) (func(), error) {
+	leave, ok := s.Store.InstanceLocks().TryEnterMutation(id)
+	if !ok {
+		return nil, cli.Codef(cli.ExitConflict, "troca de missao em andamento na instancia %s; tente novamente apos a conclusao", id)
+	}
+	im := s.instanceMutex(id)
+	im.Lock()
+	return func() {
+		im.Unlock()
+		leave()
+	}, nil
 }
 
 func (s *Service) now() time.Time {
@@ -148,7 +184,7 @@ func current(ctx context.Context, q *dbq.Queries, id string) (Snapshot, dbq.Inst
 	}
 	snap := Snapshot{
 		Instance: InstanceSettings{
-			Name: inst.Name, CPUCount: inst.CpuCount, LimitFPS: inst.LimitFps, CPUAffinityMask: inst.CpuAffinityMask, ExtraFlags: flags,
+			Name: inst.Name, MissionFolder: inst.MissionFolder, CPUCount: inst.CpuCount, LimitFPS: inst.LimitFps, CPUAffinityMask: inst.CpuAffinityMask, ExtraFlags: flags,
 			AutoUpdateServer: inst.AutoUpdateServer == 1, AutoUpdateMods: inst.AutoUpdateMods == 1, UpdateMode: inst.UpdateMode,
 			RestartCron: inst.RestartCron, ShutdownWarnMins: warn, KickBeforeShutdown: inst.KickBeforeShutdown == 1,
 			BackupBeforeUpdate: inst.BackupBeforeUpd == 1, BackupRetention: inst.BackupRetention, BackupCron: inst.BackupCron,
@@ -402,11 +438,33 @@ type Result struct {
 
 var rconPwRe = regexp.MustCompile(`^[A-Za-z0-9]{8,64}$`)
 
+func isMissionKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "mission", "mission_folder", "mission_template", "template",
+		"extra.mission", "extra.mission_folder", "extra.mission_template", "extra.template", "extra.missions":
+		return true
+	}
+	return false
+}
+
 // Set aplica "chave=valor" (varios de uma vez, atomico) e grava uma revisao.
 func (s *Service) Set(ctx context.Context, id string, assignments []string, reason, by string) (Result, error) {
 	if len(assignments) == 0 {
 		return Result{}, usage("nada para alterar: use chave=valor")
 	}
+	for _, a := range assignments {
+		key, _, ok := strings.Cut(a, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if ok && isMissionKey(key) {
+			return Result{}, cli.WithCode(cli.ExitUsage, fmt.Errorf("%w (chave %q)", ErrMissionExclusive, key))
+		}
+	}
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return Result{}, err
+	}
+	defer leave()
+
 	snap, inst, err := s.Current(ctx, id)
 	if err != nil {
 		return Result{}, err
@@ -601,6 +659,12 @@ func (s *Service) revision(ctx context.Context, id string, rev int64) (Snapshot,
 
 // Restore cria uma revisao nova igual a rev, preservando as senhas atuais (spec §4.8).
 func (s *Service) Restore(ctx context.Context, id string, rev int64, by string) (Result, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return Result{}, err
+	}
+	defer leave()
+
 	snap, err := s.revision(ctx, id, rev)
 	if err != nil {
 		return Result{}, err
@@ -610,6 +674,11 @@ func (s *Service) Restore(ctx context.Context, id string, rev int64, by string) 
 		return Result{}, err
 	}
 	warnings := []string{}
+	if snap.Instance.MissionFolder != "" && snap.Instance.MissionFolder != cur.Instance.MissionFolder {
+		warnings = append(warnings, fmt.Sprintf("a revisao usava a missao %q; a missao atual %q foi mantida (troque pela operacao exclusiva de missao)",
+			snap.Instance.MissionFolder, cur.Instance.MissionFolder))
+	}
+	snap.Instance.MissionFolder = cur.Instance.MissionFolder
 	if snap.Secrets.HasPassword != cur.Secrets.HasPassword {
 		warnings = append(warnings, "a revisao tinha senha de entrada "+map[bool]string{true: "definida", false: "vazia"}[snap.Secrets.HasPassword]+
 			"; as senhas atuais foram mantidas (use 'config set password=' para mudar)")

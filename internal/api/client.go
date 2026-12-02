@@ -92,6 +92,10 @@ func (c *Client) prepare(req *http.Request) {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	return c.doHeaders(ctx, method, path, body, nil, out)
+}
+
+func (c *Client) doHeaders(ctx context.Context, method, path string, body any, headers map[string]string, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -105,6 +109,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return err
 	}
 	c.prepare(req)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -407,6 +414,20 @@ func (c *Client) GetConfig(ctx context.Context, id string) (ConfigView, error) {
 func (c *Client) SetConfig(ctx context.Context, id string, req ConfigSet) (settings.Result, error) {
 	var out settings.Result
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/config", req, &out)
+}
+
+func (c *Client) ListMissions(ctx context.Context, id string) (settings.MissionsView, error) {
+	var out settings.MissionsView
+	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+url.PathEscape(id)+"/missions", nil, &out)
+}
+
+func (c *Client) SetMission(ctx context.Context, id, mission, otp string) (settings.MissionResult, error) {
+	var out settings.MissionResult
+	var hdr map[string]string
+	if code := strings.TrimSpace(otp); code != "" {
+		hdr = map[string]string{OTPHeader: code}
+	}
+	return out, c.doHeaders(ctx, http.MethodPut, "/v1/instances/"+url.PathEscape(id)+"/config/mission", MissionSet{Mission: mission}, hdr, &out)
 }
 
 func (c *Client) ConfigHistory(ctx context.Context, id string) ([]Revision, error) {

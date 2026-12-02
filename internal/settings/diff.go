@@ -18,11 +18,15 @@ func render(s Snapshot, inst dbq.Instance) (string, error) {
 		pw = masked
 	}
 	extra := string(s.Server.Extra)
+	mission := s.Instance.MissionFolder
+	if mission == "" {
+		mission = inst.MissionFolder
+	}
 	cfg, err := gamecfg.ServerDZ{
 		Hostname: s.Server.Hostname, Password: pw, AdminPassword: masked, MaxPlayers: int(s.Server.MaxPlayers),
 		InstanceID: int(s.Server.InstanceID), VerifySignatures: int(s.Server.VerifySignatures), Disable3rdPerson: s.Server.Disable3rdPerson,
 		DisableCrosshair: s.Server.DisableCrosshair, ServerTime: s.Server.ServerTime, TimeAccel: s.Server.TimeAccel, NightAccel: s.Server.NightAccel,
-		SteamQueryPort: int(inst.QueryPort), MissionFolder: inst.MissionFolder, ExtraJSON: extra,
+		SteamQueryPort: int(inst.QueryPort), MissionFolder: mission, ExtraJSON: extra,
 	}.Render()
 	if err != nil {
 		return "", err

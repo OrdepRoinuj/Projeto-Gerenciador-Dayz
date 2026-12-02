@@ -223,6 +223,12 @@ var ErrTypeNotFound = errors.New("content: tipo nao encontrado")
 // PatchTypes aplica alteracoes de tipos ao rascunho com edicoes minimas (xmlpatch): so os trechos
 // alterados mudam; o resto do arquivo fica byte a byte igual.
 func (s *Service) PatchTypes(ctx context.Context, id string, changes []TypeChange, expectRev int64, by string) (int64, []string, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer leave()
+
 	inst, err := s.instance(ctx, id)
 	if err != nil {
 		return 0, nil, err
