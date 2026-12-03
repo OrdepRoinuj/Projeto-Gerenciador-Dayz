@@ -339,3 +339,61 @@ func TestDaemonBootInvalidatesSessionsWithoutStoppingInstances(t *testing.T) {
 		assert.NotContains(t, logText, sec, "ordd.log nao pode conter tokens, hashes ou segredos")
 	}
 }
+
+func TestOpenDaemonLoadsOperationalPoliciesOnBoot(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "data", "ord.db")
+	key, err := secrets.GenerateKey()
+	require.NoError(t, err)
+
+	st, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+	require.NoError(t, st.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key: store.PolicyClientUpdateMaxDelaySec, Value: "120", UpdatedBy: "owner", UpdatedAt: 1000,
+	}))
+	require.NoError(t, st.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key: store.PolicyDepotKeepVersions, Value: "5", UpdatedBy: "owner", UpdatedAt: 1000,
+	}))
+	require.NoError(t, st.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key: store.PolicyLogRetentionDays, Value: "7", UpdatedBy: "owner", UpdatedAt: 1000,
+	}))
+	require.NoError(t, st.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key: store.PolicyWipeRetentionDays, Value: "15", UpdatedBy: "owner", UpdatedAt: 1000,
+	}))
+	require.NoError(t, st.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key: store.PolicySteamCMDRetries, Value: "6", UpdatedBy: "owner", UpdatedAt: 1000,
+	}))
+	require.NoError(t, st.Close())
+
+	envMap := map[string]string{
+		"ORD_ENV":        "development",
+		"ORD_DATA_DIR":   dir,
+		"ORD_DB_PATH":    dbPath,
+		"ORD_MASTER_KEY": hex.EncodeToString(key),
+	}
+	cfg, err := config.Load(nil, func(k string) string { return envMap[k] })
+	require.NoError(t, err)
+
+	d, closeLog, err := openDaemon(ctx, cfg, nil, testPipeName(t))
+	require.NoError(t, err)
+	defer func() {
+		_ = d.st.Close()
+		closeLog()
+	}()
+
+	require.NotNil(t, d.policies)
+	assert.Equal(t, 2*time.Minute, d.policies.ClientUpdateMaxDelay())
+	assert.Equal(t, 5, d.policies.DepotKeepVersions())
+	assert.Equal(t, 7, d.policies.LogRetentionDays())
+	assert.Equal(t, 15, d.policies.WipeRetentionDays())
+	assert.Equal(t, 6, d.policies.SteamCMDRetries())
+
+	assert.Same(t, d.policies, d.upd.Policies)
+	assert.Same(t, d.policies, d.bk.Policies)
+	assert.Same(t, d.policies, d.mods.Policies)
+	require.NotNil(t, d.mods.Runner.RetriesFunc)
+	assert.Equal(t, 6, d.mods.Runner.RetriesFunc())
+}

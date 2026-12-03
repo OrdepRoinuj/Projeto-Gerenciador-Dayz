@@ -301,3 +301,74 @@ func TestPreUpdateBackup(t *testing.T) {
 	e.svc.Wait()
 	assert.Empty(t, fb.kinds)
 }
+
+func TestDynamicClientUpdateMaxDelayPauseAndRace(t *testing.T) {
+	e := setup(t, 0)
+	ctx := context.Background()
+	pol := store.NewOperationalPolicies(e.st, e.svc.Cfg)
+	require.NoError(t, pol.Load(ctx))
+	e.svc.Policies = pol
+
+	_, err := e.st.Write.Exec(`UPDATE instances SET update_mode='scheduled', restart_cron='0 4 * * *' WHERE id='i1'`)
+	require.NoError(t, err)
+	e.addMod(t, "111", "mod", "1", "1", "2")
+
+	// Primeiro tick registra firstSeen; com padrao de 30m, 5m depois ainda nao aplica.
+	e.svc.Tick(ctx)
+	e.advance(5 * time.Minute)
+	e.svc.Tick(ctx)
+	e.svc.Wait()
+	assert.Zero(t, e.sup.count(), "com 30m padrao ainda nao venceu o prazo")
+
+	// Pausa o subsistema updates: atualizar politica NAO pode ignorar a pausa em Run.
+	e.svc.SetPaused(true)
+	shortDelay := int64(60)
+	_, _, err = pol.Update(ctx, store.OperationalPoliciesPatch{ClientUpdateMaxDelaySec: &shortDelay}, "owner")
+	require.NoError(t, err)
+
+	rctx, cancel := context.WithCancel(ctx)
+	e.svc.TickEvery = 15 * time.Millisecond
+	e.svc.InitialModDelay = time.Hour
+	e.svc.InitialServerDelay = time.Hour
+	done := make(chan struct{})
+	go func() {
+		e.svc.Run(rctx)
+		close(done)
+	}()
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	<-done
+	assert.Zero(t, e.sup.count(), "atualizar politica nao deve ignorar subsistema updates pausado")
+
+	// Ao retomar, o novo prazo dinamico (60s < 5m ja decorridos) aplica imediatamente no proximo Tick.
+	e.svc.SetPaused(false)
+	e.svc.Tick(ctx)
+	e.svc.Wait()
+	assert.Equal(t, 1, e.sup.count(), "novo client_update_max_delay_sec=60s aplicado a quente")
+
+	// Concorrencia sob -race: leituras de Tick simultaneas a Update/Reset da politica.
+	_, err = e.st.Write.Exec(`UPDATE instances SET update_mode='manual', restart_cron=NULL WHERE id='i1'`)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 25 {
+			d := int64(60 + (i%5)*60)
+			_, _, uerr := pol.Update(ctx, store.OperationalPoliciesPatch{ClientUpdateMaxDelaySec: &d}, "owner")
+			assert.NoError(t, uerr)
+			if i%5 == 0 {
+				_, _, rerr := pol.Reset(ctx, store.PolicyClientUpdateMaxDelaySec)
+				assert.NoError(t, rerr)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			e.svc.Tick(ctx)
+		}
+	}()
+	wg.Wait()
+	e.svc.Wait()
+}

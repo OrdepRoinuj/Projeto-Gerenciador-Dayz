@@ -35,6 +35,7 @@ var localSlugRe = regexp.MustCompile(`^[a-z0-9_]{2,40}$`)
 type Manager struct {
 	Cfg      *config.Config
 	Store    *store.Store
+	Policies *store.OperationalPolicies // opcional: leitura dinamica de depot_keep_versions
 	Queue    *jobs.Queue
 	Runner   *steamcmd.Runner
 	Workshop *workshop.Client

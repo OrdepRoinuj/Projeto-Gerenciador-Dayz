@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,4 +160,43 @@ func TestAppUpdateNeedsAccount(t *testing.T) {
 	assert.Equal(t, []string{"+force_install_dir", `C:\x\server`, "+login", "dono_dayz", "+app_update", "223350", "validate", "+quit"}, args)
 	assert.Equal(t, "anonymous", steamcmd.AppInfoArgs("223350", "")[1], "app_info sem conta configurada continua anonimo")
 	assert.Equal(t, "dono_dayz", steamcmd.AppInfoArgs("223350", "dono_dayz")[1])
+}
+
+func TestDynamicRetriesFuncAndRace(t *testing.T) {
+	r := fakeRunner(t, "transient_once")
+	r.Retries = 0
+	var dynamicRetries atomic.Int64
+	dynamicRetries.Store(0)
+	r.RetriesFunc = func() int { return int(dynamicRetries.Load()) }
+
+	// Com 0 retentativas, a falha transitoria inicial encerra na 1a tentativa.
+	res, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
+	require.Error(t, err)
+	assert.Equal(t, 1, res.Attempts)
+
+	// Atualiza dinamicamente para 2 retentativas sem recriar o Runner (resetando estado do fake).
+	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(t.TempDir(), "state2"))
+	dynamicRetries.Store(2)
+	res, err = r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Attempts)
+
+	// Leitura dinamica concorrente sob -race: alterando retries enquanto Run executa.
+	t.Setenv("ORD_FAKE_STEAM_MODE", "ok")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			dynamicRetries.Store(int64(i % 11))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			_, rerr := r.Run(context.Background(), steamcmd.AppInfoArgs("223350", ""), nil)
+			assert.NoError(t, rerr)
+		}
+	}()
+	wg.Wait()
 }

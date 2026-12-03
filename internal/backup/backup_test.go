@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -298,4 +299,97 @@ func TestCleanup(t *testing.T) {
 	assert.FileExists(t, filepath.Join(prof, "script_a.log"), "o mais recente de cada tipo fica, mesmo antigo")
 	assert.DirExists(t, w2.Path, "o snapshot de wipe mais recente fica")
 	assert.Positive(t, res.Freed)
+}
+
+func TestCleanupDynamicRetentionPauseAndRace(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	pol := store.NewOperationalPolicies(e.st, e.svc.Cfg)
+	require.NoError(t, pol.Load(ctx))
+	e.svc.Policies = pol
+
+	prof := filepath.Join(e.root, "profiles")
+	recent := filepath.Join(prof, "DayZServer_x64_1.RPT")
+	require.NoError(t, os.Chtimes(recent, e.now, e.now))
+	// Log com 5 dias de idade: mantido no padrao (14d), removido quando log_retention_days=2.
+	midLog := filepath.Join(prof, "DayZServer_x64_mid.RPT")
+	write(t, midLog, "log-5d")
+	fiveDaysAgo := e.now.Add(-5 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(midLog, fiveDaysAgo, fiveDaysAgo))
+
+	// Dois wipes: o mais antigo com 10 dias (mantido no padrao de 30d, removido com wipe_retention_days=5).
+	w1, err := e.svc.Wipe(ctx, "i1", backup.WipeWorld, "a")
+	require.NoError(t, err)
+	e.now = e.now.Add(2 * time.Hour)
+	write(t, filepath.Join(e.root, "server", "mpmissions", "ord.chernarusplus", "storage_1", "data", "x.bin"), "y")
+	w2, err := e.svc.Wipe(ctx, "i1", backup.WipeWorld, "a")
+	require.NoError(t, err)
+	e.now = e.now.Add(10 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(recent, e.now, e.now))
+	require.NoError(t, os.Chtimes(midLog, e.now.Add(-5*24*time.Hour), e.now.Add(-5*24*time.Hour)))
+
+	// Com padrao (14d / 30d), dry-run nao remove o log de 5d nem o wipe de 10d.
+	dry, err := e.svc.Cleanup(ctx, "i1", backup.Categories{Logs: true, Wipes: true}, true)
+	require.NoError(t, err)
+	assert.Empty(t, dry.Items)
+
+	// Override dinamico para 2d / 5d passa a selecionar ambos sem reiniciar o daemon.
+	logDays, wipeDays := int64(2), int64(5)
+	_, _, err = pol.Update(ctx, store.OperationalPoliciesPatch{
+		LogRetentionDays:  &logDays,
+		WipeRetentionDays: &wipeDays,
+	}, "owner")
+	require.NoError(t, err)
+
+	// Se o subsistema de manutencao estiver pausado, RunScheduled nao executa limpeza nem com politica alterada.
+	e.svc.SetPaused(true)
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		e.svc.RunScheduled(rctx, 10*time.Millisecond)
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	assert.FileExists(t, midLog, "subsistema pausado nao executa limpeza agendada")
+	assert.DirExists(t, w1.Path, "subsistema pausado nao remove wipes")
+	e.svc.SetPaused(false)
+
+	// Concorrencia sob -race: dry-run Cleanup enquanto politicas sao atualizadas/resetadas.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			l := int64(1 + (i % 10))
+			w := int64(1 + (i % 20))
+			_, _, uerr := pol.Update(ctx, store.OperationalPoliciesPatch{
+				LogRetentionDays:  &l,
+				WipeRetentionDays: &w,
+			}, "owner")
+			assert.NoError(t, uerr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_, cerr := e.svc.Cleanup(ctx, "i1", backup.Categories{Logs: true, Wipes: true}, true)
+			assert.NoError(t, cerr)
+		}
+	}()
+	wg.Wait()
+
+	// Reaplica 2d / 5d e executa limpeza real.
+	_, _, err = pol.Update(ctx, store.OperationalPoliciesPatch{
+		LogRetentionDays:  &logDays,
+		WipeRetentionDays: &wipeDays,
+	}, "owner")
+	require.NoError(t, err)
+	res, err := e.svc.Cleanup(ctx, "i1", backup.Categories{Logs: true, Wipes: true}, false)
+	require.NoError(t, err)
+	assert.Len(t, res.Items, 2)
+	assert.NoFileExists(t, midLog)
+	assert.NoDirExists(t, w1.Path)
+	assert.DirExists(t, w2.Path, "wipe mais recente permanece protegido")
 }

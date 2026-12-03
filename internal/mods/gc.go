@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
@@ -20,6 +21,16 @@ type VersionInfo struct {
 	SizeBytes  int64    `json:"size_bytes"`
 	UsedBy     []string `json:"used_by"` // instancias que usam ou fixaram a versao
 	Collect    bool     `json:"collect"` // seria removida pelo GC
+}
+
+func (m *Manager) depotKeepVersions() int {
+	if m.Policies != nil {
+		return max(m.Policies.DepotKeepVersions(), 1)
+	}
+	if m.Cfg != nil && m.Cfg.DepotKeepVersions >= 1 {
+		return m.Cfg.DepotKeepVersions
+	}
+	return int(store.DefaultDepotKeepVersions)
 }
 
 // DepotStatus lista todas as versoes, quem usa cada uma e o que o GC removeria (spec §4.3).
@@ -41,10 +52,7 @@ func (m *Manager) DepotStatus(ctx context.Context) ([]VersionInfo, error) {
 			}
 		}
 	}
-	keep := m.Cfg.DepotKeepVersions
-	if keep < 1 {
-		keep = 2
-	}
+	keep := m.depotKeepVersions()
 	out := make([]VersionInfo, 0, len(all))
 	rank := map[string]int{}
 	for _, v := range all {

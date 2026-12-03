@@ -56,6 +56,7 @@ type Backuper interface {
 type Service struct {
 	Cfg      *config.Config
 	Store    *store.Store
+	Policies *store.OperationalPolicies // opcional: leitura dinamica de client_update_max_delay_sec
 	Sup      Restarter
 	Mods     Downloader
 	Prov     Deployer
@@ -421,6 +422,16 @@ func Due(mode, restartCron string, p Pending, firstSeen time.Time, maxDelay time
 	return window, true
 }
 
+func (s *Service) clientUpdateMaxDelay() time.Duration {
+	if s.Policies != nil {
+		return s.Policies.ClientUpdateMaxDelay()
+	}
+	if s.Cfg != nil && s.Cfg.ClientUpdateMaxDelay >= 0 {
+		return s.Cfg.ClientUpdateMaxDelay
+	}
+	return time.Duration(store.DefaultClientUpdateMaxDelaySec) * time.Second
+}
+
 // Tick e uma rodada do planejador: rollouts devidos e restarts agendados.
 func (s *Service) Tick(ctx context.Context) {
 	s.init()
@@ -456,7 +467,7 @@ func (s *Service) Tick(ctx context.Context) {
 		next, hasNext := s.nextRestart[inst.ID]
 		s.mu.Unlock()
 
-		if due, ok := Due(inst.UpdateMode, cronExpr, p, first, s.Cfg.ClientUpdateMaxDelay); ok && !now.Before(due) {
+		if due, ok := Due(inst.UpdateMode, cronExpr, p, first, s.clientUpdateMaxDelay()); ok && !now.Before(due) {
 			// Rollouts de mod de cliente e servidor nunca sao adiados por jogadores (spec §5.5.2).
 			s.apply(ctx, inst, p, "update")
 			continue

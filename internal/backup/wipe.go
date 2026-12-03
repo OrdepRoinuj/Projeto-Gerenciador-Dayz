@@ -224,7 +224,7 @@ func (s *Service) Cleanup(ctx context.Context, id string, cat Categories, dryRun
 	now := s.now()
 
 	if cat.Logs {
-		limit := now.Add(-time.Duration(max(s.Cfg.LogRetentionDays, 1)) * 24 * time.Hour)
+		limit := now.Add(-time.Duration(s.logRetentionDays()) * 24 * time.Hour)
 		for _, pat := range logTypes {
 			files, _ := filepath.Glob(filepath.Join(profiles, pat))
 			type fi struct {
@@ -262,7 +262,7 @@ func (s *Service) Cleanup(ctx context.Context, id string, cat Categories, dryRun
 		if err != nil {
 			return res, err
 		}
-		limit := now.Add(-time.Duration(max(s.Cfg.WipeRetentionDays, 1)) * 24 * time.Hour).UnixMilli()
+		limit := now.Add(-time.Duration(s.wipeRetentionDays()) * 24 * time.Hour).UnixMilli()
 		for i, w := range wipes {
 			if i == 0 || w.CreatedAt >= limit {
 				continue // o snapshot mais recente fica sempre

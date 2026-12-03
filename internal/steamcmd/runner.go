@@ -76,13 +76,25 @@ type Line struct {
 
 // Runner executa o SteamCMD com retentativas (spec §5.1: backoff 30 s, 60 s, 120 s...).
 type Runner struct {
-	Path    string
-	Retries int
-	Backoff time.Duration // base do backoff; padrao 30 s
-	Stream  *StreamBroker // opcional: streaming sanitizado da saida/comandos (ADR-05)
-	Log     *slog.Logger
+	Path        string
+	Retries     int
+	RetriesFunc func() int    // opcional: leitura dinamica de retentativas por execucao (thread-safe)
+	Backoff     time.Duration // base do backoff; padrao 30 s
+	Stream      *StreamBroker // opcional: streaming sanitizado da saida/comandos (ADR-05)
+	Log         *slog.Logger
 
 	mu sync.Mutex // uma execucao por vez (spec §3.3: fila global, um job por vez)
+}
+
+func (r *Runner) maxRetries() int {
+	n := r.Retries
+	if r.RetriesFunc != nil {
+		n = r.RetriesFunc()
+	}
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 // SetStream associa (ou desliga, com nil) o broker de streaming sanitizado.
@@ -173,8 +185,9 @@ func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Res
 			Text:      "steamcmd " + SanitizeArgs(args),
 		})
 	}
+	maxRetries := r.maxRetries()
 	var last error
-	for attempt := 0; attempt <= r.Retries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
 			wait := backoff << (attempt - 1)
 			log.Warn("SteamCMD falhou; nova tentativa", "attempt", attempt+1, "wait", wait, "err", last)
@@ -183,7 +196,7 @@ func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Res
 					Kind:      KindStatus,
 					JobID:     meta.JobID,
 					Operation: meta.Operation,
-					Text:      fmt.Sprintf("nova tentativa %d/%d em %s (%s)", attempt+1, r.Retries+1, wait, safeStreamError(last)),
+					Text:      fmt.Sprintf("nova tentativa %d/%d em %s (%s)", attempt+1, maxRetries+1, wait, safeStreamError(last)),
 				})
 			}
 			t := time.NewTimer(wait)
@@ -221,7 +234,7 @@ func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Res
 	if emitStream {
 		r.publish(StreamEvent{Kind: KindError, JobID: meta.JobID, Operation: meta.Operation, Text: safeStreamError(last)})
 	}
-	return Result{Attempts: r.Retries + 1}, last
+	return Result{Attempts: maxRetries + 1}, last
 }
 
 func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emitStream bool, meta RunMeta) (string, error) {

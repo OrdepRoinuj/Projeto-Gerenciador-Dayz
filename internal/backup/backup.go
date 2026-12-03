@@ -40,13 +40,34 @@ type Locker interface {
 
 // Service implementa as operacoes.
 type Service struct {
-	Cfg   *config.Config
-	Store *store.Store
-	Lock  Locker
-	Log   *slog.Logger
-	Now   func() time.Time
+	Cfg      *config.Config
+	Store    *store.Store
+	Policies *store.OperationalPolicies // opcional: leitura dinamica de log_retention_days e wipe_retention_days
+	Lock     Locker
+	Log      *slog.Logger
+	Now      func() time.Time
 
 	paused atomic.Bool
+}
+
+func (s *Service) logRetentionDays() int {
+	if s.Policies != nil {
+		return max(s.Policies.LogRetentionDays(), 1)
+	}
+	if s.Cfg != nil && s.Cfg.LogRetentionDays > 0 {
+		return s.Cfg.LogRetentionDays
+	}
+	return int(store.DefaultLogRetentionDays)
+}
+
+func (s *Service) wipeRetentionDays() int {
+	if s.Policies != nil {
+		return max(s.Policies.WipeRetentionDays(), 1)
+	}
+	if s.Cfg != nil && s.Cfg.WipeRetentionDays > 0 {
+		return s.Cfg.WipeRetentionDays
+	}
+	return int(store.DefaultWipeRetentionDays)
 }
 
 // SetPaused pausa ou retoma backups agendados e limpezas diarias sem cancelar execucoes em curso.
