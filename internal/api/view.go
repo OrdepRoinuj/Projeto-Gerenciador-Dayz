@@ -28,6 +28,7 @@ type Instance struct {
 type Runtime struct {
 	Status               string          `json:"status"`
 	DesiredState         string          `json:"desired_state"`
+	AutoRestart          bool            `json:"auto_restart"`
 	RestartPaused        bool            `json:"restart_paused"`
 	CrashCount           int64           `json:"crash_count"`
 	ConfigPendingRestart bool            `json:"config_pending_restart"`
@@ -182,7 +183,7 @@ func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.ListInsta
 	out := Instance{
 		ID: i.ID, Name: i.Name,
 		Runtime: Runtime{
-			Status: i.Status, DesiredState: i.DesiredState, RestartPaused: b2(i.RestartPaused), CrashCount: i.CrashCount,
+			Status: i.Status, DesiredState: i.DesiredState, AutoRestart: b2(i.AutoRestart), RestartPaused: b2(i.RestartPaused), CrashCount: i.CrashCount,
 			ConfigPendingRestart: b2(i.ConfigPendingRestart), LastBootFailure: failure,
 			PID: i.Pid, PIDStartedAt: i.PidStartedAt, LastReadyMs: i.LastReadyMs,
 			ServerAppID: i.ServerAppID, ServerBranch: branchOf(i.ServerAppID), ServerBuildID: i.ServerBuildID,

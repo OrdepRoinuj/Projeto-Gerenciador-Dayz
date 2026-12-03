@@ -57,13 +57,22 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 4)
+	require.Len(t, st, 5)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
 	assert.Equal(t, "00001_init.sql", st[0].Source)
 	assert.Equal(t, "00002_auth.sql", st[1].Source)
 	assert.Equal(t, "00003_content_base.sql", st[2].Source)
+	assert.Equal(t, "00004_map_settings.sql", st[3].Source)
+	assert.Equal(t, "00005_instance_auto_restart.sql", st[4].Source)
+
+	insertInstance(t, s, "default_off", 9)
+	inst, err := s.R.GetInstance(ctx, "default_off")
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, inst.AutoRestart, "auto_restart padrao e off (0)")
+	_, err = s.Write.ExecContext(ctx, `UPDATE instances SET auto_restart = 2 WHERE id = 'default_off'`)
+	require.Error(t, err, "CHECK restringe auto_restart a 0 ou 1")
 }
 
 func TestPragmasApplyToEveryConnection(t *testing.T) {

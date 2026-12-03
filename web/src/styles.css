@@ -1058,6 +1058,39 @@ input.invalid { border-color: var(--red); }
   background: var(--bg);
   color: var(--text-2);
 }
+
+/* Opcoes inline de configuracao da instancia (Senha de entrada e Auto restart) */
+.config-special-row td {
+  vertical-align: top;
+}
+.config-inline-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.config-inline-head,
+.config-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.config-password-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.config-password-controls input {
+  flex: 1 1 200px;
+  min-width: 180px;
+}
+.config-inline-note {
+  margin: 0;
+}
+.config-switch-btn.on {
+  border-color: rgba(91, 214, 140, 0.45);
+}
 .mission-lifecycle-note p {
   margin: 0;
   line-height: 1.5;

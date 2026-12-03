@@ -67,8 +67,8 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 		}
 		log.Error("ALERTA crash: processo morreu com o daemon parado", "alert", "crash")
 		s.recordCrash(&inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "o processo encerrou enquanto o daemon estava parado"})
-		if s.shouldRestart(inst) {
-			s.scheduleRestart(id, "crashed_while_daemon_down")
+		if s.shouldAutoStartOnBoot(inst) {
+			s.scheduleBootRestart(id, "crashed_while_daemon_down")
 		}
 
 	case StatusStarting, StatusUpdating:
@@ -102,17 +102,22 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 			s.killAndWait(p)
 		}
 		s.recordCrash(&inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "instancia travada (frozen)"})
-		if s.shouldRestart(inst) {
-			s.scheduleRestart(id, "frozen")
+		if s.shouldAutoStartOnBoot(inst) {
+			s.scheduleBootRestart(id, "frozen")
 		}
 
 	case StatusStopped, StatusCrashed, StatusCrashLoop:
-		if !alive && inst.Status == StatusStopped && s.shouldRestart(inst) {
-			// Parada pelo desligamento do host (ShutdownAll mantem desired_state) ou boot recusado
-			// por pre-condicao: o operador quer a instancia rodando, entao ela volta com o daemon.
-			log.Info("instancia parada com desired_state=running: iniciando")
-			s.scheduleRestart(id, "daemon_boot")
-			return
+		if !alive && inst.Status == StatusStopped {
+			if s.shouldAutoStartOnBoot(inst) {
+				// Parada pelo desligamento do host (ShutdownAll mantem desired_state) com auto_restart ligado:
+				// a instancia volta automaticamente com o daemon.
+				log.Info("instancia parada com auto_restart ligado e desired_state=running: iniciando")
+				s.scheduleBootRestart(id, "daemon_boot")
+				return
+			}
+			if inst.DesiredState == StatusRunning && inst.AutoRestart == 0 {
+				log.Info("instancia parada com auto_restart desligado: aguardando inicio manual")
+			}
 		}
 		if alive {
 			log.Warn("ALERTA adopted_process: processo vivo de instancia parada adotado como running", "alert", "adopted_process")

@@ -143,6 +143,7 @@ type Instance struct {
 	MemRestartMb         *int64
 	CreatedAt            int64
 	UpdatedAt            int64
+	AutoRestart          int64
 }
 
 type InstanceMod struct {

@@ -64,6 +64,7 @@ export interface Instance {
   runtime: {
     status: string;
     desired_state: string;
+    auto_restart?: boolean;
     restart_paused: boolean;
     crash_count: number;
     config_pending_restart: boolean;
@@ -77,7 +78,7 @@ export interface Instance {
     next_restart_at: number | null;
   };
   network: { port_slot: number; game_port: number; query_port: number; rcon_port: number; rcon_bind_ip: string };
-  server_cfg: { hostname: string; max_players: number };
+  server_cfg: { hostname: string; has_password?: boolean; max_players: number };
   resources: { cpu_count: number; limit_fps: number };
   mods: Mod[];
 }
