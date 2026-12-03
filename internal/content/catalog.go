@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content/xmlpatch"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
@@ -194,13 +195,16 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 		if label == "" {
 			label = "@" + mf.ModID
 		}
-		p := Problem{Rule: RuleModNoEconomy, Path: "@" + mf.ModID + "/" + mf.Rel, Severity: "warning",
-			Message: fmt.Sprintf("%d item(ns) do mod %s sem entrada na economia (ex.: %s)", len(missing), label, strings.Join(sample, ", "))}
+		p := Problem{
+			Rule: RuleModNoEconomy, Path: "@" + mf.ModID + "/" + mf.Rel, Severity: "warning",
+			Message: fmt.Sprintf("%d item(ns) do mod %s sem entrada na economia (ex.: %s)", len(missing), label, strings.Join(sample, ", ")),
+			Target:  &ProblemTarget{Screen: "economy-core", Label: "Economy Core", Params: map[string]string{"section": "ce"}},
+		}
 		target := path.Join("custom", importName(mf))
 		src := mf.Doc.Src
 		addFix(&p, RuleModNoEconomy+":"+mf.ModID+":"+strings.ToLower(mf.Rel), "importar "+mf.Rel+" do mod como "+target+" e registrar", func(b *fixBatch) error {
 			if b.fs.exists(target) {
-				return fmt.Errorf("content: %s ja existe na missao", target)
+				return cli.Codef(cli.ExitConflict, "content: %s ja existe na missao", target)
 			}
 			b.created[b.fs.key(target)] = src
 			return b.register(target, "types")

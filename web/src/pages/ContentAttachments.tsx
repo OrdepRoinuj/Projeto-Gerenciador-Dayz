@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { presetMap } from "../chance";
@@ -9,14 +9,31 @@ import { ChanceBlock } from "../components/ChanceBlock";
 
 export function ContentAttachments() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialQ = searchParams.get("q") ?? "";
+  const focusItem = searchParams.get("item") ?? "";
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const file = useXmlFile(slug, "cfgspawnabletypes.xml");
   const presets = useXmlFile(slug, "cfgrandompresets.xml");
   const pmap = useMemo(() => presetMap(presets.view?.root), [presets.view]);
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(initialQ);
   const [sel, setSel] = useState<string | null>(null);
+  const autoPicked = useRef("");
   const types = kids(file.view?.root ?? undefined, "type");
+
+  useEffect(() => {
+    setFilter(initialQ);
+  }, [initialQ]);
+
+  useEffect(() => {
+    if (!initialQ || autoPicked.current === initialQ || types.length === 0) return;
+    const match = types.find((t) => (attr(t, "name") ?? "").toLowerCase() === initialQ.toLowerCase());
+    if (match) {
+      autoPicked.current = initialQ;
+      setSel(attr(match, "name") ?? null);
+    }
+  }, [initialQ, types]);
   const list = types.filter((t) => {
     const n = (attr(t, "name") ?? "").toLowerCase();
     return (!filter || n.includes(filter.toLowerCase())) && (kids(t, "attachments").length + kids(t, "cargo").length > 0 || !!filter);
@@ -58,6 +75,11 @@ export function ContentAttachments() {
           {current && (
             <>
               <h2>{sel}</h2>
+              {focusItem && (
+                <p className="small warn" role="status">
+                  Classe destacada pelo validador: <span className="mono">{focusItem}</span>
+                </p>
+              )}
               <p className="small muted">Cada bloco aparece com a sua chance; aparecendo, um item é sorteado pelo peso. Chance real = chance do bloco × peso ÷ soma dos pesos.</p>
               {(["attachments", "cargo"] as const).flatMap((kind) =>
                 kids(current, kind).map((b, i) => (

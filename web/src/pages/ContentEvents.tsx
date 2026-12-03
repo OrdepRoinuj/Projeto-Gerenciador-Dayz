@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { attr, byKey, kid, kids, sameNameIndex, byIndex, useXmlFile, type TreeNode, type XMLOp } from "../xml";
@@ -15,13 +15,29 @@ const isAnimal = (ev: TreeNode) => {
 
 export function ContentEvents() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialQ = searchParams.get("q") ?? "";
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const events = useXmlFile(slug, "db/events.xml");
   const spawns = useXmlFile(slug, "cfgeventspawns.xml");
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(initialQ);
   const [onlyActive, setOnlyActive] = useState(false);
   const [sel, setSel] = useState<string | null>(null);
+  const autoPicked = useRef("");
+
+  useEffect(() => {
+    setFilter(initialQ);
+  }, [initialQ]);
+
+  useEffect(() => {
+    if (!initialQ || autoPicked.current === initialQ || !events.view?.root) return;
+    const match = kids(events.view.root, "event").find((e) => (attr(e, "name") ?? "").toLowerCase() === initialQ.toLowerCase());
+    if (match) {
+      autoPicked.current = initialQ;
+      setSel(attr(match, "name") ?? null);
+    }
+  }, [initialQ, events.view]);
 
   const points = useMemo(() => {
     const m = new Map<string, number>();

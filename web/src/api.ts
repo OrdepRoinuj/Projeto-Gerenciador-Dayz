@@ -522,6 +522,12 @@ export interface TypeChange {
   tag?: string[];
 }
 
+export interface ProblemTarget {
+  screen: string;
+  label: string;
+  params?: Record<string, string>;
+}
+
 export interface Problem {
   rule: string;
   path: string;
@@ -529,6 +535,8 @@ export interface Problem {
   severity: "error" | "warning";
   message: string;
   fix?: { id: string; description: string };
+  remove?: { id: string; description: string };
+  target?: ProblemTarget;
 }
 
 export interface DraftStatus {

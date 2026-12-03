@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { kid, kids, useXmlFile, type TreeNode, type XMLOp } from "../xml";
@@ -120,6 +120,9 @@ const truthy = (s: string | undefined) => ["1", "true", "yes"].includes((s ?? ""
 
 export function ContentWeather() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const focusChannel = searchParams.get("channel") ?? "";
+  const focusField = searchParams.get("field") ?? "";
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const file = useXmlFile(slug, "cfgweather.xml");
@@ -128,15 +131,43 @@ export function ContentWeather() {
       <FileHead title="Clima" slug={slug} view={file.view} />
       {(file.loadError || file.view?.error) && <div className="card alert">{file.loadError ?? file.view?.error}</div>}
       {file.view && !file.view.exists && <div className="card notice">Esta missão não tem cfgweather.xml: o clima segue o padrão do mapa.</div>}
-      {file.view?.root && <WeatherForm key={file.view.draft_rev} root={file.view.root} canEdit={canEdit} file={file} />}
+      {file.view?.root && (
+        <WeatherForm
+          key={file.view.draft_rev}
+          root={file.view.root}
+          canEdit={canEdit}
+          file={file}
+          focusChannel={focusChannel}
+          focusField={focusField}
+        />
+      )}
     </>
   );
 }
 
-function WeatherForm({ root, canEdit, file }: { root: TreeNode; canEdit: boolean; file: ReturnType<typeof useXmlFile> }) {
+function WeatherForm({
+  root,
+  canEdit,
+  file,
+  focusChannel,
+  focusField,
+}: {
+  root: TreeNode;
+  canEdit: boolean;
+  file: ReturnType<typeof useXmlFile>;
+  focusChannel: string;
+  focusField: string;
+}) {
   const original = collect(root);
   const [vals, setVals] = useState<Vals>(original);
   const [copied, setCopied] = useState(false);
+  const focusRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (focusChannel && focusRef.current && typeof focusRef.current.scrollIntoView === "function") {
+      focusRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [focusChannel, focusField]);
   const set = (k: string, v: string) => setVals({ ...vals, [k]: v });
   const enabled = vals["//enable"] === undefined || truthy(vals["//enable"]);
   const changed = Object.keys(vals).filter((k) => vals[k] !== original[k]);
@@ -195,16 +226,24 @@ function WeatherForm({ root, canEdit, file }: { root: TreeNode; canEdit: boolean
         <div className="detail-grid">
           {channels
             .filter((c) => kid(root, c.id))
-            .map((c) => (
-              <div key={c.id} className="card stack">
+            .map((c) => {
+              const isFocusedChannel = focusChannel.toLowerCase() === c.id.toLowerCase();
+              return (
+              <div
+                key={c.id}
+                ref={isFocusedChannel ? focusRef : undefined}
+                className={isFocusedChannel ? "card stack weather-card-focus" : "card stack"}
+                data-focused={isFocusedChannel ? "true" : undefined}
+              >
                 <div>
                   <h2>{c.label}</h2>
                   <p className="small muted weather-desc">{c.desc}</p>
                 </div>
                 {kids(kid(root, c.id)).map((el) => {
                   const hint = rowDescription(c, el.name);
+                  const isFocusedField = isFocusedChannel && focusField.toLowerCase() === el.name.toLowerCase();
                   return (
-                    <div key={el.name} className="weather-field-group">
+                    <div key={el.name} className={isFocusedField ? "weather-field-group weather-field-focus" : "weather-field-group"}>
                       <div className="weather-row">
                         <span className="mono small muted">{el.name}</span>
                         {el.attrs.map(([a]) => (
@@ -225,9 +264,14 @@ function WeatherForm({ root, canEdit, file }: { root: TreeNode; canEdit: boolean
                   );
                 })}
               </div>
-            ))}
+              );
+            })}
           {kid(root, "storm") && (
-            <div className="card stack">
+            <div
+              ref={focusChannel.toLowerCase() === "storm" ? focusRef : undefined}
+              className={focusChannel.toLowerCase() === "storm" ? "card stack weather-card-focus" : "card stack"}
+              data-focused={focusChannel.toLowerCase() === "storm" ? "true" : undefined}
+            >
               <div>
                 <h2>Tempestade</h2>
                 <p className="small muted weather-desc">

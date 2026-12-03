@@ -16,6 +16,7 @@ export function ContentLoot() {
   const [searchParams] = useSearchParams();
   const initialQ = searchParams.get("q") ?? "";
   const initialFile = searchParams.get("file") ?? "";
+  const initialLine = Number(searchParams.get("line") ?? "0") || 0;
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const q = useQuery({ queryKey: ["content", slug, "types"], queryFn: () => api<TypesView>(`/v1/instances/${slug}/content/types`), enabled: !!slug });
@@ -23,18 +24,12 @@ export function ContentLoot() {
   const [file, setFile] = useState(initialFile);
   const [category, setCategory] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const autoPicked = useRef(false);
+  const autoPicked = useRef<string>("");
 
   useEffect(() => {
-    if (!initialQ || autoPicked.current || !q.data) return;
-    const match = q.data.types.find(
-      (t) => t.name.toLowerCase() === initialQ.toLowerCase() && (!initialFile || t.file === initialFile),
-    );
-    if (match) {
-      autoPicked.current = true;
-      setSelected(key(match));
-    }
-  }, [initialQ, initialFile, q.data]);
+    setSearch(initialQ);
+    setFile(initialFile);
+  }, [initialQ, initialFile]);
 
   const rows = useMemo(() => {
     const s = search.trim().toLowerCase();
@@ -50,6 +45,36 @@ export function ContentLoot() {
 
   const parent = useRef<HTMLDivElement>(null);
   const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => parent.current, estimateSize: () => 44, overscan: 12 });
+
+  useEffect(() => {
+    const sig = `${initialQ}|${initialFile}|${initialLine}`;
+    if ((!initialQ && !initialLine) || autoPicked.current === sig || !q.data) return;
+    const match =
+      (initialLine > 0 &&
+        q.data.types.find(
+          (t) =>
+            t.line === initialLine &&
+            (!initialFile || t.file === initialFile) &&
+            (!initialQ || t.name.toLowerCase() === initialQ.toLowerCase()),
+        )) ||
+      (initialQ &&
+        q.data.types.find(
+          (t) => t.name.toLowerCase() === initialQ.toLowerCase() && (!initialFile || t.file === initialFile),
+        )) ||
+      null;
+    if (match) {
+      autoPicked.current = sig;
+      setSelected(key(match));
+      const idx = rows.findIndex((t) => key(t) === key(match));
+      if (idx >= 0) {
+        try {
+          virtual.scrollToIndex(idx, { align: "center" });
+        } catch {
+          /* ambiente sem layout (ex.: jsdom) */
+        }
+      }
+    }
+  }, [initialQ, initialFile, initialLine, q.data, rows, virtual]);
 
   return (
     <>
@@ -138,7 +163,7 @@ export function ContentLoot() {
   );
 }
 
-const key = (t: TypeRow) => `${t.file}|${t.name}`;
+const key = (t: TypeRow) => `${t.file}|${t.line}|${t.name}`;
 const listText = (l: string[]) => l.join(", ");
 const parseList = (s: string) => s.split(",").map((v) => v.trim()).filter(Boolean);
 

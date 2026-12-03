@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router";
+import { useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
@@ -27,6 +27,14 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha 
 
 export function ContentMap() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialLayer = searchParams.get("layer") === "event" ? "event" : "player";
+  const initialSectionParam = searchParams.get("section") ?? "";
+  const initialSection = sections.some((s) => s.id === initialSectionParam) ? initialSectionParam : "fresh";
+  const initialGroup = searchParams.get("event") ?? searchParams.get("group") ?? "";
+  const focusX = searchParams.get("x");
+  const focusZ = searchParams.get("z");
+
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const canConfigure = atLeast(me?.global_role ?? "none", "admin");
@@ -35,19 +43,42 @@ export function ContentMap() {
   const map = info.data?.map ?? "";
   const size = info.data?.world_size || 0;
 
-  const [layer, setLayer] = useState<"player" | "event">("player");
-  const [section, setSection] = useState("fresh");
+  const [layer, setLayer] = useState<"player" | "event">(initialLayer);
+  const [section, setSection] = useState(initialSection);
   const players = useXmlFile(slug, "cfgplayerspawnpoints.xml");
   const events = useXmlFile(slug, "cfgeventspawns.xml");
   const file = layer === "player" ? players : events;
   const groups: SpawnGroup[] = useMemo(() => (layer === "player" ? playerGroups(players.view?.root, section) : eventGroups(events.view?.root)), [layer, section, players.view, events.view]);
-  const [groupLabel, setGroupLabel] = useState("");
-  const group = groups.find((g) => g.label === groupLabel) ?? (layer === "player" ? undefined : groups.find((g) => g.points.length > 0));
+  const [groupLabel, setGroupLabel] = useState(initialGroup);
+  const group =
+    groups.find((g) => g.label.toLowerCase() === groupLabel.toLowerCase()) ??
+    (layer === "player" ? undefined : groups.find((g) => g.points.length > 0));
   const [selected, setSelected] = useState<SpawnPoint | null>(null);
   const [adding, setAdding] = useState(false);
+  const autoPickedPoint = useRef("");
+
+  useEffect(() => {
+    setLayer(initialLayer);
+    setSection(initialSection);
+    setGroupLabel(initialGroup);
+  }, [initialLayer, initialSection, initialGroup]);
 
   // pontos mostrados: grupos de jogador todos (o escolhido em destaque); eventos so o escolhido
   const shown = layer === "player" ? groups.flatMap((g) => g.points) : (group?.points ?? []);
+
+  useEffect(() => {
+    if (focusX === null || focusZ === null) return;
+    const sig = `${layer}|${section}|${groupLabel}|${focusX}|${focusZ}`;
+    if (autoPickedPoint.current === sig || shown.length === 0) return;
+    const tx = Number(focusX);
+    const tz = Number(focusZ);
+    if (!Number.isFinite(tx) || !Number.isFinite(tz)) return;
+    const hit = shown.find((p) => Math.abs(p.x - tx) < 0.01 && Math.abs(p.z - tz) < 0.01);
+    if (hit) {
+      autoPickedPoint.current = sig;
+      setSelected(hit);
+    }
+  }, [focusX, focusZ, layer, section, groupLabel, shown]);
 
   const add = (x: number, z: number) => {
     if (!group || !canEdit) return;

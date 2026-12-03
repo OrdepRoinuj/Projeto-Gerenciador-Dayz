@@ -1,5 +1,5 @@
-import { useMemo, useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   addDefinition,
@@ -55,6 +55,8 @@ const errText = (e: unknown) => {
 
 export function ContentDefinitions() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialQ = searchParams.get("q") ?? "";
   const { me } = useAuth();
   const qc = useQueryClient();
   const canEdit = atLeast(roleFor(me, slug), "admin");
@@ -65,9 +67,13 @@ export function ContentDefinitions() {
     enabled: !!slug,
   });
 
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialQ);
   const [modal, setModal] = useState<ModalState>(null);
   const [feedback, setFeedback] = useState<{ label: string; res: DefinitionMutationResult } | null>(null);
+
+  useEffect(() => {
+    setSearch(initialQ);
+  }, [initialQ]);
 
   const term = search.trim().toLowerCase();
   const filterStrings = (list: string[]) => (term ? list.filter((v) => v.toLowerCase().includes(term)) : list);

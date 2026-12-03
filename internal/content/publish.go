@@ -37,14 +37,23 @@ var (
 	ErrInvalid    = errors.New("content: o rascunho tem erros de validacao")
 )
 
+// ProblemTarget descreve a tela e a posicao/filtro alvo para deep-link a partir do Validador.
+type ProblemTarget struct {
+	Screen string            `json:"screen"`           // types, definitions, economy-core, events, attachments, presets, globals, weather, gameplay, configs, map, territories
+	Label  string            `json:"label"`            // rotulo legivel da aba de destino
+	Params map[string]string `json:"params,omitempty"` // parametros de query para focar/filtrar o item ou secao
+}
+
 // Problem e um problema de validacao (spec §13.5).
 type Problem struct {
-	Rule     string `json:"rule"`
-	Path     string `json:"path"`
-	Line     int    `json:"line,omitempty"`
-	Severity string `json:"severity"` // error, warning
-	Message  string `json:"message"`
-	Fix      *Fix   `json:"fix,omitempty"` // correcao automatica proposta (so altera o rascunho)
+	Rule     string         `json:"rule"`
+	Path     string         `json:"path"`
+	Line     int            `json:"line,omitempty"`
+	Severity string         `json:"severity"` // error, warning
+	Message  string         `json:"message"`
+	Fix      *Fix           `json:"fix,omitempty"`    // correcao automatica proposta (so altera o rascunho)
+	Remove   *Fix           `json:"remove,omitempty"` // remocao segura do item/elemento no rascunho (quando aplicavel)
+	Target   *ProblemTarget `json:"target,omitempty"` // metadados estruturados de deep-link na UI
 }
 
 // PublishResult descreve uma publicacao.

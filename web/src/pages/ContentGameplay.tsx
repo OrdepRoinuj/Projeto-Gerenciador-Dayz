@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useParams } from "react-router";
+import { useParams, useSearchParams } from "react-router";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { isObj, parseJson, useJsonFile, type Json, type JSONOp } from "../json";
@@ -81,10 +81,11 @@ function encode(l: Leaf, s: string): string {
 
 export function ContentGameplay() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const file = useJsonFile(slug, "cfggameplay.json");
-  const [raw, setRaw] = useState(false);
+  const [raw, setRaw] = useState(searchParams.get("raw") === "1");
   const v = file.view;
   const doc = parseJson(v?.content);
   return (

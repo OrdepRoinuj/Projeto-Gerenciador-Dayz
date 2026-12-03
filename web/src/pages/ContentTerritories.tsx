@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
@@ -124,6 +124,8 @@ function newZoneForm(file: TerritoryFile, worldSize: number): ZoneFormState {
 
 export function ContentTerritories() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialFile = searchParams.get("file") ?? "";
   const { me } = useAuth();
   const qc = useQueryClient();
   const canEdit = atLeast(roleFor(me, slug), "admin");
@@ -135,7 +137,7 @@ export function ContentTerritories() {
   });
 
   const [hiddenFiles, setHiddenFiles] = useState<Record<string, boolean>>({});
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialFile);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [form, setForm] = useState<ZoneFormState | null>(null);
   const [pickCoords, setPickCoords] = useState(false);

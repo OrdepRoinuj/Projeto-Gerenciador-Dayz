@@ -1,5 +1,5 @@
-import { useMemo, useState, type FormEvent } from "react";
-import { Link, useParams } from "react-router";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
@@ -27,6 +27,10 @@ const errText = (e: unknown) => {
 
 export function ContentEconomyCore() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialFolder = searchParams.get("folder") ?? "";
+  const initialName = searchParams.get("name") ?? "";
+  const focusPath = (searchParams.get("q") ?? "").toLowerCase();
   const { me } = useAuth();
   const qc = useQueryClient();
   const canEdit = atLeast(roleFor(me, slug), "admin");
@@ -44,9 +48,14 @@ export function ContentEconomyCore() {
   });
 
   // Seção 1: novo registro <ce><file>
-  const [ceFolder, setCeFolder] = useState("custom");
-  const [ceName, setCeName] = useState("");
+  const [ceFolder, setCeFolder] = useState(initialFolder || "custom");
+  const [ceName, setCeName] = useState(initialName);
   const [ceType, setCeType] = useState<CEFileType>("types");
+
+  useEffect(() => {
+    if (initialFolder) setCeFolder(initialFolder);
+    if (initialName) setCeName(initialName);
+  }, [initialFolder, initialName]);
 
   // Seção 2: novo <rootclass>
   const [rcName, setRcName] = useState("");
@@ -237,8 +246,10 @@ export function ContentEconomyCore() {
                         </tr>
                       </thead>
                       <tbody>
-                        {grp.files.map((f) => (
-                          <tr key={`${f.path}-${f.type}`}>
+                        {grp.files.map((f) => {
+                          const isFocused = !!focusPath && (f.path.toLowerCase() === focusPath || f.name.toLowerCase() === focusPath);
+                          return (
+                          <tr key={`${f.path}-${f.type}`} className={isFocused ? "selected-row" : undefined}>
                             <td className="mono small">{f.name}</td>
                             <td>
                               <span className="chip">{f.type || "—"}</span>
@@ -266,7 +277,8 @@ export function ContentEconomyCore() {
                               )}
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -638,4 +639,240 @@ func TestTypesAndLimitsInvariants(t *testing.T) {
 	assert.Contains(t, allLim, `usage "GrupoUserInexistente"`)
 	assert.Contains(t, allLim, `value "Tier99"`)
 	assert.Contains(t, allLim, `usage "FlagInexistente"`)
+}
+
+func TestValidatorDeepLinksRemovalsAndSafeFixes(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	typesXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<types>
+    <!-- item valido -->
+    <type name="AKM">
+        <nominal>5</nominal>
+        <lifetime>14400</lifetime>
+        <restock>0</restock>
+        <min>2</min>
+        <quantmin>-1</quantmin>
+        <quantmax>-1</quantmax>
+        <cost>100</cost>
+    </type>
+    <!-- duplicata em minusculas -->
+    <type name="akm">
+        <nominal>1</nominal>
+    </type>
+    <!-- item craftado com min > nominal: ambos os fixes nao podem dar overlap -->
+    <type name="CraftedBoth">
+        <nominal>3</nominal>
+        <min>6</min>
+        <flags crafted="1"/>
+    </type>
+    <!-- item com campos invalidos elegiveis a correcao segura -->
+    <type name="BrokenFields">
+        <nominal>-4</nominal>
+        <min>-1</min>
+        <restock>-5</restock>
+        <quantmin>-1</quantmin>
+        <quantmax>50</quantmax>
+        <cost>180</cost>
+    </type>
+</types>
+`
+	spawnableXML := `<spawnabletypes>
+    <type name="AKM">
+        <attachments chance="1.0">
+            <item name="GhostOptic" chance="0.5"/>
+        </attachments>
+    </type>
+    <type name="GhostType"/>
+</spawnabletypes>
+`
+	presetsXML := `<randompresets>
+    <cargo chance="0.5" name="FoodPreset">
+        <item name="GhostCan" chance="0.5"/>
+    </cargo>
+</randompresets>
+`
+	weatherXML := `<weather reset="0" enable="1">
+    <rain>
+        <limits min="0.8" max="0.2"/>
+    </rain>
+</weather>
+`
+	eventSpawnsXML := `<eventposdef>
+    <event name="StaticHeli">
+        <pos x="99999" z="100" a="0"/>
+    </event>
+</eventposdef>
+`
+	eventsXML := `<events>
+    <event name="StaticHeli">
+        <nominal>2</nominal>
+        <position>fixed</position>
+        <active>1</active>
+    </event>
+</events>
+`
+	writeMission(t, e.mission, map[string]string{
+		"db/" + typesFile:       typesXML,
+		"cfgspawnabletypes.xml": spawnableXML,
+		"cfgrandompresets.xml":  presetsXML,
+		"cfgweather.xml":        weatherXML,
+		"db/events.xml":         eventsXML,
+		"cfgeventspawns.xml":    eventSpawnsXML,
+	})
+	// Simula storage_1/data/types.bin existente: validador e remocoes nunca devem toca-lo
+	typesBinPath := filepath.Join(e.mission, "storage_1", "data", "types.bin")
+	require.NoError(t, os.MkdirAll(filepath.Dir(typesBinPath), 0o750))
+	require.NoError(t, os.WriteFile(typesBinPath, []byte("BIN_INTACT"), 0o640))
+
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+
+	var dupProb, craftedProb, minNomProb, ghostOpticProb, ghostTypeProb, ghostCanProb, weatherProb, coordProb *Problem
+	var brokenFixIDs []string
+	var brokenRemoveIDs []string
+	for i := range ps {
+		p := &ps[i]
+		require.NotNil(t, p.Target, "todo achado deve ter Target para deep-link: %+v", p)
+		switch {
+		case p.Rule == RuleDuplicate:
+			dupProb = p
+		case p.Rule == RuleCraftedSpawn:
+			craftedProb = p
+		case p.Rule == RuleMinNominal:
+			minNomProb = p
+		case p.Rule == RuleTypeInvalid && strings.HasPrefix(p.Message, "BrokenFields:"):
+			if p.Fix != nil {
+				brokenFixIDs = append(brokenFixIDs, p.Fix.ID)
+			}
+			if p.Remove != nil {
+				brokenRemoveIDs = append(brokenRemoveIDs, p.Remove.ID)
+			}
+		case p.Rule == RuleUnknownClass && strings.Contains(p.Message, "GhostOptic"):
+			ghostOpticProb = p
+		case p.Rule == RuleUnknownClass && strings.Contains(p.Message, "GhostType"):
+			ghostTypeProb = p
+		case p.Rule == RuleUnknownClass && strings.Contains(p.Message, "GhostCan"):
+			ghostCanProb = p
+		case p.Rule == RuleWeatherInvalid:
+			weatherProb = p
+		case p.Rule == RuleOutOfWorld:
+			coordProb = p
+		}
+	}
+
+	// 1. Deep-links estruturados por regra
+	require.NotNil(t, dupProb)
+	assert.Equal(t, "types", dupProb.Target.Screen)
+	assert.Equal(t, "akm", dupProb.Target.Params["q"])
+	assert.Equal(t, "db/types.xml", dupProb.Target.Params["file"])
+	assert.NotEmpty(t, dupProb.Target.Params["line"])
+	require.NotNil(t, dupProb.Remove)
+
+	require.NotNil(t, craftedProb)
+	require.NotNil(t, minNomProb)
+	assert.Equal(t, "types", craftedProb.Target.Screen)
+	assert.Equal(t, "CraftedBoth", craftedProb.Target.Params["q"])
+
+	require.NotNil(t, ghostOpticProb)
+	assert.Equal(t, "attachments", ghostOpticProb.Target.Screen)
+	assert.Equal(t, "AKM", ghostOpticProb.Target.Params["q"])
+	assert.Equal(t, "GhostOptic", ghostOpticProb.Target.Params["item"])
+	require.NotNil(t, ghostOpticProb.Remove)
+
+	require.NotNil(t, ghostTypeProb)
+	assert.Equal(t, "attachments", ghostTypeProb.Target.Screen)
+	assert.Equal(t, "GhostType", ghostTypeProb.Target.Params["q"])
+	require.NotNil(t, ghostTypeProb.Remove)
+
+	require.NotNil(t, ghostCanProb)
+	assert.Equal(t, "presets", ghostCanProb.Target.Screen)
+	assert.Equal(t, "FoodPreset", ghostCanProb.Target.Params["q"])
+	assert.Equal(t, "GhostCan", ghostCanProb.Target.Params["item"])
+	require.NotNil(t, ghostCanProb.Remove)
+
+	require.NotNil(t, weatherProb)
+	assert.Equal(t, "weather", weatherProb.Target.Screen)
+	assert.Equal(t, "rain", weatherProb.Target.Params["channel"])
+	assert.Equal(t, "limits", weatherProb.Target.Params["field"])
+
+	require.NotNil(t, coordProb)
+	assert.Equal(t, "map", coordProb.Target.Screen)
+	assert.Equal(t, "event", coordProb.Target.Params["layer"])
+	assert.Equal(t, "StaticHeli", coordProb.Target.Params["event"])
+	require.NotNil(t, coordProb.Remove)
+
+	// Todos os achados do mesmo <type> compartilham o mesmo Remove.ID
+	require.GreaterOrEqual(t, len(brokenRemoveIDs), 5)
+	for _, rid := range brokenRemoveIDs {
+		assert.Equal(t, brokenRemoveIDs[0], rid)
+	}
+	require.Len(t, brokenFixIDs, 5, "nominal, min, restock, quant_reset e cost possuem correcao segura")
+
+	// 2. Aplicacao combinada de fixes sobrepostos no mesmo no (min_gt_nominal + crafted_with_spawn) + fixes de BrokenFields
+	st, err := e.s.Status(ctx, "chernarus_1")
+	require.NoError(t, err)
+	batchFixes := append([]string{minNomProb.Fix.ID, craftedProb.Fix.ID}, brokenFixIDs...)
+	rev, changed, err := e.s.ApplyFixes(ctx, "chernarus_1", batchFixes, st.DraftRev, "dono")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db/types.xml"}, changed)
+	assert.Equal(t, st.DraftRev+1, rev, "lote atomico incrementa draft_rev uma vez")
+
+	f, err := e.s.Read(ctx, "chernarus_1", "db/types.xml")
+	require.NoError(t, err)
+	content := string(f.Content)
+	assert.Contains(t, content, "<!-- item valido -->", "comentarios preservados via xmlpatch")
+	assert.Contains(t, content, "<type name=\"CraftedBoth\">\n        <nominal>0</nominal>\n        <min>0</min>")
+	assert.Contains(t, content, "<type name=\"BrokenFields\">\n        <nominal>0</nominal>\n        <min>0</min>\n        <restock>0</restock>\n        <quantmin>-1</quantmin>\n        <quantmax>-1</quantmax>\n        <cost>100</cost>")
+
+	// 3. Remocao em lote (duplicata exata, classes orfas em spawnabletypes/presets, coordenada fora do mapa e IDs repetidos)
+	ps2, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	var removeIDs []string
+	for _, p := range ps2 {
+		if p.Remove != nil && (p.Rule == RuleDuplicate || p.Rule == RuleUnknownClass || p.Rule == RuleOutOfWorld) {
+			removeIDs = append(removeIDs, p.Remove.ID)
+		}
+	}
+	require.Len(t, removeIDs, 5, "duplicata + GhostOptic + GhostType + GhostCan + pos fora do mapa")
+	// Repete o primeiro ID para provar deduplicacao segura
+	removeIDs = append(removeIDs, removeIDs[0])
+
+	rev2, changed2, err := e.s.ApplyFixes(ctx, "chernarus_1", removeIDs, rev, "dono")
+	require.NoError(t, err)
+	assert.Equal(t, rev+1, rev2)
+	assert.ElementsMatch(t, []string{"cfgeventspawns.xml", "cfgrandompresets.xml", "cfgspawnabletypes.xml", "db/types.xml"}, changed2)
+
+	// A duplicata <type name="akm"> foi removida, mantendo o original <type name="AKM"> intacto
+	fTypes, err := e.s.Read(ctx, "chernarus_1", "db/types.xml")
+	require.NoError(t, err)
+	assert.Contains(t, string(fTypes.Content), `<type name="AKM">`)
+	assert.NotContains(t, string(fTypes.Content), `<type name="akm">`)
+
+	fSpawn, err := e.s.Read(ctx, "chernarus_1", "cfgspawnabletypes.xml")
+	require.NoError(t, err)
+	assert.NotContains(t, string(fSpawn.Content), "GhostOptic")
+	assert.NotContains(t, string(fSpawn.Content), "GhostType")
+	assert.Contains(t, string(fSpawn.Content), `<type name="AKM">`)
+
+	fPresets, err := e.s.Read(ctx, "chernarus_1", "cfgrandompresets.xml")
+	require.NoError(t, err)
+	assert.NotContains(t, string(fPresets.Content), "GhostCan")
+
+	fEvSpawns, err := e.s.Read(ctx, "chernarus_1", "cfgeventspawns.xml")
+	require.NoError(t, err)
+	assert.NotContains(t, string(fEvSpawns.Content), "99999")
+
+	// Disco em mpmissions/ e storage_1/data/types.bin permanecem 100% intactos antes da publicacao
+	assert.Equal(t, typesXML, e.disk(t, "db/"+typesFile))
+	assert.Equal(t, spawnableXML, e.disk(t, "cfgspawnabletypes.xml"))
+	binAfter, err := os.ReadFile(typesBinPath)
+	require.NoError(t, err)
+	assert.Equal(t, "BIN_INTACT", string(binAfter), "storage_1/data/types.bin nunca deve ser apagado ou alterado")
+
+	// 4. Semantica estrita de conflito (ExitConflict -> HTTP 409) para IDs obsoletos e draft_rev defasado
+	_, _, err = e.s.ApplyFixes(ctx, "chernarus_1", []string{"remove:type:db/types.xml:9999"}, rev2, "dono")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err), "ID obsoleto deve retornar ExitConflict (409)")
 }

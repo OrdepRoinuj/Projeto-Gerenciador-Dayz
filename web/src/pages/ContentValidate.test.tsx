@@ -1,0 +1,289 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { AuthProvider } from "../auth";
+import { DialogsProvider } from "../components/Dialogs";
+import type { Problem, TypesView } from "../api";
+import { ContentValidate, problemLink } from "./ContentValidate";
+import { ContentLoot } from "./ContentLoot";
+import { ContentWeather } from "./ContentWeather";
+
+function jsonResp(body: unknown, status = 200) {
+  return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
+}
+
+const sampleProblems: Problem[] = [
+  {
+    rule: "type_duplicate",
+    path: "db/types.xml",
+    line: 25,
+    severity: "error",
+    message: '<type name="akm"> duplicado (o primeiro esta em db/types.xml:4)',
+    fix: { id: "type_duplicate:db/types.xml:25", description: "manter o primeiro e remover este" },
+    remove: { id: "remove:type:db/types.xml:25", description: 'remover <type name="akm"> de db/types.xml (linha 25)' },
+    target: { screen: "types", label: "Loot (types.xml)", params: { q: "akm", file: "db/types.xml", line: "25" } },
+  },
+  {
+    rule: "crafted_with_spawn",
+    path: "db/types.xml",
+    line: 12,
+    severity: "warning",
+    message: 'ImprovisedExplosive: item crafted="1" com nominal=5 e min=2 (itens craftados nao devem spawnar no mapa)',
+    fix: { id: "crafted_with_spawn:db/types.xml:improvisedexplosive", description: "zerar nominal e min de ImprovisedExplosive" },
+    remove: { id: "remove:type:db/types.xml:12", description: 'remover <type name="ImprovisedExplosive"> de db/types.xml' },
+    target: { screen: "types", label: "Loot (types.xml)", params: { q: "ImprovisedExplosive", file: "db/types.xml", line: "12" } },
+  },
+  {
+    rule: "class_not_in_types",
+    path: "cfgspawnabletypes.xml",
+    line: 8,
+    severity: "warning",
+    message: 'classe "GhostOptic" nao aparece em nenhum arquivo de tipos',
+    remove: { id: "remove:class:cfgspawnabletypes.xml:8", description: 'remover <item name="GhostOptic"> de cfgspawnabletypes.xml' },
+    target: { screen: "attachments", label: "Anexos e cargas", params: { q: "AKM", item: "GhostOptic" } },
+  },
+  {
+    rule: "weather_invalid",
+    path: "cfgweather.xml",
+    line: 14,
+    severity: "error",
+    message: "rain.limits: min (0.8) maior que max (0.2)",
+    target: { screen: "weather", label: "Clima", params: { channel: "rain", field: "limits" } },
+  },
+];
+
+const sampleTypes: TypesView = {
+  draft_rev: 4,
+  files: [{ path: "db/types.xml", in_draft: false, count: 2 }],
+  types: [
+    {
+      file: "db/types.xml",
+      name: "ImprovisedExplosive",
+      line: 12,
+      numbers: { nominal: 5, min: 2, lifetime: 14400, restock: 0, quantmin: -1, quantmax: -1, cost: 100 },
+      flags: { crafted: "1", count_in_map: "1" },
+      category: "explosives",
+      usage: [],
+      value: [],
+      tag: [],
+    },
+    {
+      file: "db/types.xml",
+      name: "akm",
+      line: 25,
+      numbers: { nominal: 1 },
+      flags: {},
+      category: "weapons",
+      usage: ["Military"],
+      value: ["Tier3"],
+      tag: [],
+    },
+  ],
+};
+
+function mockMe(role: "admin" | "viewer") {
+  return {
+    kind: "user",
+    id: `u-${role}`,
+    name: role,
+    has_totp: false,
+    global_role: role,
+    max_role: role,
+    instance_roles: {},
+  };
+}
+
+function renderApp(initialPath = "/content/chernarus_1/validate") {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AuthProvider>
+        <DialogsProvider>
+          <MemoryRouter initialEntries={[initialPath]}>
+            <Routes>
+              <Route path="/content/:slug/validate" element={<ContentValidate />} />
+              <Route path="/content/:slug/types" element={<ContentLoot />} />
+              <Route path="/content/:slug/weather" element={<ContentWeather />} />
+              <Route path="/content/:slug/publish" element={<div>Tela de Publicação</div>} />
+            </Routes>
+          </MemoryRouter>
+        </DialogsProvider>
+      </AuthProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("ContentValidate (/content/:slug/validate)", () => {
+  it("monta deep-links corretos e navega do achado direto para Loot focando o item", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate")) return jsonResp(sampleProblems);
+      if (url.includes("/content/types")) return jsonResp(sampleTypes);
+      return jsonResp({});
+    });
+
+    expect(problemLink("chernarus_1", sampleProblems[3])).toEqual({
+      href: "/content/chernarus_1/weather?channel=rain&field=limits",
+      label: "Clima",
+    });
+
+    renderApp();
+
+    const findingLink = await screen.findByRole("link", { name: /ImprovisedExplosive: item crafted="1"/ });
+    expect((findingLink as HTMLAnchorElement).getAttribute("href")).toBe(
+      "/content/chernarus_1/types?q=ImprovisedExplosive&file=db%2Ftypes.xml&line=12",
+    );
+
+    // Clicar no achado abre a tela Loot já filtrada e com o TypeEditor focado no item
+    await user.click(findingLink);
+    expect(await screen.findByRole("heading", { name: "Loot" })).toBeTruthy();
+    expect(await screen.findByRole("form", { name: "Editar ImprovisedExplosive" })).toBeTruthy();
+  });
+
+  it("aplica correção proposta individual pelo botão Aplicar e revalida o rascunho", async () => {
+    const user = userEvent.setup();
+    let problems = [...sampleProblems];
+    let fixPayload: unknown = null;
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate")) return jsonResp(problems);
+      if (url.includes("/content/fix") && init?.method === "POST") {
+        fixPayload = JSON.parse(String(init.body ?? "{}"));
+        problems = problems.filter((p) => p.rule !== "crafted_with_spawn");
+        return jsonResp({ draft_rev: 5, files: ["db/types.xml"] });
+      }
+      if (url.endsWith("/content")) return jsonResp({ draft_rev: 4, status: "editing", updated_by: null, updated_at: 0, files: [] });
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    const applyBtn = await screen.findByRole("button", {
+      name: "Aplicar correção: zerar nominal e min de ImprovisedExplosive",
+    });
+    await user.click(applyBtn);
+
+    await waitFor(() => {
+      expect(fixPayload).toEqual({
+        fix_ids: ["crafted_with_spawn:db/types.xml:improvisedexplosive"],
+        draft_rev: 4,
+      });
+    });
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("Correção aplicada no rascunho");
+    expect(status.textContent).toContain("db/types.xml");
+    expect(status.textContent).toContain("storage_1/data/types.bin");
+    expect(screen.getByRole("link", { name: "Rascunho e publicação" })).toBeTruthy();
+
+    await waitFor(() => {
+      expect(screen.queryByText(/ImprovisedExplosive: item crafted="1"/)).toBeNull();
+    });
+  });
+
+  it("permite selecionar itens removíveis em lote, confirma no diálogo e remove apenas no rascunho", async () => {
+    const user = userEvent.setup();
+    let problems = [...sampleProblems];
+    let removePayload: unknown = null;
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate")) return jsonResp(problems);
+      if (url.includes("/content/fix") && init?.method === "POST") {
+        removePayload = JSON.parse(String(init.body ?? "{}"));
+        problems = problems.filter((p) => p.rule !== "type_duplicate" && p.rule !== "class_not_in_types");
+        return jsonResp({ draft_rev: 6, files: ["cfgspawnabletypes.xml", "db/types.xml"] });
+      }
+      if (url.endsWith("/content")) return jsonResp({ draft_rev: 5, status: "editing", updated_by: null, updated_at: 0, files: [] });
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    const dupBox = await screen.findByRole("checkbox", {
+      name: 'Selecionar para remover: remover <type name="akm"> de db/types.xml (linha 25)',
+    });
+    const ghostBox = screen.getByRole("checkbox", {
+      name: 'Selecionar para remover: remover <item name="GhostOptic"> de cfgspawnabletypes.xml',
+    });
+
+    await user.click(dupBox);
+    await user.click(ghostBox);
+
+    const removeBtn = screen.getByRole("button", { name: "Remover 2 selecionado(s) no rascunho" });
+    await user.click(removeBtn);
+
+    // Confirmação explícita preservando mpmissions e types.bin
+    const dialog = await screen.findByRole("dialog", { name: "Remover 2 item(ns) no rascunho?" });
+    expect(dialog.textContent).toContain("storage_1/data/types.bin");
+    await user.click(screen.getByRole("button", { name: "Remover 2 no rascunho" }));
+
+    await waitFor(() => {
+      expect(removePayload).toEqual({
+        fix_ids: ["remove:type:db/types.xml:25", "remove:class:cfgspawnabletypes.xml:8"],
+        draft_rev: 5,
+      });
+    });
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("2 item(ns) removido(s) no rascunho");
+    await waitFor(() => {
+      expect(screen.queryByText(/GhostOptic/)).toBeNull();
+    });
+  });
+
+  it("respeita RBAC para Viewer (oculta checkboxes e botões de mutação) e mantém deep-links", async () => {
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("viewer"));
+      if (url.includes("/content/validate")) return jsonResp(sampleProblems);
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    expect(await screen.findByText(/Somente leitura/)).toBeTruthy();
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /Aplicar/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Remover/ })).toBeNull();
+    // Deep-link permanece disponível para inspeção
+    expect(screen.getByRole("link", { name: /ImprovisedExplosive: item crafted="1"/ })).toBeTruthy();
+  });
+
+  it("exibe semântica estrita de erro para 403 e 409", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate")) return jsonResp(sampleProblems);
+      if (url.endsWith("/content")) return jsonResp({ draft_rev: 4, status: "editing", updated_by: null, updated_at: 0, files: [] });
+      if (url.includes("/content/fix") && init?.method === "POST") {
+        return jsonResp({ error: "o rascunho mudou desde a leitura; recarregue", exit_code: 6 }, 409);
+      }
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    const applyBtn = await screen.findByRole("button", {
+      name: "Aplicar correção: zerar nominal e min de ImprovisedExplosive",
+    });
+    await user.click(applyBtn);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Conflito (409)");
+    expect(alert.textContent).toContain("rascunho mudou");
+  });
+});

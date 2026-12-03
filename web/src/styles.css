@@ -1168,3 +1168,80 @@ input.invalid { border-color: var(--red); }
     width: 100%;
   }
 }
+
+/* Validador Interativo (/content/:slug/validate) e foco de deep-link */
+.validate-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.validate-check-col {
+  width: 96px;
+  white-space: nowrap;
+}
+.validate-check-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.validate-check-head input,
+.validate-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--red);
+  cursor: pointer;
+}
+.validate-file-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.validate-target-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 11px;
+  text-decoration: none;
+}
+.validate-target-chip:hover {
+  border-color: var(--red-line);
+  color: #fff;
+}
+.validate-problem-link {
+  color: var(--text);
+  text-decoration: none;
+}
+.validate-problem-link:hover {
+  color: #ff9a9c;
+  text-decoration: underline;
+}
+.validate-fix-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.validate-apply-btn {
+  flex: none;
+  white-space: nowrap;
+}
+.weather-card-focus {
+  border-color: var(--red);
+  box-shadow: 0 0 0 1px var(--red-line);
+}
+.weather-field-focus {
+  padding: 6px 8px;
+  margin: -6px -8px;
+  border-radius: 8px;
+  background: var(--red-soft);
+}

@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { presetMap } from "../chance";
@@ -9,14 +9,31 @@ import { ChanceBlock } from "../components/ChanceBlock";
 
 export function ContentPresets() {
   const { slug = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const initialQ = searchParams.get("q") ?? "";
+  const focusItem = searchParams.get("item") ?? "";
   const { me } = useAuth();
   const canEdit = atLeast(roleFor(me, slug), "admin");
   const file = useXmlFile(slug, "cfgrandompresets.xml");
   const spawnable = useXmlFile(slug, "cfgspawnabletypes.xml");
   const pmap = useMemo(() => presetMap(file.view?.root), [file.view]);
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(initialQ);
   const [sel, setSel] = useState<string | null>(null);
+  const autoPicked = useRef("");
   const presets = kids(file.view?.root ?? undefined).filter((p) => p.name === "cargo" || p.name === "attachments");
+
+  useEffect(() => {
+    setFilter(initialQ);
+  }, [initialQ]);
+
+  useEffect(() => {
+    if (!initialQ || autoPicked.current === initialQ || presets.length === 0) return;
+    const match = presets.find((p) => (attr(p, "name") ?? "").toLowerCase() === initialQ.toLowerCase());
+    if (match) {
+      autoPicked.current = initialQ;
+      setSel(attr(match, "name") ?? null);
+    }
+  }, [initialQ, presets]);
   // onde cada preset e usado (spec §13.2: referenciaveis a partir de Anexos)
   const usedBy = useMemo(() => {
     const m = new Map<string, string[]>();
@@ -68,6 +85,11 @@ export function ContentPresets() {
           {current && (
             <>
               <h2>{sel}</h2>
+              {focusItem && (
+                <p className="small warn" role="status">
+                  Classe destacada pelo validador: <span className="mono">{focusItem}</span>
+                </p>
+              )}
               <ChanceBlock block={current} path={[byKey(current.name, sel!)]} presets={pmap} canEdit={canEdit} pending={file.edit.isPending} onOps={(ops) => file.edit.mutate(ops)} />
               <p className="small muted">Usado por: {(usedBy.get((sel ?? "").toLowerCase()) ?? []).join(", ") || "nenhum tipo"}</p>
               {file.editError && <p className="form-error">{file.editError}</p>}
