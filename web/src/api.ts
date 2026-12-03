@@ -969,6 +969,78 @@ export interface DepotVersion {
   collect: boolean;
 }
 
+export type UpdateCheckScope = "all" | "mods" | "server";
+
+export interface CheckSummary {
+  status: "ok" | "error";
+  at: number;
+  requested_by?: string;
+  checked: number;
+  enqueued?: number;
+  error?: string;
+}
+
+export interface UpdatesSchedule {
+  mod_check_interval_sec: number;
+  server_check_interval_sec: number;
+  paused: boolean;
+  checking_mods: boolean;
+  checking_server: boolean;
+  last_mod_check_at: number | null;
+  next_mod_check_at: number | null;
+  last_server_check_at: number | null;
+  next_server_check_at: number | null;
+  last_mod_result: CheckSummary | null;
+  last_server_result: CheckSummary | null;
+  updated_by?: string;
+  updated_at: number | null;
+}
+
+export interface UpdateSchedulePayload {
+  mod_check_interval_sec: number;
+  server_check_interval_sec: number;
+}
+
+export interface ForceCheckResponse {
+  accepted: boolean;
+  scope: UpdateCheckScope;
+  triggered_mods: boolean;
+  triggered_server: boolean;
+  requested_by: string;
+  schedule: UpdatesSchedule;
+}
+
+export interface SteamCmdStreamMsg {
+  type: "hello" | "event" | "dropped" | "error";
+  read_only?: boolean;
+  seq?: number;
+  at?: number;
+  kind?: "cmd" | "stdout" | "status" | "error" | "dropped";
+  job_id?: string;
+  operation?: string;
+  text?: string;
+  progress?: number;
+  count?: number;
+  error?: string;
+}
+
+export function getUpdatesSchedule(): Promise<UpdatesSchedule> {
+  return api<UpdatesSchedule>("/v1/updates/schedule");
+}
+
+export function updateUpdatesSchedule(req: UpdateSchedulePayload): Promise<UpdatesSchedule> {
+  return api<UpdatesSchedule>("/v1/updates/schedule", { method: "PUT", body: req });
+}
+
+export function triggerUpdatesCheck(scope: UpdateCheckScope = "all"): Promise<ForceCheckResponse> {
+  return api<ForceCheckResponse>("/v1/updates/check", { method: "POST", body: { scope } });
+}
+
+export function steamcmdConsoleWsUrl(): string {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${location.host}/api/steamcmd/console/ws`;
+}
+
 export async function login(username: string, password: string): Promise<Session> {
   const resp = await fetch("/api/auth/login", {
     method: "POST",

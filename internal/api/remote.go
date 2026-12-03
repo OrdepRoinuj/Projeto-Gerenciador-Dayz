@@ -32,6 +32,7 @@ func (s *Server) RemoteHandler() http.Handler {
 	root.Handle("POST /api/auth/totp", s.authenticated(http.HandlerFunc(s.enrollOwnTOTP)))
 	root.HandleFunc("GET /api/events", s.eventsWS)
 	root.HandleFunc("GET /api/instances/{id}/console/ws", s.consoleWS)
+	root.HandleFunc("GET /api/steamcmd/console/ws", s.steamcmdConsoleWS)
 	root.Handle("/v1/", s.guard(inner))
 	root.Handle("/", s.spa())
 	return s.secure(root)

@@ -16,6 +16,7 @@ import (
 	"github.com/robfig/cron/v3"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/a2s"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/backup"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
@@ -25,6 +26,11 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/workshop"
 )
+
+// AuditRecorder registra eventos na cadeia de auditoria (satisfeito por *audit.Logger).
+type AuditRecorder interface {
+	Record(ctx context.Context, e audit.Entry) error
+}
 
 // Restarter e o que o servico usa do supervisor.
 type Restarter interface {
@@ -57,22 +63,41 @@ type Service struct {
 	Queue    *jobs.Queue
 	Runner   *steamcmd.Runner
 	Workshop *workshop.Client
+	Audit    AuditRecorder // opcional
 	Log      *slog.Logger
 	Now      func() time.Time
 	// Players devolve quantos jogadores estao online (padrao: A2S). Substituivel nos testes.
 	Players func(ctx context.Context, inst dbq.Instance) (int, error)
 	// TickEvery e o intervalo do planejador (padrao 30 s).
 	TickEvery time.Duration
+	// InitialModDelay e InitialServerDelay controlam a primeira checagem apos o boot (padrao 1 m e 2 m).
+	InitialModDelay    time.Duration
+	InitialServerDelay time.Duration
 
-	mu          sync.Mutex
-	builds      map[int64]string     // app id -> buildid mais recente (public)
-	firstSeen   map[string]time.Time // instancia -> quando a atualizacao pendente foi notada
-	nextRestart map[string]time.Time // instancia -> proxima janela do restart_cron
-	deferSince  map[string]time.Time // restart_when_empty: desde quando o restart agendado espera
-	busy        map[string]bool
-	runCtx      context.Context // contexto do Run: trabalho pedido pela API continua apos a requisicao
-	wg          sync.WaitGroup
-	paused      atomic.Bool
+	mu                sync.Mutex
+	builds            map[int64]string     // app id -> buildid mais recente (public)
+	firstSeen         map[string]time.Time // instancia -> quando a atualizacao pendente foi notada
+	nextRestart       map[string]time.Time // instancia -> proxima janela do restart_cron
+	deferSince        map[string]time.Time // restart_when_empty: desde quando o restart agendado espera
+	busy              map[string]bool
+	runCtx            context.Context // contexto do Run: trabalho pedido pela API continua apos a requisicao
+	stopping          bool
+	wg                sync.WaitGroup
+	paused            atomic.Bool
+	reconfig          chan struct{}
+	scheduleLoaded    bool
+	modInterval       time.Duration
+	serverInterval    time.Duration
+	scheduleUpdatedBy string
+	scheduleUpdatedAt int64
+	checkingMods      bool
+	checkingServer    bool
+	lastModCheckAt    time.Time
+	nextModCheckAt    time.Time
+	lastServerCheckAt time.Time
+	nextServerCheckAt time.Time
+	lastModResult     *CheckSummary
+	lastServerResult  *CheckSummary
 }
 
 // SetPaused pausa ou retoma checagens e agendamentos automaticos de updates sem abortar execucoes em curso.
@@ -87,6 +112,15 @@ func (s *Service) init() {
 	if s.builds == nil {
 		s.builds, s.firstSeen, s.nextRestart = map[int64]string{}, map[string]time.Time{}, map[string]time.Time{}
 		s.deferSince, s.busy = map[string]time.Time{}, map[string]bool{}
+	}
+	if s.reconfig == nil {
+		s.reconfig = make(chan struct{}, 1)
+	}
+	if s.modInterval <= 0 {
+		s.modInterval = s.defaultModInterval()
+	}
+	if s.serverInterval <= 0 {
+		s.serverInterval = s.defaultServerInterval()
 	}
 }
 
@@ -107,20 +141,58 @@ func (s *Service) log() *slog.Logger {
 // Run executa checagens e o planejador ate ctx acabar.
 func (s *Service) Run(ctx context.Context) {
 	s.init()
+	if err := s.LoadSchedule(ctx); err != nil && ctx.Err() == nil {
+		s.log().Warn("carregamento do agendamento de updates falhou; usando padroes", "err", err)
+	}
+
 	s.mu.Lock()
 	s.runCtx = ctx
+	s.stopping = false
+	modIv := s.modInterval
+	srvIv := s.serverInterval
+	firstMod := s.InitialModDelay
+	if firstMod <= 0 {
+		firstMod = time.Minute // primeira checagem logo depois do boot do daemon
+	}
+	if firstMod > modIv {
+		firstMod = modIv
+	}
+	firstSrv := s.InitialServerDelay
+	if firstSrv <= 0 {
+		firstSrv = 2 * time.Minute
+	}
+	if firstSrv > srvIv {
+		firstSrv = srvIv
+	}
+	now := s.now()
+	s.nextModCheckAt = now.Add(firstMod)
+	s.nextServerCheckAt = now.Add(firstSrv)
+	reconfigCh := s.reconfig
 	s.mu.Unlock()
+
 	every := s.TickEvery
 	if every <= 0 {
 		every = 30 * time.Second
 	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
-	modT := time.NewTimer(time.Minute) // primeira checagem logo depois do boot do daemon
+	modT := time.NewTimer(firstMod)
 	defer modT.Stop()
-	srvT := time.NewTimer(2 * time.Minute)
+	srvT := time.NewTimer(firstSrv)
 	defer srvT.Stop()
-	defer s.wg.Wait()
+	defer func() {
+		s.mu.Lock()
+		s.stopping = true
+		s.mu.Unlock()
+		s.wg.Wait()
+		s.mu.Lock()
+		s.stopping = false
+		s.runCtx = nil
+		s.nextModCheckAt = time.Time{}
+		s.nextServerCheckAt = time.Time{}
+		s.mu.Unlock()
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -131,18 +203,54 @@ func (s *Service) Run(ctx context.Context) {
 			}
 		case <-modT.C:
 			if !s.paused.Load() {
-				if err := s.CheckMods(ctx); err != nil && ctx.Err() == nil {
-					s.log().Warn("checagem de mods falhou", "err", err)
+				if s.tryAcquireCheck(true, false) {
+					func() {
+						defer s.releaseCheck(true, false)
+						if err := s.checkModsAs(ctx, "system"); err != nil && ctx.Err() == nil {
+							s.log().Warn("checagem de mods falhou", "err", err)
+						}
+					}()
 				}
 			}
-			modT.Reset(s.Cfg.ModCheckInterval)
+			s.mu.Lock()
+			d := s.modInterval
+			s.nextModCheckAt = s.now().Add(d)
+			s.mu.Unlock()
+			modT.Reset(d)
 		case <-srvT.C:
 			if !s.paused.Load() {
-				if err := s.CheckServer(ctx); err != nil && ctx.Err() == nil {
-					s.log().Warn("checagem do servidor falhou", "err", err)
+				if s.tryAcquireCheck(false, true) {
+					func() {
+						defer s.releaseCheck(false, true)
+						if err := s.checkServerAs(ctx, "system", "check_server"); err != nil && ctx.Err() == nil {
+							s.log().Warn("checagem do servidor falhou", "err", err)
+						}
+					}()
 				}
 			}
-			srvT.Reset(s.Cfg.ServerCheckInterval)
+			s.mu.Lock()
+			d := s.serverInterval
+			s.nextServerCheckAt = s.now().Add(d)
+			s.mu.Unlock()
+			srvT.Reset(d)
+		case <-reconfigCh:
+			s.mu.Lock()
+			now := s.now()
+			dMod := s.modInterval
+			if !s.nextModCheckAt.IsZero() {
+				dMod = max(s.nextModCheckAt.Sub(now), 0)
+			} else {
+				s.nextModCheckAt = now.Add(dMod)
+			}
+			dSrv := s.serverInterval
+			if !s.nextServerCheckAt.IsZero() {
+				dSrv = max(s.nextServerCheckAt.Sub(now), 0)
+			} else {
+				s.nextServerCheckAt = now.Add(dSrv)
+			}
+			s.mu.Unlock()
+			modT.Reset(dMod)
+			srvT.Reset(dSrv)
 		}
 	}
 }
@@ -152,15 +260,29 @@ func (s *Service) Wait() { s.wg.Wait() }
 
 // CheckMods consulta a Web API em lote e enfileira download das versoes novas (spec §5.1).
 func (s *Service) CheckMods(ctx context.Context) error {
+	return s.checkModsAs(ctx, "system")
+}
+
+func (s *Service) checkModsAs(ctx context.Context, requestedBy string) error {
 	s.init()
+	if requestedBy == "" {
+		requestedBy = "system"
+	}
 	ids, err := s.Store.R.ListLinkedSteamMods(ctx)
-	if err != nil || len(ids) == 0 {
+	if err != nil {
+		s.recordModCheck(requestedBy, 0, 0, err)
 		return err
+	}
+	if len(ids) == 0 {
+		s.recordModCheck(requestedBy, 0, 0, nil)
+		return nil
 	}
 	items, status, err := s.remote(ctx, ids)
 	if err != nil {
+		s.recordModCheck(requestedBy, len(ids), 0, err)
 		return err
 	}
+	enqueued := 0
 	for _, id := range ids {
 		if status[id] != "ok" {
 			s.log().Warn("ALERTA mod_remote_"+status[id]+": a versao local continua utilizavel", "alert", "mod_remote_"+status[id], "workshop_id", id)
@@ -169,36 +291,58 @@ func (s *Service) CheckMods(ctx context.Context) error {
 		if _, newer := s.newerRemote(ctx, id, items[id]); !newer {
 			continue
 		}
-		jid, err := s.Mods.EnqueueDownload(ctx, id, "system")
+		jid, err := s.Mods.EnqueueDownload(ctx, id, requestedBy)
 		if err != nil {
+			s.recordModCheck(requestedBy, len(ids), enqueued, err)
 			return err
 		}
-		s.log().Info("versao nova no Workshop; download enfileirado", "workshop_id", id, "time_updated", items[id].TimeUpdated, "job", jid)
+		enqueued++
+		s.log().Info("versao nova no Workshop; download enfileirado", "workshop_id", id, "time_updated", items[id].TimeUpdated, "job", jid, "requested_by", requestedBy)
 	}
+	s.recordModCheck(requestedBy, len(ids), enqueued, nil)
 	return nil
 }
 
 // CheckServer le o buildid publico de cada AppID em uso (spec §5.1: +app_info_update 1 obrigatorio).
 func (s *Service) CheckServer(ctx context.Context) error {
+	return s.checkServerAs(ctx, "system", "check_server")
+}
+
+func (s *Service) checkServerAs(ctx context.Context, requestedBy, op string) error {
 	s.init()
+	if requestedBy == "" {
+		requestedBy = "system"
+	}
+	if op == "" {
+		op = "check_server"
+	}
 	apps, err := s.Store.R.ListServerApps(ctx)
 	if err != nil {
+		s.recordServerCheck(requestedBy, 0, err)
 		return err
 	}
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{Operation: op})
 	for _, app := range apps {
 		id := strconv.FormatInt(app, 10)
-		res, err := s.Runner.Run(ctx, steamcmd.AppInfoArgs(id, s.Cfg.SteamUser), nil)
+		steamUser := ""
+		if s.Cfg != nil {
+			steamUser = s.Cfg.SteamUser
+		}
+		res, err := s.Runner.Run(runCtx, steamcmd.AppInfoArgs(id, steamUser), nil)
 		if err != nil {
+			s.recordServerCheck(requestedBy, len(apps), err)
 			return err
 		}
 		b, err := steamcmd.BuildIDFromAppInfo(res.Output, id, "public")
 		if err != nil {
+			s.recordServerCheck(requestedBy, len(apps), err)
 			return err
 		}
 		s.mu.Lock()
 		s.builds[app] = b
 		s.mu.Unlock()
 	}
+	s.recordServerCheck(requestedBy, len(apps), nil)
 	return nil
 }
 

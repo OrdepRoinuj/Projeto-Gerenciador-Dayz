@@ -332,7 +332,8 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 	if err := os.MkdirAll(cache, 0o750); err != nil {
 		return err
 	}
-	_, err := m.Runner.Run(ctx, steamcmd.WorkshopDownloadArgs(cache, m.Cfg.SteamUser, pl.WorkshopID), func(l steamcmd.Line) {
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{JobID: job.ID, Operation: "download_mod"})
+	_, err := m.Runner.Run(runCtx, steamcmd.WorkshopDownloadArgs(cache, m.Cfg.SteamUser, pl.WorkshopID), func(l steamcmd.Line) {
 		if l.Progress >= 0 {
 			progress(int(l.Progress * 0.9))
 		}
