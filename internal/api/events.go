@@ -224,7 +224,8 @@ func (s *Server) eventsWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// WSClients devolve quantos clientes WebSocket estao conectados (/api/events + /api/instances/{id}/console/ws).
+// WSClients devolve quantos clientes WebSocket estao conectados
+// (/api/events + /api/instances/{id}/console/ws + /api/steamcmd/console/ws).
 func (s *Server) WSClients() int {
 	s.events.mu.Lock()
 	n := len(s.events.subs)

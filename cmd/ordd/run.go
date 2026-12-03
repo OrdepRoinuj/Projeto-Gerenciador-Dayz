@@ -47,22 +47,23 @@ import (
 
 // daemon junta o que o ordd run monta, para o modo console e o modo servico usarem o mesmo codigo.
 type daemon struct {
-	cfg       *config.Config
-	log       *slog.Logger
-	st        *store.Store
-	sup       *supervisor.Supervisor
-	q         *jobs.Queue
-	prov      *provision.Provisioner
-	mods      *mods.Manager
-	upd       *updates.Service
-	bk        *backup.Service
-	set       *settings.Service
-	aud       *audit.Logger
-	auth      *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
-	al        *alerts.Service
-	cs        *content.Service
-	pipe      string
-	asService bool
+	cfg         *config.Config
+	log         *slog.Logger
+	st          *store.Store
+	sup         *supervisor.Supervisor
+	q           *jobs.Queue
+	steamStream *steamcmd.StreamBroker
+	prov        *provision.Provisioner
+	mods        *mods.Manager
+	upd         *updates.Service
+	bk          *backup.Service
+	set         *settings.Service
+	aud         *audit.Logger
+	auth        *auth.Service // nil sem ORD_JWT_SECRET: so o pipe local
+	al          *alerts.Service
+	cs          *content.Service
+	pipe        string
+	asService   bool
 }
 
 func newRun(load loader) *cobra.Command {
@@ -174,7 +175,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Audit: aud, Log: log}
-	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
+	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, steamStream: steamStream, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
 	cs.EnableGameplay = func(ctx context.Context, id, by string) error {
 		_, err := d.set.Set(ctx, id, []string{"extra.enableCfgGameplayFile=1"}, "conteudo: cfggameplay.json publicado", by)
 		return err
@@ -260,7 +261,7 @@ func (d *daemon) body(ctx context.Context) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Updates: d.upd, Backups: d.bk, Settings: d.set, Audit: d.aud,
-		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, Log: d.log, Version: version}
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, SteamStream: d.steamStream, Log: d.log, Version: version}
 
 	httpBind := ""
 	if d.auth != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
@@ -27,10 +28,13 @@ type ModControl interface {
 	Collection(ctx context.Context, ref string) ([]mods.CollectionItem, bool, error)
 }
 
-// UpdateControl e o que a API usa do servico de updates (ord mod check / sync, spec §6.3).
+// UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
 type UpdateControl interface {
 	Check(ctx context.Context, slug string) ([]updates.ModCheck, error)
 	Sync(ctx context.Context, id string, immediate bool, by string) (updates.SyncResult, error)
+	ScheduleStatus(ctx context.Context) updates.ScheduleStatus
+	UpdateSchedule(ctx context.Context, modInterval, serverInterval time.Duration, actor string) (updates.ScheduleStatus, error)
+	ForceCheck(ctx context.Context, scope, actor string) (updates.ForceCheckResult, error)
 }
 
 // SyncRequest e o corpo de POST /v1/instances/{id}/mods/sync.

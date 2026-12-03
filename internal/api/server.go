@@ -22,6 +22,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor"
@@ -55,11 +56,12 @@ type Server struct {
 	Log      *slog.Logger
 	Version  string
 
-	CORSOrigins  []string       // ORD_CORS_ORIGINS (so desenvolvimento)
-	Web          fs.FS          // build do ord-web (web.Dist()); nil = sem interface web
-	Content      ContentControl // [F3] editor de conteudo; opcional nos testes
-	ContentMaxMB int            // ORD_CONTENT_MAX_FILE_MB
-	Service      ServiceControl // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
+	CORSOrigins  []string               // ORD_CORS_ORIGINS (so desenvolvimento)
+	Web          fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
+	Content      ContentControl         // [F3] editor de conteudo; opcional nos testes
+	ContentMaxMB int                    // ORD_CONTENT_MAX_FILE_MB
+	Service      ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
+	SteamStream  *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -88,6 +90,7 @@ func (s *Server) mux() *http.ServeMux {
 	mux.HandleFunc("GET /v1/audit", s.listAudit)
 	s.routesJobs(mux)
 	s.routesMods(mux)
+	s.routesUpdates(mux)
 	s.routesBackups(mux)
 	s.routesSettings(mux)
 	s.routesUsers(mux)

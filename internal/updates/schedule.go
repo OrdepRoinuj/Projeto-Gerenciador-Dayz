@@ -33,6 +33,22 @@ const (
 // ErrCheckInProgress indica que ja existe uma verificacao em andamento para o escopo pedido.
 var ErrCheckInProgress = errors.New("verificacao ja esta em andamento")
 
+type skipAuditKey struct{}
+
+// WithoutAudit retorna um contexto que evita auditoria duplicada quando o chamador (ex.: camada HTTP)
+// registra o evento com ActorType e ActorIP completos.
+func WithoutAudit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipAuditKey{}, true)
+}
+
+func auditSkipped(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipAuditKey{}).(bool)
+	return v
+}
+
 // CheckSummary resume o ultimo resultado de uma verificacao (sem segredos, ADR-05).
 type CheckSummary struct {
 	Status      string `json:"status"`                 // "ok" | "error"
@@ -468,7 +484,7 @@ func (s *Service) recordServerCheck(requestedBy string, checked int, err error) 
 }
 
 func (s *Service) recordAudit(ctx context.Context, actor, action, result string, meta map[string]any) {
-	if s.Audit == nil {
+	if s.Audit == nil || auditSkipped(ctx) {
 		return
 	}
 	actorType := audit.ActorUser
