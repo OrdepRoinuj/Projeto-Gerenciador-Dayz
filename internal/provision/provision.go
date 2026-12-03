@@ -277,7 +277,12 @@ func (p *Provisioner) Deploy(ctx context.Context, job dbq.Job, progress func(int
 	if err := p.checkSteamUser(); err != nil {
 		return fail(err)
 	}
-	_, err = p.Runner.Run(ctx, steamcmd.AppUpdateArgs(server, appID, p.Cfg.SteamUser, true), func(l steamcmd.Line) {
+	op := job.JobType
+	if op == "" {
+		op = "deploy"
+	}
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{JobID: job.ID, Operation: op})
+	_, err = p.Runner.Run(runCtx, steamcmd.AppUpdateArgs(server, appID, p.Cfg.SteamUser, true), func(l steamcmd.Line) {
 		if l.Progress >= 0 {
 			progress(int(l.Progress))
 		}

@@ -57,7 +57,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 5)
+	require.Len(t, st, 6)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
@@ -66,6 +66,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	assert.Equal(t, "00003_content_base.sql", st[2].Source)
 	assert.Equal(t, "00004_map_settings.sql", st[3].Source)
 	assert.Equal(t, "00005_instance_auto_restart.sql", st[4].Source)
+	assert.Equal(t, "00006_daemon_settings.sql", st[5].Source)
 
 	insertInstance(t, s, "default_off", 9)
 	inst, err := s.R.GetInstance(ctx, "default_off")
@@ -275,4 +276,55 @@ func TestRevokeActiveRefreshTokens(t *testing.T) {
 	k, err := s.R.GetAPIKeyByPrefix(ctx, "abcdef123456")
 	require.NoError(t, err)
 	assert.Nil(t, k.RevokedAt, "API key nao e revogada no boot")
+}
+
+func TestDaemonSettingsPersistence(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+
+	all, err := s.R.ListDaemonSettings(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, all)
+
+	require.NoError(t, s.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key:       "mod_check_interval_sec",
+		Value:     "300",
+		UpdatedBy: "pedro",
+		UpdatedAt: 1000,
+	}))
+	require.NoError(t, s.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key:       "server_check_interval_sec",
+		Value:     "900",
+		UpdatedBy: "pedro",
+		UpdatedAt: 1000,
+	}))
+
+	got, err := s.R.GetDaemonSetting(ctx, "mod_check_interval_sec")
+	require.NoError(t, err)
+	assert.Equal(t, "300", got.Value)
+	assert.Equal(t, "pedro", got.UpdatedBy)
+	assert.EqualValues(t, 1000, got.UpdatedAt)
+
+	// Upsert sobrescreve valor e metadados de auditoria.
+	require.NoError(t, s.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key:       "mod_check_interval_sec",
+		Value:     "600",
+		UpdatedBy: "admin2",
+		UpdatedAt: 2000,
+	}))
+	got, err = s.R.GetDaemonSetting(ctx, "mod_check_interval_sec")
+	require.NoError(t, err)
+	assert.Equal(t, "600", got.Value)
+	assert.Equal(t, "admin2", got.UpdatedBy)
+	assert.EqualValues(t, 2000, got.UpdatedAt)
+
+	all, err = s.R.ListDaemonSettings(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+	assert.Equal(t, "mod_check_interval_sec", all[0].Key)
+	assert.Equal(t, "server_check_interval_sec", all[1].Key)
+
+	require.NoError(t, s.W.DeleteDaemonSetting(ctx, "mod_check_interval_sec"))
+	_, err = s.R.GetDaemonSetting(ctx, "mod_check_interval_sec")
+	require.ErrorIs(t, err, sql.ErrNoRows)
 }

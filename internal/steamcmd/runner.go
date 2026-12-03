@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxCapturedOutputBytes = 4 * 1024 * 1024
 
 // Codigos de falha classificados a partir da saida.
 const (
@@ -76,9 +79,35 @@ type Runner struct {
 	Path    string
 	Retries int
 	Backoff time.Duration // base do backoff; padrao 30 s
+	Stream  *StreamBroker // opcional: streaming sanitizado da saida/comandos (ADR-05)
 	Log     *slog.Logger
 
 	mu sync.Mutex // uma execucao por vez (spec §3.3: fila global, um job por vez)
+}
+
+// SetStream associa (ou desliga, com nil) o broker de streaming sanitizado.
+func (r *Runner) SetStream(b *StreamBroker) {
+	r.mu.Lock()
+	r.Stream = b
+	r.mu.Unlock()
+}
+
+func (r *Runner) publish(ev StreamEvent) {
+	if r.Stream == nil {
+		return
+	}
+	r.Stream.Publish(ev)
+}
+
+func safeStreamError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var se *Error
+	if errors.As(err, &se) {
+		return fmt.Sprintf("steamcmd: %s (codigo %d)", se.Code, se.ExitCode)
+	}
+	return SanitizeLine(err.Error())
 }
 
 // Args montados pelos comandos abaixo.
@@ -110,10 +139,11 @@ type Result struct {
 }
 
 // RunOnce executa uma unica vez (sem retentativas), respeitando a mesma trava de Run.
+// Usado para login interativo (LoginArgs): nunca publica argumentos nem saida no StreamBroker (ADR-05).
 func (r *Runner) RunOnce(ctx context.Context, args []string, onLine func(Line)) (Result, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out, err := r.once(ctx, args, onLine)
+	out, err := r.once(ctx, args, onLine, false, RunMeta{})
 	return Result{Output: out, Attempts: 1}, err
 }
 
@@ -129,33 +159,72 @@ func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Res
 	if backoff <= 0 {
 		backoff = 30 * time.Second
 	}
+	meta := RunMetaFromContext(ctx)
+	if meta.Operation == "" {
+		meta.Operation = inferOperation(args)
+	}
+	// ADR-05: comandos que contenham senha/Guard apos +login nunca entram no stream.
+	emitStream := r.Stream != nil && !hasLoginSecret(args)
+	if emitStream {
+		r.publish(StreamEvent{
+			Kind:      KindCmd,
+			JobID:     meta.JobID,
+			Operation: meta.Operation,
+			Text:      "steamcmd " + SanitizeArgs(args),
+		})
+	}
 	var last error
 	for attempt := 0; attempt <= r.Retries; attempt++ {
 		if attempt > 0 {
 			wait := backoff << (attempt - 1)
 			log.Warn("SteamCMD falhou; nova tentativa", "attempt", attempt+1, "wait", wait, "err", last)
+			if emitStream {
+				r.publish(StreamEvent{
+					Kind:      KindStatus,
+					JobID:     meta.JobID,
+					Operation: meta.Operation,
+					Text:      fmt.Sprintf("nova tentativa %d/%d em %s (%s)", attempt+1, r.Retries+1, wait, safeStreamError(last)),
+				})
+			}
 			t := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				t.Stop()
+				if emitStream {
+					r.publish(StreamEvent{Kind: KindError, JobID: meta.JobID, Operation: meta.Operation, Text: "execucao cancelada"})
+				}
 				return Result{}, ctx.Err()
 			case <-t.C:
 			}
 		}
-		out, err := r.once(ctx, args, onLine)
+		out, err := r.once(ctx, args, onLine, emitStream, meta)
 		if err == nil {
+			if emitStream {
+				r.publish(StreamEvent{
+					Kind:      KindStatus,
+					JobID:     meta.JobID,
+					Operation: meta.Operation,
+					Text:      fmt.Sprintf("concluido (%d tentativa(s))", attempt+1),
+				})
+			}
 			return Result{Output: out, Attempts: attempt + 1}, nil
 		}
 		last = err
 		var se *Error
 		if ctx.Err() != nil || !errors.As(err, &se) || !se.Transient {
+			if emitStream {
+				r.publish(StreamEvent{Kind: KindError, JobID: meta.JobID, Operation: meta.Operation, Text: safeStreamError(err)})
+			}
 			return Result{Output: out, Attempts: attempt + 1}, err
 		}
+	}
+	if emitStream {
+		r.publish(StreamEvent{Kind: KindError, JobID: meta.JobID, Operation: meta.Operation, Text: safeStreamError(last)})
 	}
 	return Result{Attempts: r.Retries + 1}, last
 }
 
-func (r *Runner) once(ctx context.Context, args []string, onLine func(Line)) (string, error) {
+func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emitStream bool, meta RunMeta) (string, error) {
 	cmd := exec.CommandContext(ctx, r.Path, args...) //nolint:gosec // o caminho vem de ORD_STEAMCMD_PATH e os argumentos sao montados aqui
 	cmd.WaitDelay = 10 * time.Second
 	stdout, err := cmd.StdoutPipe()
@@ -167,7 +236,9 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line)) (st
 		return "", fmt.Errorf("steamcmd: iniciando %s: %w", r.Path, err)
 	}
 	// Instalacoes e downloads terminam com "Success"; consultas (app_info_print) nao.
+	// Apenas +app_info_print precisa reter a saida completa para o parser VDF (evita pico de RAM em downloads).
 	needSuccess := false
+	captureOutput := slices.Contains(args, "+app_info_print")
 	for _, a := range args {
 		if a == "+app_update" || a == "+workshop_download_item" {
 			needSuccess = true
@@ -182,8 +253,10 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line)) (st
 		if text == "" {
 			return
 		}
-		all.WriteString(text)
-		all.WriteByte('\n')
+		if captureOutput && all.Len()+len(text)+1 <= maxCapturedOutputBytes {
+			all.WriteString(text)
+			all.WriteByte('\n')
+		}
 		l := Line{Text: text, Progress: -1}
 		if m := reProgress.FindStringSubmatch(text); m != nil {
 			l.Progress, _ = strconv.ParseFloat(m[1], 64)
@@ -193,6 +266,20 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line)) (st
 		}
 		if fail == nil {
 			fail = classify(text)
+		}
+		if emitStream {
+			var prog *float64
+			if l.Progress >= 0 {
+				p := l.Progress
+				prog = &p
+			}
+			r.publish(StreamEvent{
+				Kind:      KindStdout,
+				JobID:     meta.JobID,
+				Operation: meta.Operation,
+				Text:      text,
+				Progress:  prog,
+			})
 		}
 		if onLine != nil {
 			onLine(l)

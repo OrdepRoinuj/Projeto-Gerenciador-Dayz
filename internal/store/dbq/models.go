@@ -99,6 +99,13 @@ type ContentRevision struct {
 	PublishedAt     int64
 }
 
+type DaemonSetting struct {
+	Key       string
+	Value     string
+	UpdatedBy string
+	UpdatedAt int64
+}
+
 type Instance struct {
 	ID                   string
 	Name                 string
