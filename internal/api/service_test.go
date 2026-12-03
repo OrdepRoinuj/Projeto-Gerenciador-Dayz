@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -18,10 +19,12 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/servicecontrol"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
 func newServiceHarness(t *testing.T) (http.Handler, *remote, *servicecontrol.Controller, *atomic.Int32, *atomic.Int32) {
@@ -225,4 +228,259 @@ func TestStepUpRejectsOwnerAPIKey(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, cli.ExitAuth, cli.Code(err))
 	assert.Contains(t, err.Error(), "API key")
+}
+
+func doJSONRec(t *testing.T, h http.Handler, method, path, token, rawBody string) (*http.Response, []byte) {
+	t.Helper()
+	var bodyReader *bytes.Reader
+	if rawBody != "" {
+		bodyReader = bytes.NewReader([]byte(rawBody))
+	} else {
+		bodyReader = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, "http://ordd"+path, bodyReader)
+	req.RemoteAddr = "127.0.0.1:12345"
+	if rawBody != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Result(), rec.Body.Bytes()
+}
+
+func policyByKey(t *testing.T, resp api.ServiceConfigResponse, key string) api.ServicePolicyView {
+	t.Helper()
+	for _, p := range resp.Policies {
+		if p.Key == key {
+			return p
+		}
+	}
+	t.Fatalf("politica %q ausente na resposta", key)
+	return api.ServicePolicyView{}
+}
+
+func TestServiceConfigRBACValidationResetAndAudit(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	// Chave de agendamento de internal/updates deve permanecer intocada mesmo apos reset_all.
+	require.NoError(t, st.W.UpsertDaemonSetting(ctx, dbq.UpsertDaemonSettingParams{
+		Key: "mod_check_interval_sec", Value: "300", UpdatedBy: "adm", UpdatedAt: 1000,
+	}))
+
+	const (
+		jwtSecret  = "0123456789abcdef0123456789abcdef"
+		webhookURL = "https://discord.com/api/webhooks/12345/super-secret-token"
+	)
+	cfg := &config.Config{
+		ClientUpdateMaxDelay: 30 * time.Minute,
+		DepotKeepVersions:    2,
+		LogRetentionDays:     14,
+		WipeRetentionDays:    30,
+		SteamCMDRetries:      3,
+		JWTSecret:            jwtSecret,
+		DiscordWebhookURL:    webhookURL,
+	}
+	pol := store.NewOperationalPolicies(st, cfg)
+	require.NoError(t, pol.Load(ctx))
+
+	key, err := secrets.GenerateKey()
+	require.NoError(t, err)
+	box, err := secrets.NewBox(key)
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	authSvc := &auth.Service{
+		Store: st, Box: box, Secret: []byte(jwtSecret),
+		AccessTTL: 15 * time.Minute, RefreshTTL: time.Hour,
+		Now: func() time.Time { return now },
+	}
+	_, enr, err := authSvc.InitOwner(ctx, "dono", ownerPW)
+	require.NoError(t, err)
+
+	ownerSess, err := authSvc.Login(ctx, "dono", ownerPW, "127.0.0.1")
+	require.NoError(t, err)
+
+	mkUser := func(username, pass string, role auth.Role) string {
+		u, _, uerr := authSvc.CreateUser(ctx, username, pass, false)
+		require.NoError(t, uerr)
+		require.NoError(t, authSvc.SetRole(ctx, u.ID, "", role))
+		sess, lerr := authSvc.Login(ctx, username, pass, "127.0.0.1")
+		require.NoError(t, lerr)
+		return sess.AccessToken
+	}
+	admTok := mkUser("adm", "senha-do-admin-123", auth.RoleAdmin)
+	modTok := mkUser("mod", "senha-do-mod-1234", auth.RoleModerator)
+	viewTok := mkUser("viewer", "senha-do-viewer-12", auth.RoleViewer)
+
+	var restarts, stops atomic.Int32
+	ctrl := servicecontrol.New(servicecontrol.Options{
+		RunningAsService: true,
+		SpawnRestart:     func(string, int, string, string) error { restarts.Add(1); return nil },
+		StopService:      func() error { stops.Add(1); return nil },
+	})
+	srv := &api.Server{
+		Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: authSvc,
+		Service: ctrl, Policies: pol, Version: "0.2.0",
+	}
+	handler := srv.RemoteHandler()
+
+	// 1) Sem autenticacao -> 401 Unauthorized (ADR-08).
+	resp, _ := doJSONRec(t, handler, http.MethodGet, "/v1/service/config", "", "")
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	resp, _ = doJSONRec(t, handler, http.MethodPut, "/v1/service/config", "", `{"steamcmd_retries":4}`)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+	// 2) RBAC em GET /v1/service/config: Viewer/Moderator -> 403; Admin/Owner -> 200.
+	for _, tok := range []string{viewTok, modTok} {
+		resp, _ = doJSONRec(t, handler, http.MethodGet, "/v1/service/config", tok, "")
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	}
+	for _, tok := range []string{admTok, ownerSess.AccessToken} {
+		resp, body := doJSONRec(t, handler, http.MethodGet, "/v1/service/config", tok, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var out api.ServiceConfigResponse
+		require.NoError(t, json.Unmarshal(body, &out))
+		require.Len(t, out.Policies, 5)
+		pDelay := policyByKey(t, out, store.PolicyClientUpdateMaxDelaySec)
+		assert.EqualValues(t, 1800, pDelay.Value)
+		assert.EqualValues(t, 1800, pDelay.DefaultValue)
+		assert.Nil(t, pDelay.OverrideValue)
+		assert.Equal(t, store.SourceDefault, pDelay.Source)
+		assert.Equal(t, "updates", pDelay.Subsystem)
+		assert.True(t, pDelay.AllowZero)
+		// ADR-05: resposta nunca contem segredos ou campos fora do recorte.
+		bodyText := string(body)
+		for _, secret := range []string{jwtSecret, webhookURL, ownerPW, enr.Secret, "liveness", "master_key"} {
+			assert.NotContains(t, bodyText, secret)
+		}
+	}
+
+	// 3) RBAC em PUT /v1/service/config: Viewer/Moderator/Admin -> 403.
+	for _, tok := range []string{viewTok, modTok, admTok} {
+		resp, _ = doJSONRec(t, handler, http.MethodPut, "/v1/service/config", tok, `{"steamcmd_retries":4}`)
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	}
+	assert.Equal(t, 3, pol.SteamCMDRetries(), "acesso negado nao altera estado")
+
+	// 4) Validacao estrita -> 400 Bad Request para payload malformado, desconhecido ou fora da faixa.
+	badBodies := []string{
+		`{invalido`,
+		`{"steamcmd_retries":2}{}`,
+		`{}`,
+		`{"jwt_secret":"segredo"}`,
+		`{"mod_check_interval_sec":300}`,
+		`{"liveness_failures":2}`,
+		`{"client_update_max_delay_sec":30}`,
+		`{"client_update_max_delay_sec":-1}`,
+		`{"client_update_max_delay_sec":86401}`,
+		`{"depot_keep_versions":0}`,
+		`{"depot_keep_versions":21}`,
+		`{"log_retention_days":0}`,
+		`{"log_retention_days":366}`,
+		`{"wipe_retention_days":0}`,
+		`{"wipe_retention_days":366}`,
+		`{"steamcmd_retries":-1}`,
+		`{"steamcmd_retries":11}`,
+		`{"reset":["mod_check_interval_sec"]}`,
+		`{"reset":["discord_webhook_url"]}`,
+		`{"reset_all":true,"steamcmd_retries":4}`,
+		`{"reset_all":true,"reset":["steamcmd_retries"]}`,
+		`{"steamcmd_retries":4,"reset":["steamcmd_retries"]}`,
+		// Mistura reset valido com campo invalido: nada pode ser gravado.
+		`{"depot_keep_versions":5,"steamcmd_retries":99}`,
+	}
+	for _, raw := range badBodies {
+		resp, _ = doJSONRec(t, handler, http.MethodPut, "/v1/service/config", ownerSess.AccessToken, raw)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "payload: %s", raw)
+	}
+	assert.Equal(t, 2, pol.DepotKeepVersions())
+	assert.Equal(t, 3, pol.SteamCMDRetries())
+
+	// 5) Owner atualiza politicas validas -> 200 OK e leitura dinamica imediata (sem reiniciar servico).
+	resp, body := doJSONRec(t, handler, http.MethodPut, "/v1/service/config", ownerSess.AccessToken, `{
+		"client_update_max_delay_sec": 0,
+		"depot_keep_versions": 6,
+		"log_retention_days": 7,
+		"wipe_retention_days": 15,
+		"steamcmd_retries": 5
+	}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var updated api.ServiceConfigResponse
+	require.NoError(t, json.Unmarshal(body, &updated))
+	pKeep := policyByKey(t, updated, store.PolicyDepotKeepVersions)
+	assert.EqualValues(t, 6, pKeep.Value)
+	assert.EqualValues(t, 2, pKeep.DefaultValue)
+	require.NotNil(t, pKeep.OverrideValue)
+	assert.EqualValues(t, 6, *pKeep.OverrideValue)
+	assert.Equal(t, store.SourceOverride, pKeep.Source)
+	assert.Equal(t, "dono", pKeep.UpdatedBy)
+	require.NotNil(t, pKeep.UpdatedAt)
+
+	assert.Equal(t, time.Duration(0), pol.ClientUpdateMaxDelay())
+	assert.Equal(t, 6, pol.DepotKeepVersions())
+	assert.Equal(t, 7, pol.LogRetentionDays())
+	assert.Equal(t, 15, pol.WipeRetentionDays())
+	assert.Equal(t, 5, pol.SteamCMDRetries())
+
+	// 6) Atualizacao + reset seletivo na mesma requisicao.
+	resp, body = doJSONRec(t, handler, http.MethodPut, "/v1/service/config", ownerSess.AccessToken, `{
+		"steamcmd_retries": 1,
+		"reset": ["depot_keep_versions"]
+	}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, json.Unmarshal(body, &updated))
+	pKeep = policyByKey(t, updated, store.PolicyDepotKeepVersions)
+	assert.EqualValues(t, 2, pKeep.Value)
+	assert.Nil(t, pKeep.OverrideValue)
+	assert.Equal(t, store.SourceDefault, pKeep.Source)
+	pRetries := policyByKey(t, updated, store.PolicySteamCMDRetries)
+	assert.EqualValues(t, 1, pRetries.Value)
+	assert.Equal(t, store.SourceOverride, pRetries.Source)
+	assert.Equal(t, 2, pol.DepotKeepVersions())
+	assert.Equal(t, 1, pol.SteamCMDRetries())
+
+	// 7) Reset total restaura as 5 chaves sem apagar mod_check_interval_sec.
+	resp, body = doJSONRec(t, handler, http.MethodPut, "/v1/service/config", ownerSess.AccessToken, `{"reset_all":true}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, json.Unmarshal(body, &updated))
+	for _, p := range updated.Policies {
+		assert.Equal(t, store.SourceDefault, p.Source)
+		assert.Nil(t, p.OverrideValue)
+		assert.Equal(t, p.DefaultValue, p.Value)
+	}
+	modSetting, err := st.R.GetDaemonSetting(ctx, "mod_check_interval_sec")
+	require.NoError(t, err)
+	assert.Equal(t, "300", modSetting.Value)
+
+	// ADR-03: nenhum restart/stop do daemon foi disparado.
+	assert.Zero(t, restarts.Load())
+	assert.Zero(t, stops.Load())
+
+	// 8) Integridade da cadeia de auditoria + evento service.config.update com diff sanitizado e sem segredos.
+	n, err := audit.Verify(ctx, st)
+	require.NoError(t, err)
+	assert.Positive(t, n)
+
+	rows, err := st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	configUpdates := 0
+	for _, row := range rows {
+		for _, secret := range []string{jwtSecret, webhookURL, ownerPW, enr.Secret} {
+			assert.NotContains(t, row.MetadataJson, secret, "audit_logs nao pode conter segredos")
+		}
+		if row.Action == "service.config.update" {
+			configUpdates++
+			assert.Equal(t, audit.ResultSuccess, row.Result)
+			assert.Equal(t, "dono", row.ActorID)
+			assert.Contains(t, row.MetadataJson, `"changed"`)
+		}
+	}
+	assert.Equal(t, 3, configUpdates)
 }

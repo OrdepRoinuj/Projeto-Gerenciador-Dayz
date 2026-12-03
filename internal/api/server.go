@@ -61,6 +61,7 @@ type Server struct {
 	Content      ContentControl         // [F3] editor de conteudo; opcional nos testes
 	ContentMaxMB int                    // ORD_CONTENT_MAX_FILE_MB
 	Service      ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
+	Policies     PolicyControl          // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
 	SteamStream  *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,

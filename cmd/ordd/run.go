@@ -50,6 +50,7 @@ type daemon struct {
 	cfg         *config.Config
 	log         *slog.Logger
 	st          *store.Store
+	policies    *store.OperationalPolicies
 	sup         *supervisor.Supervisor
 	q           *jobs.Queue
 	steamStream *steamcmd.StreamBroker
@@ -140,6 +141,11 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		_ = st.Close()
 		return fail(cli.ExitConfig, fmt.Errorf("%d migracao(oes) pendente(s): rode 'ordd migrate up' antes", pending))
 	}
+	policies := store.NewOperationalPolicies(st, cfg)
+	if err := policies.Load(ctx); err != nil {
+		_ = st.Close()
+		return fail(cli.ExitError, fmt.Errorf("carregando politicas operacionais: %w", err))
+	}
 	if cfg.DiscordWebhookURL != "" {
 		if err := alerts.ValidateWebhook(cfg.DiscordWebhookURL); err != nil {
 			_ = st.Close()
@@ -161,7 +167,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		}
 	}
 	onEventRef = onEvent
-	bk := &backup.Service{Cfg: cfg, Store: st, Log: log}
+	bk := &backup.Service{Cfg: cfg, Store: st, Policies: policies, Log: log}
 	cs = &content.Service{Cfg: cfg, Store: st, OnEvent: onEvent}
 	sup := supervisor.New(supervisor.Options{Config: cfg, Store: st, Box: box, Logger: log, AfterBoot: bk.CountBoot, OnEvent: onEvent,
 		BeforeBoot: cs.ApplyPending})
@@ -169,13 +175,13 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	bk.Lock = sup
 	q := jobs.New(st, log)
 	steamStream := steamcmd.NewStreamBroker()
-	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, Stream: steamStream, Log: log.With("component", "steamcmd")}
+	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, RetriesFunc: policies.SteamCMDRetries, Stream: steamStream, Log: log.With("component", "steamcmd")}
 	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Lock: sup, Log: log}
 	q.Register("deploy", prov.Deploy)
-	mm := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
+	mm := &mods.Manager{Cfg: cfg, Store: st, Policies: policies, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
 	q.Register("download_mod", mm.Download)
-	upd := &updates.Service{Cfg: cfg, Store: st, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Audit: aud, Log: log}
-	d := &daemon{cfg: cfg, log: log, st: st, sup: sup, q: q, steamStream: steamStream, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
+	upd := &updates.Service{Cfg: cfg, Store: st, Policies: policies, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Audit: aud, Log: log}
+	d := &daemon{cfg: cfg, log: log, st: st, policies: policies, sup: sup, q: q, steamStream: steamStream, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
 	cs.EnableGameplay = func(ctx context.Context, id, by string) error {
 		_, err := d.set.Set(ctx, id, []string{"extra.enableCfgGameplayFile=1"}, "conteudo: cfggameplay.json publicado", by)
 		return err
@@ -261,7 +267,7 @@ func (d *daemon) body(ctx context.Context) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Updates: d.upd, Backups: d.bk, Settings: d.set, Audit: d.aud,
-		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, SteamStream: d.steamStream, Log: d.log, Version: version}
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, SteamStream: d.steamStream, Policies: d.policies, Log: d.log, Version: version}
 
 	httpBind := ""
 	if d.auth != nil {
