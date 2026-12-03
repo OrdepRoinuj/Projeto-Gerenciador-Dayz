@@ -1,0 +1,47 @@
+{
+  "version": 3,
+  "skills": {
+    "dayz-modding": {
+      "source": "StarDZ-Team/Dayz-Modding-Skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/StarDZ-Team/Dayz-Modding-Skills.git",
+      "commit": "3f07308589d4be1c3fa20cf303c741a2f03655fa",
+      "skillPath": "skills/dayz-modding/SKILL.md",
+      "skillFolderHash": "d776885e8271d911c0bed3f473aa1711479b4ee6",
+      "pluginName": "dayz-modding",
+      "installMode": "copy",
+      "installedAt": "2026-11-23T11:40:52.871Z",
+      "updatedAt": "2026-11-23T13:31:25.222Z"
+    },
+    "find-skills": {
+      "source": "vercel-labs/skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/vercel-labs/skills.git",
+      "commit": "57217cf86ba38148a57af9e90d14a4c049558330",
+      "skillPath": "skills/find-skills/SKILL.md",
+      "skillFolderHash": "76a98a285cb0434f3d39e1a873823556330e398b",
+      "installedAt": "2026-11-23T11:41:12.964Z",
+      "updatedAt": "2026-11-23T11:41:12.964Z"
+    }
+  },
+  "dismissed": {
+    "findSkillsPrompt": true
+  },
+  "lastSelectedAgents": [
+    "amp",
+    "cline",
+    "codex",
+    "cursor",
+    "droid",
+    "fx",
+    "gemini-cli",
+    "github-copilot",
+    "kilo",
+    "kimi-code-cli",
+    "opencode",
+    "pi",
+    "warp",
+    "zed",
+    "claude-code"
+  ]
+}

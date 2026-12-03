@@ -3,12 +3,13 @@ import { useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { api, apiBlob, ApiError, apiUpload } from "../api";
+import { api, ApiError, apiUpload } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { useXmlFile } from "../xml";
 import { eventGroups, playerGroups, posXML, toLatLng, type SpawnGroup, type SpawnPoint } from "../spawns";
 import { FileHead } from "../components/FileHead";
+import { mapImageBlobQueryKey, useMapImageUrl } from "../hooks/useMapImageUrl";
 
 interface MapInfo {
   map: string;
@@ -93,7 +94,19 @@ export function ContentMap() {
     <>
       <FileHead title="Spawns no mapa" slug={slug} view={file.view} extra={map && <span className="mono"> · {map}</span>} />
       {(info.error || file.loadError || file.view?.error) && <div className="card alert">{errText(info.error) ?? file.loadError ?? file.view?.error}</div>}
-      {info.data && <MapSettings info={info.data} canConfigure={canConfigure} onSaved={() => void qc.invalidateQueries({ queryKey: ["content", slug, "map"] })} />}
+      {info.data && (
+        <MapSettings
+          info={info.data}
+          canConfigure={canConfigure}
+          onSaved={(kind) => {
+            void qc.invalidateQueries({ queryKey: ["content", slug, "map"] });
+            void qc.invalidateQueries({ queryKey: ["content-territories"] });
+            if (kind === "image") {
+              void qc.invalidateQueries({ queryKey: mapImageBlobQueryKey(info.data.map) });
+            }
+          }}
+        />
+      )}
       <div className="card inline-form">
         <div className="tabs compact" role="tablist" aria-label="Camada">
           <button type="button" role="tab" aria-selected={layer === "player"} className={layer === "player" ? "tab active" : "tab"} onClick={() => (setLayer("player"), setGroupLabel(""), setSelected(null), setAdding(false))}>
@@ -165,10 +178,16 @@ export function ContentMap() {
   );
 }
 
-function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfigure: boolean; onSaved: () => void }) {
+function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfigure: boolean; onSaved: (kind: "size" | "image") => void }) {
   const [sizeText, setSizeText] = useState(info.world_size ? String(info.world_size) : "");
-  const save = useMutation({ mutationFn: () => api(`/v1/maps/${info.map}`, { method: "PUT", body: { world_size: Number(sizeText) } }), onSuccess: onSaved });
-  const upload = useMutation({ mutationFn: (f: File) => apiUpload(`/v1/maps/${info.map}/image`, f), onSuccess: onSaved });
+  const save = useMutation({
+    mutationFn: () => api(`/v1/maps/${encodeURIComponent(info.map)}`, { method: "PUT", body: { world_size: Number(sizeText) } }),
+    onSuccess: () => onSaved("size"),
+  });
+  const upload = useMutation({
+    mutationFn: (f: File) => apiUpload(`/v1/maps/${encodeURIComponent(info.map)}/image`, f),
+    onSuccess: () => onSaved("image"),
+  });
   const source = { configured: "configurado", builtin: "padrão do ToxicLoopZ", unknown: "desconhecido" }[info.source];
   return (
     <div className="card inline-form">
@@ -186,7 +205,16 @@ function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfig
           </button>
           <label className="btn file-btn">
             {info.has_image ? "Trocar imagem" : "Enviar imagem"}
-            <input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => e.target.files?.[0] && upload.mutate(e.target.files[0])} />
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.currentTarget.value = "";
+                if (file) upload.mutate(file);
+              }}
+            />
           </label>
         </>
       )}
@@ -213,53 +241,64 @@ function SpawnMap({ map, size, hasImage, points, highlight, selected, onSelect, 
   const lmap = useRef<L.Map | null>(null);
   const layer = useRef<L.LayerGroup | null>(null);
   const overlay = useRef<L.Layer | null>(null);
-  const renderer = useRef(L.canvas({ padding: 0.5 }));
+  const renderer = useRef<L.Canvas | null>(null);
   const handlers = useRef({ onSelect, onAdd });
   handlers.current = { onSelect, onAdd };
   const [cursor, setCursor] = useState<[number, number] | null>(null);
 
-  const img = useQuery({
-    queryKey: ["map-image", map, hasImage],
-    queryFn: async () => URL.createObjectURL(await apiBlob(`/v1/maps/${map}/image`)),
-    enabled: hasImage && !!map,
-    staleTime: Infinity,
-  });
+  const imgUrl = useMapImageUrl(map, hasImage);
 
   useEffect(() => {
     if (!div.current) return;
     const m = L.map(div.current, { crs: L.CRS.Simple, minZoom: -6, maxZoom: 3, zoomSnap: 0.25, attributionControl: false });
+    const bounds = L.latLngBounds([0, 0], [size, size]);
+    m.setMaxBounds(bounds.pad(0.2));
+    m.fitBounds(bounds);
     m.on("click", (e: L.LeafletMouseEvent) => handlers.current.onAdd?.(e.latlng.lng, e.latlng.lat));
     m.on("mousemove", (e: L.LeafletMouseEvent) => setCursor([e.latlng.lng, e.latlng.lat]));
     m.on("mouseout", () => setCursor(null));
+    renderer.current = L.canvas({ padding: 0.5 });
     layer.current = L.layerGroup().addTo(m);
     lmap.current = m;
     return () => {
+      overlay.current?.remove();
+      overlay.current = null;
       m.remove();
       lmap.current = null;
+      layer.current = null;
+      renderer.current = null;
     };
-  }, []);
+  }, [size]);
 
   useEffect(() => {
     const m = lmap.current;
     if (!m) return;
     const bounds = L.latLngBounds([0, 0], [size, size]);
-    overlay.current?.remove();
-    overlay.current = img.data ? L.imageOverlay(img.data, bounds).addTo(m) : L.rectangle(bounds, { color: "#555", weight: 1, fill: true, fillColor: "#1b1d22", fillOpacity: 1, interactive: false }).addTo(m);
     m.setMaxBounds(bounds.pad(0.2));
     m.fitBounds(bounds);
-  }, [size, img.data]);
-
-  useEffect(() => () => void (img.data && URL.revokeObjectURL(img.data)), [img.data]);
+    const next = imgUrl
+      ? L.imageOverlay(imgUrl, bounds).addTo(m)
+      : L.rectangle(bounds, { color: "#555", weight: 1, fill: true, fillColor: "#1b1d22", fillOpacity: 1, interactive: false }).addTo(m);
+    if (imgUrl) {
+      next.bringToBack?.();
+    }
+    overlay.current = next;
+    return () => {
+      next.remove();
+      if (overlay.current === next) overlay.current = null;
+    };
+  }, [size, imgUrl]);
 
   useEffect(() => {
     const g = layer.current;
-    if (!g) return;
+    const r = renderer.current;
+    if (!g || !r) return;
     g.clearLayers();
     for (const p of points) {
       const isSel = selected !== null && p.owner === selected.owner && p.x === selected.x && p.z === selected.z;
       const dim = highlight !== undefined && p.owner !== highlight;
       const color = isSel ? "#ffd60a" : dim ? "#8b8d98" : "#e5484d";
-      L.circleMarker(toLatLng(p.x, p.z), { renderer: renderer.current, radius: isSel ? 7 : 5, color, weight: 2, fillColor: color, fillOpacity: dim ? 0.3 : 0.7 })
+      L.circleMarker(toLatLng(p.x, p.z), { renderer: r, radius: isSel ? 7 : 5, color, weight: 2, fillColor: color, fillOpacity: dim ? 0.3 : 0.7 })
         .bindTooltip(`${p.owner} · ${p.x.toFixed(0)}, ${p.z.toFixed(0)}`)
         .on("click", (e) => {
           L.DomEvent.stopPropagation(e);
@@ -267,7 +306,7 @@ function SpawnMap({ map, size, hasImage, points, highlight, selected, onSelect, 
         })
         .addTo(g);
     }
-  }, [points, highlight, selected]);
+  }, [size, points, highlight, selected]);
 
   return (
     <div className="card map-card">

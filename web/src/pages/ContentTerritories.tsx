@@ -5,7 +5,6 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import {
   ApiError,
-  apiBlob,
   getTerritories,
   saveTerritoryZone,
   type SaveTerritoryZoneRequest,
@@ -15,6 +14,7 @@ import {
 } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
+import { useMapImageUrl } from "../hooks/useMapImageUrl";
 
 const CATEGORY_LABEL: Record<TerritoryCategory, string> = {
   infected: "Infectados",
@@ -143,10 +143,10 @@ export function ContentTerritories() {
   const [pickCoords, setPickCoords] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [mutationErr, setMutationErr] = useState<string | null>(null);
-  const [mapImgUrl, setMapImgUrl] = useState<string | null>(null);
 
   const mapHost = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const overlayRef = useRef<L.Layer | null>(null);
   const zonesLayerRef = useRef<L.LayerGroup | null>(null);
   const previewLayerRef = useRef<L.LayerGroup | null>(null);
   const rendererRef = useRef<L.Canvas | null>(null);
@@ -158,29 +158,8 @@ export function ContentTerritories() {
 
   const data = territories.data;
   const worldSize = data && data.world_size > 0 ? data.world_size : 15360;
-
-  // Carrega imagem do mapa quando disponivel
-  useEffect(() => {
-    if (!data?.has_map_image || !data.world) {
-      setMapImgUrl(null);
-      return;
-    }
-    let alive = true;
-    let url: string | null = null;
-    apiBlob(`/v1/maps/${encodeURIComponent(data.world)}/image`)
-      .then((blob) => {
-        if (!alive) return;
-        url = URL.createObjectURL(blob);
-        setMapImgUrl(url);
-      })
-      .catch(() => {
-        if (alive) setMapImgUrl(null);
-      });
-    return () => {
-      alive = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [data?.has_map_image, data?.world]);
+  const hasMapContainer = Boolean(data && data.files.length > 0);
+  const mapImgUrl = useMapImageUrl(data?.world, Boolean(data?.has_map_image));
 
   const allZones = useMemo<FlatZone[]>(() => {
     if (!data) return [];
@@ -217,7 +196,7 @@ export function ContentTerritories() {
   // Inicializa Leaflet CRS.Simple
   useEffect(() => {
     const host = mapHost.current;
-    if (!host || !data) return;
+    if (!host || !hasMapContainer) return;
 
     const map = L.map(host, {
       crs: L.CRS.Simple,
@@ -227,18 +206,6 @@ export function ContentTerritories() {
       attributionControl: false,
     });
     const bounds = L.latLngBounds([0, 0], [worldSize, worldSize]);
-    if (mapImgUrl) {
-      L.imageOverlay(mapImgUrl, bounds).addTo(map);
-    } else {
-      L.rectangle(bounds, {
-        color: "#555",
-        weight: 1,
-        fill: true,
-        fillColor: "#1b1d22",
-        fillOpacity: 1,
-        interactive: false,
-      }).addTo(map);
-    }
     map.fitBounds(bounds);
 
     const renderer = L.canvas({ padding: 0.5 });
@@ -258,13 +225,41 @@ export function ContentTerritories() {
     previewLayerRef.current = previewLayer;
 
     return () => {
+      overlayRef.current?.remove();
+      overlayRef.current = null;
       map.remove();
       mapRef.current = null;
       rendererRef.current = null;
       zonesLayerRef.current = null;
       previewLayerRef.current = null;
     };
-  }, [data?.world, worldSize, mapImgUrl]);
+  }, [hasMapContainer, data?.world, worldSize]);
+
+  // Atualiza a imagem de fundo do mapa sem recriar camadas de zonas
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !hasMapContainer) return;
+
+    const bounds = L.latLngBounds([0, 0], [worldSize, worldSize]);
+    const next = mapImgUrl
+      ? L.imageOverlay(mapImgUrl, bounds).addTo(map)
+      : L.rectangle(bounds, {
+          color: "#555",
+          weight: 1,
+          fill: true,
+          fillColor: "#1b1d22",
+          fillOpacity: 1,
+          interactive: false,
+        }).addTo(map);
+    next.bringToBack?.();
+    overlayRef.current = next;
+    map.fitBounds(bounds);
+
+    return () => {
+      next.remove();
+      if (overlayRef.current === next) overlayRef.current = null;
+    };
+  }, [hasMapContainer, data?.world, worldSize, mapImgUrl]);
 
   // Desenha os circulos das zonas visiveis
   useEffect(() => {
@@ -300,7 +295,7 @@ export function ContentTerritories() {
       });
       circle.addTo(layer);
     }
-  }, [visibleZones, selectedKey, form?.mode]);
+  }, [hasMapContainer, data?.world, worldSize, visibleZones, selectedKey, form?.mode]);
 
   // Preview tracejado da zona sendo editada ou adicionada
   useEffect(() => {
@@ -326,7 +321,7 @@ export function ContentTerritories() {
       fillOpacity: 0.12,
       interactive: false,
     }).addTo(layer);
-  }, [form?.x, form?.z, form?.r, form?.mode]);
+  }, [hasMapContainer, data?.world, worldSize, form?.x, form?.z, form?.r, form?.mode]);
 
   const mutation = useMutation({
     mutationFn: (req: SaveTerritoryZoneRequest) => saveTerritoryZone(slug, req),

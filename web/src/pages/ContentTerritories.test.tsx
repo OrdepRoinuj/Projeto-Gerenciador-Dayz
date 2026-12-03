@@ -1,8 +1,10 @@
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
+import L from "leaflet";
 import { AuthProvider } from "../auth";
 import type { TerritoriesView } from "../api";
 import { ContentTerritories } from "./ContentTerritories";
@@ -10,9 +12,11 @@ import { ContentTerritories } from "./ContentTerritories";
 vi.mock("leaflet", () => {
   const makeLayer = () => ({
     addTo: vi.fn().mockReturnThis(),
+    bringToBack: vi.fn().mockReturnThis(),
     clearLayers: vi.fn(),
     bindTooltip: vi.fn().mockReturnThis(),
     on: vi.fn().mockReturnThis(),
+    remove: vi.fn(),
   });
   const mapObj = {
     fitBounds: vi.fn().mockReturnThis(),
@@ -121,8 +125,7 @@ const sampleTerritories: TerritoriesView = {
   warnings: [],
 };
 
-function renderAt(initialUrl: string) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderAt(initialUrl: string, qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={qc}>
       <AuthProvider>
@@ -139,6 +142,8 @@ function renderAt(initialUrl: string) {
 
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -320,5 +325,173 @@ describe("ContentTerritories (/content/:slug/territories)", () => {
 
     renderAt("/content/chernarus_1/territories");
     expect(await screen.findByText(/Acesso negado \(403\)/)).toBeTruthy();
+  });
+
+  it("gerencia ObjectURL da imagem do mapa com seguranca ao montar, desmontar e remontar", async () => {
+    let seq = 0;
+    const active = new Set<string>();
+    const revoked: string[] = [];
+    let imageDownloads = 0;
+
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      seq += 1;
+      const url = `blob:https://panel.local/terr-${seq}`;
+      active.add(url);
+      return url;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((url: string) => {
+      active.delete(url);
+      revoked.push(url);
+    });
+
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-adm",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/territories")) {
+        return jsonResp({ ...sampleTerritories, has_map_image: true });
+      }
+      if (url.includes("/v1/maps/chernarusplus/image")) {
+        imageDownloads += 1;
+        return Promise.resolve(new Response(new Blob(["terr-map-png"], { type: "image/png" }), { status: 200 }));
+      }
+      return jsonResp({});
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const imageOverlayMock = vi.mocked(L.imageOverlay);
+
+    const first = renderAt("/content/chernarus_1/territories", qc);
+    expect(await screen.findByText("InfectedCity")).toBeTruthy();
+
+    await waitFor(() => {
+      expect(imageOverlayMock).toHaveBeenCalledWith("blob:https://panel.local/terr-1", expect.anything());
+    });
+    expect(active.has("blob:https://panel.local/terr-1")).toBe(true);
+    expect(imageDownloads).toBe(1);
+
+    first.unmount();
+    expect(revoked).toEqual(["blob:https://panel.local/terr-1"]);
+
+    imageOverlayMock.mockClear();
+
+    const second = renderAt("/content/chernarus_1/territories", qc);
+    expect(await screen.findByText("InfectedCity")).toBeTruthy();
+
+    await waitFor(() => {
+      expect(imageOverlayMock).toHaveBeenCalledWith("blob:https://panel.local/terr-2", expect.anything());
+    });
+    for (const [passedUrl] of imageOverlayMock.mock.calls) {
+      expect(revoked).not.toContain(passedUrl);
+    }
+    expect(active.has("blob:https://panel.local/terr-2")).toBe(true);
+    expect(imageDownloads).toBe(1);
+
+    second.unmount();
+    expect(revoked).toEqual([
+      "blob:https://panel.local/terr-1",
+      "blob:https://panel.local/terr-2",
+    ]);
+    expect(active.size).toBe(0);
+  });
+
+  it("mantem imagem valida ao sair e voltar da rota de territorios em StrictMode sem F5", async () => {
+    const user = userEvent.setup();
+    let seq = 0;
+    const active = new Set<string>();
+    const revoked: string[] = [];
+
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      seq += 1;
+      const url = `blob:https://panel.local/terr-strict-${seq}`;
+      active.add(url);
+      return url;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((url: string) => {
+      active.delete(url);
+      revoked.push(url);
+    });
+
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-adm",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/territories")) {
+        return jsonResp({ ...sampleTerritories, has_map_image: true });
+      }
+      if (url.includes("/v1/maps/chernarusplus/image")) {
+        return Promise.resolve(new Response(new Blob(["terr-map-png"], { type: "image/png" }), { status: 200 }));
+      }
+      return jsonResp({});
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const imageOverlayMock = vi.mocked(L.imageOverlay);
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={qc}>
+          <AuthProvider>
+            <MemoryRouter initialEntries={["/content/chernarus_1/territories"]}>
+              <nav>
+                <Link to="/content/chernarus_1/territories">Ir para Territórios</Link>
+                <Link to="/content/chernarus_1/other">Ir para Outra Tela</Link>
+              </nav>
+              <Routes>
+                <Route path="/content/:slug/territories" element={<ContentTerritories />} />
+                <Route path="/content/:slug/other" element={<div>Outra Tela</div>} />
+              </Routes>
+            </MemoryRouter>
+          </AuthProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("InfectedCity")).toBeTruthy();
+    await waitFor(() => {
+      expect(imageOverlayMock).toHaveBeenCalled();
+    });
+    const firstUrl = imageOverlayMock.mock.calls.at(-1)![0];
+    expect(active.has(firstUrl)).toBe(true);
+
+    await user.click(screen.getByRole("link", { name: "Ir para Outra Tela" }));
+    expect(await screen.findByText("Outra Tela")).toBeTruthy();
+    expect(revoked).toContain(firstUrl);
+    expect(active.size).toBe(0);
+
+    imageOverlayMock.mockClear();
+
+    await user.click(screen.getByRole("link", { name: "Ir para Territórios" }));
+    expect(await screen.findByText("InfectedCity")).toBeTruthy();
+    await waitFor(() => {
+      expect(imageOverlayMock).toHaveBeenCalled();
+    });
+    for (const [passedUrl] of imageOverlayMock.mock.calls) {
+      expect(revoked).not.toContain(passedUrl);
+    }
+    const secondUrl = imageOverlayMock.mock.calls.at(-1)![0];
+    expect(secondUrl).not.toBe(firstUrl);
+    expect(active.has(secondUrl)).toBe(true);
+
+    view.unmount();
+    expect(active.size).toBe(0);
   });
 });

@@ -126,10 +126,84 @@ func (fs *fileSet) openStream(rel string) (io.ReadCloser, bool, error) {
 	return f, true, nil
 }
 
-// streamMapGroupPos le mapgrouppos.xml em streaming (xml.NewDecoder + RawToken), agregando apenas
-// a contagem de instancias por classe de predio sem manter DOM nem slice de elementos em RAM.
-func streamMapGroupPos(ctx context.Context, r io.Reader) (map[string]int, int, error) {
-	counts := map[string]int{}
+// openReaderAt abre o conteudo efetivo (rascunho ou disco) com acesso aleatorio (io.ReaderAt)
+// sem carregar arquivos binarios grandes (ex.: areaflags.map de 75-84 MiB) em memoria.
+func (fs *fileSet) openReaderAt(rel string) (io.ReaderAt, int64, io.Closer, bool, error) {
+	k := fs.key(rel)
+	if d, ok := fs.draft[k]; ok {
+		if d.NewContent == nil {
+			return nil, 0, nil, false, nil
+		}
+		return bytes.NewReader(d.NewContent), int64(len(d.NewContent)), nil, true, nil
+	}
+	p, err := diskPath(fs.mission, rel)
+	if err != nil {
+		return nil, 0, nil, false, err
+	}
+	f, err := os.Open(p)
+	if errors.Is(err, iofs.ErrNotExist) {
+		return nil, 0, nil, false, nil
+	}
+	if err != nil {
+		return nil, 0, nil, false, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, nil, false, err
+	}
+	return f, fi.Size(), f, true, nil
+}
+
+type posBucketKey struct {
+	name      string
+	hasArea   bool
+	usageMask uint32
+	valueMask uint32
+}
+
+type posBucket struct {
+	hasArea   bool
+	usageMask uint32
+	valueMask uint32
+	instances int
+}
+
+// parsePosXZ extrai X e Z de um atributo pos="x y z" sem alocar slices intermediarios.
+func parsePosXZ(raw string) (float64, float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, 0, false
+	}
+	i := strings.IndexAny(s, " \t\r\n")
+	if i <= 0 {
+		return 0, 0, false
+	}
+	xStr := s[:i]
+	rest := strings.TrimLeft(s[i+1:], " \t\r\n")
+	j := strings.IndexAny(rest, " \t\r\n")
+	if j <= 0 {
+		return 0, 0, false
+	}
+	zPart := strings.TrimLeft(rest[j+1:], " \t\r\n")
+	if zPart == "" {
+		return 0, 0, false
+	}
+	if k := strings.IndexAny(zPart, " \t\r\n"); k > 0 {
+		zPart = zPart[:k]
+	}
+	x, err1 := strconv.ParseFloat(xStr, 64)
+	z, err2 := strconv.ParseFloat(zPart, 64)
+	if err1 != nil || err2 != nil || math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(z) || math.IsInf(z, 0) {
+		return 0, 0, false
+	}
+	return x, z, true
+}
+
+// streamMapGroupPos le mapgrouppos.xml em streaming (xml.NewDecoder + RawToken), agregando
+// instancias por bucket (groupName, usageMask, valueMask) sem manter DOM nem slice em RAM.
+func streamMapGroupPos(ctx context.Context, r io.Reader, af *areaFlagsReader) (map[string][]posBucket, int, int, error) {
+	buckets := map[posBucketKey]int{}
 	total := 0
 	dec := xml.NewDecoder(bufio.NewReaderSize(r, 64*1024))
 	steps := 0
@@ -137,29 +211,53 @@ func streamMapGroupPos(ctx context.Context, r io.Reader) (map[string]int, int, e
 		steps++
 		if steps&4095 == 0 {
 			if err := ctx.Err(); err != nil {
-				return counts, total, err
+				return nil, total, 0, err
 			}
 		}
 		tok, err := dec.RawToken()
 		if errors.Is(err, io.EOF) {
-			return counts, total, nil
+			byGroup := make(map[string][]posBucket, len(buckets))
+			for k, count := range buckets {
+				byGroup[k.name] = append(byGroup[k.name], posBucket{
+					hasArea:   k.hasArea,
+					usageMask: k.usageMask,
+					valueMask: k.valueMask,
+					instances: count,
+				})
+			}
+			return byGroup, total, len(byGroup), nil
 		}
 		if err != nil {
-			return counts, total, err
+			return nil, total, 0, err
 		}
 		se, ok := tok.(xml.StartElement)
 		if !ok || !strings.EqualFold(se.Name.Local, "group") {
 			continue
 		}
+		var name, posRaw string
 		for _, a := range se.Attr {
-			if strings.EqualFold(a.Name.Local, "name") {
-				if name := lower(strings.TrimSpace(a.Value)); name != "" {
-					counts[name]++
-					total++
-				}
-				break
+			switch {
+			case strings.EqualFold(a.Name.Local, "name"):
+				name = lower(strings.TrimSpace(a.Value))
+			case strings.EqualFold(a.Name.Local, "pos"):
+				posRaw = a.Value
 			}
 		}
+		if name == "" {
+			continue
+		}
+		key := posBucketKey{name: name}
+		if af != nil {
+			if x, z, ok := parsePosXZ(posRaw); ok {
+				if uMask, vMask, lerr := af.Lookup(x, z); lerr == nil {
+					key.hasArea = true
+					key.usageMask = uMask
+					key.valueMask = vMask
+				}
+			}
+		}
+		buckets[key]++
+		total++
 	}
 }
 
@@ -424,23 +522,32 @@ func hasOverlap(need, have map[string]bool) bool {
 	return false
 }
 
-// containerEligible verifica se um <type> pode spawnar num container de mapgroupproto.xml
-// (sem overrides de areaflags.map, desacoplado ate validacao do Spike S-9).
-func containerEligible(cat string, usages, values, tags map[string]bool, c protoContainer) bool {
+// containerEligible verifica se um <type> pode spawnar num container de mapgroupproto.xml,
+// combinando por uniao (proto | areaflags) as flags de usage e value quando areaflags.map esta ativo.
+func containerEligible(cat string, usages map[string]bool, usageMask uint32, values map[string]bool, valueMask uint32, tags map[string]bool, c protoContainer, b posBucket) bool {
 	if cat != "" {
 		if len(c.categories) == 0 || !c.categories[cat] {
 			return false
 		}
 	}
 	if len(usages) > 0 {
-		if len(c.usages) == 0 || !hasOverlap(usages, c.usages) {
+		protoMatch := len(c.usages) > 0 && hasOverlap(usages, c.usages)
+		areaMatch := b.hasArea && (b.usageMask&usageMask) != 0
+		if !protoMatch && !areaMatch {
 			return false
 		}
 	}
-	// Sem areaflags.map (Spike S-9), muitos grupos vanilla nao declaram <value> no proto;
-	// so restringimos por tier quando o container/grupo declara <value> explicitamente.
-	if len(values) > 0 && len(c.values) > 0 && !hasOverlap(values, c.values) {
-		return false
+	if len(values) > 0 {
+		if b.hasArea {
+			protoMatch := len(c.values) > 0 && hasOverlap(values, c.values)
+			areaMatch := (b.valueMask & valueMask) != 0
+			if !protoMatch && !areaMatch {
+				return false
+			}
+		} else if len(c.values) > 0 && !hasOverlap(values, c.values) {
+			// Fallback sem areaflags.map: so restringimos por tier quando o container/grupo declara <value>.
+			return false
+		}
 	}
 	if len(tags) > 0 {
 		if len(c.tags) == 0 || !hasOverlap(tags, c.tags) {
@@ -668,9 +775,38 @@ func (s *Service) EconomyHealth(ctx context.Context, id string) (EconomyHealthRe
 	chain := fs.resolveCE()
 	userLimits := fs.loadUserLimits()
 
+	// 0. Leitor sob demanda de areaflags.map (io.ReaderAt, sem carregar 75-84 MiB em RAM - Spike S-9)
+	var areaFlags *areaFlagsReader
+	if ra, afSize, afCloser, existsAF, err := fs.openReaderAt(areaFlagsFile); err != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("erro ao abrir %s: %v", areaFlagsFile, err))
+	} else if !existsAF {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s nao encontrado: tiers e usos espaciais do mapa indisponiveis", areaFlagsFile))
+	} else {
+		if afCloser != nil {
+			defer func() { _ = afCloser.Close() }()
+		}
+		lim, hasLim, badLim := fs.loadOrderedLimits()
+		switch {
+		case badLim:
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s malformado: %s ignorado", limitsFile, areaFlagsFile))
+		case !hasLim:
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s nao encontrado: %s ignorado", limitsFile, areaFlagsFile))
+		case len(lim.usages) == 0 || len(lim.values) == 0:
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s sem usageflags/valueflags: %s ignorado", limitsFile, areaFlagsFile))
+		default:
+			af, err := newAreaFlagsReader(ra, afSize, lim)
+			if err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s invalido ou incompativel: %v", areaFlagsFile, err))
+			} else {
+				areaFlags = af
+			}
+		}
+	}
+
 	// 1. Streaming de mapgrouppos.xml (sem DOM em RAM, meta < 40 MB - T-46)
-	var posCounts map[string]int
+	var posBuckets map[string][]posBucket
 	var posTotal int
+	var uniquePosGroups int
 	hasPos := false
 	rcPos, existsPos, err := fs.openStream(mapGroupPosFile)
 	if err != nil {
@@ -678,7 +814,7 @@ func (s *Service) EconomyHealth(ctx context.Context, id string) (EconomyHealthRe
 	} else if !existsPos {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s nao encontrado: contagem real de instancias de predios indisponivel", mapGroupPosFile))
 	} else {
-		posCounts, posTotal, err = streamMapGroupPos(ctx, rcPos)
+		posBuckets, posTotal, uniquePosGroups, err = streamMapGroupPos(ctx, rcPos, areaFlags)
 		_ = rcPos.Close()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -713,15 +849,15 @@ func (s *Service) EconomyHealth(ctx context.Context, id string) (EconomyHealthRe
 
 	// Filtra apenas grupos do proto que realmente possuem instancias no mapgrouppos.xml
 	type activeGroup struct {
-		group     protoGroup
-		instances int
+		group   protoGroup
+		buckets []posBucket
 	}
 	var activeGroups []activeGroup
 	if hasProto && hasPos {
 		rep.HasMapData = true
 		for _, g := range protoGroups {
-			if n := posCounts[g.name]; n > 0 && len(g.containers) > 0 {
-				activeGroups = append(activeGroups, activeGroup{group: g, instances: n})
+			if bs := posBuckets[g.name]; len(bs) > 0 && len(g.containers) > 0 {
+				activeGroups = append(activeGroups, activeGroup{group: g, buckets: bs})
 			}
 		}
 	}
@@ -741,7 +877,7 @@ func (s *Service) EconomyHealth(ctx context.Context, id string) (EconomyHealthRe
 
 	rep.Summary.MapGroupsProto = len(protoGroups)
 	rep.Summary.MapGroupInsts = posTotal
-	rep.Summary.UniquePosGroups = len(posCounts)
+	rep.Summary.UniquePosGroups = uniquePosGroups
 
 	// 4. Cruzamento por item efetivo (ResolveCE)
 	rep.Items = make([]EconomyHealthItem, 0, len(chain.Types))
@@ -760,26 +896,34 @@ func (s *Service) EconomyHealth(ctx context.Context, id string) (EconomyHealthRe
 		usages := expandFlags(row.Usage, userLimits.usage)
 		values := expandFlags(row.Value, userLimits.value)
 		tags := expandFlags(row.Tag, nil)
+		usageMask := areaFlags.UsageMaskFor(usages)
+		valueMask := areaFlags.ValueMaskFor(values)
 
 		eligibleGroups := 0
 		eligiblePoints := 0
 		// Itens com deloot="1" spawnam em eventos dinamicos (events.xml), nao nos predios regulares do mapa.
 		if rep.HasMapData && !crafted && !deloot {
 			for _, ag := range activeGroups {
-				perBuilding := 0
-				for _, c := range ag.group.containers {
-					if containerEligible(cat, usages, values, tags, c) {
-						perBuilding += c.cap
+				groupMatched := false
+				for _, b := range ag.buckets {
+					perBuilding := 0
+					for _, c := range ag.group.containers {
+						if containerEligible(cat, usages, usageMask, values, valueMask, tags, c, b) {
+							perBuilding += c.cap
+						}
 					}
+					if perBuilding <= 0 {
+						continue
+					}
+					if ag.group.lootmax > 0 && perBuilding > ag.group.lootmax {
+						perBuilding = ag.group.lootmax
+					}
+					groupMatched = true
+					eligiblePoints += perBuilding * b.instances
 				}
-				if perBuilding <= 0 {
-					continue
+				if groupMatched {
+					eligibleGroups++
 				}
-				if ag.group.lootmax > 0 && perBuilding > ag.group.lootmax {
-					perBuilding = ag.group.lootmax
-				}
-				eligibleGroups++
-				eligiblePoints += perBuilding * ag.instances
 			}
 		}
 
