@@ -1032,6 +1032,49 @@ export interface SteamCmdStreamMsg {
   error?: string;
 }
 
+export type ServicePolicyKey =
+  | "client_update_max_delay_sec"
+  | "depot_keep_versions"
+  | "log_retention_days"
+  | "wipe_retention_days"
+  | "steamcmd_retries";
+
+export interface ServicePolicyView {
+  key: ServicePolicyKey;
+  subsystem: string;
+  value: number;
+  default_value: number;
+  override_value: number | null;
+  source: "default" | "override";
+  min: number;
+  max: number;
+  allow_zero?: boolean;
+  updated_by?: string;
+  updated_at: number | null;
+}
+
+export interface ServiceConfigResponse {
+  policies: ServicePolicyView[];
+}
+
+export interface ServiceConfigUpdatePayload {
+  client_update_max_delay_sec?: number;
+  depot_keep_versions?: number;
+  log_retention_days?: number;
+  wipe_retention_days?: number;
+  steamcmd_retries?: number;
+  reset?: ServicePolicyKey[];
+  reset_all?: boolean;
+}
+
+export function getServiceConfig(): Promise<ServiceConfigResponse> {
+  return api<ServiceConfigResponse>("/v1/service/config");
+}
+
+export function updateServiceConfig(req: ServiceConfigUpdatePayload): Promise<ServiceConfigResponse> {
+  return api<ServiceConfigResponse>("/v1/service/config", { method: "PUT", body: req });
+}
+
 export function getUpdatesSchedule(): Promise<UpdatesSchedule> {
   return api<UpdatesSchedule>("/v1/updates/schedule");
 }
