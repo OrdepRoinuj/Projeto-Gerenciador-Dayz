@@ -370,8 +370,24 @@ func (s *Supervisor) shouldRestart(inst dbq.Instance) bool {
 	return inst.DesiredState == StatusRunning && inst.RestartPaused == 0 && inst.Status != StatusCrashLoop
 }
 
-// scheduleRestart reinicia a instancia em segundo plano depois do backoff.
+// shouldAutoStartOnBoot decide se o daemon deve iniciar automaticamente a instancia no arranque do
+// host/servico. Com auto_restart desligado (padrao), a instancia so sobe manualmente.
+func (s *Supervisor) shouldAutoStartOnBoot(inst dbq.Instance) bool {
+	return inst.AutoRestart == 1 && s.shouldRestart(inst)
+}
+
+// scheduleRestart reinicia a instancia em segundo plano depois do backoff (crash/frozen em runtime).
 func (s *Supervisor) scheduleRestart(id, reason string) {
+	s.scheduleRestartWith(id, reason, false)
+}
+
+// scheduleBootRestart agenda o inicio automatico durante a reconciliacao no boot do daemon/host,
+// revalidando auto_restart apos o backoff.
+func (s *Supervisor) scheduleBootRestart(id, reason string) {
+	s.scheduleRestartWith(id, reason, true)
+}
+
+func (s *Supervisor) scheduleRestartWith(id, reason string, fromBoot bool) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -385,7 +401,14 @@ func (s *Supervisor) scheduleRestart(id, reason string) {
 		unlock := s.lock(id)
 		defer unlock()
 		inst, err := s.load(s.ctx, id)
-		if err != nil || !s.shouldRestart(inst) || (inst.Status != StatusCrashed && inst.Status != StatusStopped) {
+		if err != nil {
+			return
+		}
+		allowed := s.shouldRestart(inst)
+		if fromBoot {
+			allowed = s.shouldAutoStartOnBoot(inst)
+		}
+		if !allowed || (inst.Status != StatusCrashed && inst.Status != StatusStopped) {
 			return
 		}
 		s.log.Info("reinicio automatico", "instance", id, "reason", reason)

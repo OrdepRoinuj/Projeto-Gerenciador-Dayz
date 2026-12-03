@@ -387,3 +387,123 @@ func TestInstanceMissionEndpointsRBACMFAAuditAndExclusivity(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "custom.chernarusplus", inst.MissionFolder)
 }
+
+func TestInstanceConfigAutoRestartAndJoinPasswordSecurity(t *testing.T) {
+	h := newMissionAPIHarness(t)
+	ctx := context.Background()
+
+	// Coloca a instancia como running para testar ADR-03 e config_pending_restart.
+	_, err := h.st.Write.ExecContext(ctx, `UPDATE instances SET status='running', desired_state='running', config_pending_restart=0 WHERE id='chernarus_1'`)
+	require.NoError(t, err)
+
+	mod, _, err := h.authSvc.CreateUser(ctx, "mod_cfg", "senha-mod-cfg-123", false)
+	require.NoError(t, err)
+	require.NoError(t, h.authSvc.SetRole(ctx, mod.ID, "chernarus_1", auth.RoleModerator))
+	modSess, err := h.authSvc.Login(ctx, "mod_cfg", "senha-mod-cfg-123", "127.0.0.1")
+	require.NoError(t, err)
+
+	adm, admEnroll, err := h.authSvc.CreateUser(ctx, "adm_cfg", "senha-adm-cfg-123", true)
+	require.NoError(t, err)
+	require.NoError(t, h.authSvc.SetRole(ctx, adm.ID, "chernarus_1", auth.RoleAdmin))
+	admSess, err := h.authSvc.Login(ctx, "adm_cfg", "senha-adm-cfg-123", "127.0.0.1")
+	require.NoError(t, err)
+	admSecret := admEnroll.Secret
+	nextOTP := func() string {
+		*h.now = h.now.Add(35 * time.Second)
+		code, err := totp.GenerateCode(admSecret, *h.now)
+		require.NoError(t, err)
+		return code
+	}
+
+	// 1. GET /v1/instances/{id} e /config expoem auto_restart=false e has_password=true sem vazar segredos.
+	resp, body := h.req(http.MethodGet, "/v1/instances/chernarus_1", modSess.AccessToken, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	for _, secret := range []string{h.joinPW, h.adminPW, h.rconPW, "_enc"} {
+		assert.NotContains(t, string(body), secret)
+	}
+	var instView api.Instance
+	require.NoError(t, json.Unmarshal(body, &instView))
+	assert.False(t, instView.Runtime.AutoRestart)
+	assert.True(t, instView.ServerCfg.HasPassword)
+
+	resp, body = h.req(http.MethodGet, "/v1/instances/chernarus_1/config", modSess.AccessToken, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	for _, secret := range []string{h.joinPW, h.adminPW, h.rconPW, "_enc"} {
+		assert.NotContains(t, string(body), secret)
+	}
+	var cfgView api.ConfigView
+	require.NoError(t, json.Unmarshal(body, &cfgView))
+	assert.False(t, cfgView.Snapshot.Instance.AutoRestart)
+	assert.True(t, cfgView.Snapshot.Secrets.HasPassword)
+
+	// 2. Moderator recebe 403 ao tentar alterar auto_restart ou password.
+	resp, _ = h.req(http.MethodPost, "/v1/instances/chernarus_1/config", modSess.AccessToken, []byte(`{"set":["auto_restart=true"]}`), nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	// 3. Admin alterna auto_restart sem TOTP e sem marcar config_pending_restart.
+	resp, body = h.req(http.MethodPost, "/v1/instances/chernarus_1/config", admSess.AccessToken, []byte(`{"set":["auto_restart=true"],"reason":"ativar no boot"}`), nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var setRes settings.Result
+	require.NoError(t, json.Unmarshal(body, &setRes))
+	assert.True(t, setRes.Snapshot.Instance.AutoRestart)
+	assert.False(t, setRes.PendingRestart)
+
+	// 4. Alterar senha de entrada EXIGE TOTP inclusive com caixa mista/espacos (evita bypass de MFA).
+	const newJoinPW = "NovaSenhaEntrada#2026"
+	for _, payload := range []string{
+		`{"set":["password=` + newJoinPW + `"]}`,
+		`{"set":["Password=` + newJoinPW + `"]}`,
+		`{"set":[" password=` + newJoinPW + `"]}`,
+	} {
+		resp, body = h.req(http.MethodPost, "/v1/instances/chernarus_1/config", admSess.AccessToken, []byte(payload), nil)
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, payload)
+		assert.Contains(t, string(body), "TOTP")
+		assert.NotContains(t, string(body), newJoinPW)
+	}
+
+	// 5. Com TOTP valido, salva senha de entrada, marca pending_restart e nao vaza em resposta, revisoes ou audit_logs.
+	resp, body = h.req(
+		http.MethodPost,
+		"/v1/instances/chernarus_1/config",
+		admSess.AccessToken,
+		[]byte(`{"set":["password=`+newJoinPW+`"],"reason":"trocar entrada"}`),
+		map[string]string{api.OTPHeader: nextOTP()},
+	)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	assert.NotContains(t, string(body), newJoinPW)
+	var pwRes settings.Result
+	require.NoError(t, json.Unmarshal(body, &pwRes))
+	assert.True(t, pwRes.PendingRestart)
+	assert.True(t, pwRes.Snapshot.Secrets.HasPassword)
+
+	// 6. Remover senha de entrada tambem exige TOTP e limpa password_enc.
+	resp, _ = h.req(http.MethodPost, "/v1/instances/chernarus_1/config", admSess.AccessToken, []byte(`{"set":["password="]}`), nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, body = h.req(
+		http.MethodPost,
+		"/v1/instances/chernarus_1/config",
+		admSess.AccessToken,
+		[]byte(`{"set":["password="],"reason":"remover entrada"}`),
+		map[string]string{api.OTPHeader: nextOTP()},
+	)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var rmRes settings.Result
+	require.NoError(t, json.Unmarshal(body, &rmRes))
+	assert.False(t, rmRes.Snapshot.Secrets.HasPassword)
+
+	// 7. Verifica zero vazamento em audit_logs e config_revisions (ADR-05).
+	audits, err := h.st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	for _, a := range audits {
+		for _, secret := range []string{h.joinPW, newJoinPW, h.adminPW, h.rconPW} {
+			assert.NotContains(t, a.MetadataJson, secret)
+		}
+	}
+	revs, err := h.st.R.ListRevisions(ctx, "chernarus_1")
+	require.NoError(t, err)
+	for _, rv := range revs {
+		for _, secret := range []string{h.joinPW, newJoinPW, h.adminPW, h.rconPW, "_enc"} {
+			assert.NotContains(t, rv.SnapshotJson, secret)
+		}
+	}
+}

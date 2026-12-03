@@ -145,10 +145,10 @@ func (s *Server) setConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// keyOf e a chave de uma atribuicao chave=valor.
+// keyOf e a chave normalizada de uma atribuicao chave=valor.
 func keyOf(a string) string {
 	k, _, _ := strings.Cut(a, "=")
-	return k
+	return strings.ToLower(strings.TrimSpace(k))
 }
 
 // decodeStrict decodifica JSON rejeitando campos desconhecidos e objetos extras.

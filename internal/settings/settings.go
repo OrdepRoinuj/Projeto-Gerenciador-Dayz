@@ -39,6 +39,7 @@ type InstanceSettings struct {
 	LimitFPS           int64    `json:"limit_fps"`
 	CPUAffinityMask    *string  `json:"cpu_affinity_mask"`
 	ExtraFlags         []string `json:"extra_flags"`
+	AutoRestart        bool     `json:"auto_restart"`
 	AutoUpdateServer   bool     `json:"auto_update_server"`
 	AutoUpdateMods     bool     `json:"auto_update_mods"`
 	UpdateMode         string   `json:"update_mode"`
@@ -185,7 +186,7 @@ func current(ctx context.Context, q *dbq.Queries, id string) (Snapshot, dbq.Inst
 	snap := Snapshot{
 		Instance: InstanceSettings{
 			Name: inst.Name, MissionFolder: inst.MissionFolder, CPUCount: inst.CpuCount, LimitFPS: inst.LimitFps, CPUAffinityMask: inst.CpuAffinityMask, ExtraFlags: flags,
-			AutoUpdateServer: inst.AutoUpdateServer == 1, AutoUpdateMods: inst.AutoUpdateMods == 1, UpdateMode: inst.UpdateMode,
+			AutoRestart: inst.AutoRestart == 1, AutoUpdateServer: inst.AutoUpdateServer == 1, AutoUpdateMods: inst.AutoUpdateMods == 1, UpdateMode: inst.UpdateMode,
 			RestartCron: inst.RestartCron, ShutdownWarnMins: warn, KickBeforeShutdown: inst.KickBeforeShutdown == 1,
 			BackupBeforeUpdate: inst.BackupBeforeUpd == 1, BackupRetention: inst.BackupRetention, BackupCron: inst.BackupCron,
 			ReadyTimeoutSec: inst.ReadyTimeoutSec, RestartWhenEmpty: inst.RestartWhenEmpty == 1, RestartMaxDeferMin: inst.RestartMaxDeferMin,
@@ -285,6 +286,7 @@ var setters = map[string]setter{
 		s.Instance.ExtraFlags = f
 		return nil
 	},
+	"auto_restart":       func(s *Snapshot, v string) (err error) { s.Instance.AutoRestart, err = parseBool(v); return },
 	"auto_update_server": func(s *Snapshot, v string) (err error) { s.Instance.AutoUpdateServer, err = parseBool(v); return },
 	"auto_update_mods":   func(s *Snapshot, v string) (err error) { s.Instance.AutoUpdateMods, err = parseBool(v); return },
 	"update_mode": func(s *Snapshot, v string) error {
@@ -471,11 +473,15 @@ func (s *Service) Set(ctx context.Context, id string, assignments []string, reas
 	}
 	type secret struct{ key, value string }
 	var secretsSet []secret
+	needsRestart := false
 	for _, a := range assignments {
 		key, val, ok := strings.Cut(a, "=")
 		key = strings.ToLower(strings.TrimSpace(key))
 		if !ok || key == "" {
 			return Result{}, usage("%q nao esta no formato chave=valor", a)
+		}
+		if key != "auto_restart" {
+			needsRestart = true
 		}
 		switch {
 		case key == "password" || key == "admin_password" || key == "rcon_password":
@@ -497,12 +503,12 @@ func (s *Service) Set(ctx context.Context, id string, assignments []string, reas
 	for _, sc := range secretsSet {
 		switch sc.key {
 		case "admin_password":
-			if sc.value == "" || strings.ContainsAny(sc.value, "\"\r\n") {
-				return Result{}, usage("admin_password nao pode ser vazia nem ter aspas ou quebras de linha")
+			if sc.value == "" || strings.ContainsRune(sc.value, '"') || hasControlChar(sc.value) {
+				return Result{}, usage("admin_password nao pode ser vazia nem ter aspas ou caracteres de controle")
 			}
 		case "password":
-			if strings.ContainsAny(sc.value, "\"\r\n") {
-				return Result{}, usage("password nao pode ter aspas ou quebras de linha")
+			if strings.ContainsRune(sc.value, '"') || hasControlChar(sc.value) {
+				return Result{}, usage("password nao pode ter aspas nem caracteres de controle")
 			}
 		case "rcon_password":
 			if sc.value != "random" && !rconPwRe.MatchString(sc.value) {
@@ -524,8 +530,10 @@ func (s *Service) Set(ctx context.Context, id string, assignments []string, reas
 				return err
 			}
 		}
-		if err := q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: s.now().UnixMilli(), ID: id}); err != nil {
-			return err
+		if needsRestart {
+			if err := q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: s.now().UnixMilli(), ID: id}); err != nil {
+				return err
+			}
 		}
 		rev, snapAfter, err := s.record(ctx, q, id, reason, by, nil)
 		res.Rev, res.Snapshot = rev, snapAfter
@@ -534,7 +542,8 @@ func (s *Service) Set(ctx context.Context, id string, assignments []string, reas
 	if err != nil {
 		return Result{}, err
 	}
-	res.PendingRestart = inst.Status != "stopped" && inst.Status != "crashed" && inst.Status != "crash_loop"
+	active := inst.Status != "stopped" && inst.Status != "crashed" && inst.Status != "crash_loop"
+	res.PendingRestart = inst.ConfigPendingRestart == 1 || (needsRestart && active)
 	res.Warnings = []string{}
 	return res, nil
 }
@@ -579,7 +588,7 @@ func writeSettings(ctx context.Context, q *dbq.Queries, id string, snap Snapshot
 	in := snap.Instance
 	if err := q.UpdateInstanceSettings(ctx, dbq.UpdateInstanceSettingsParams{
 		Name: in.Name, CpuCount: in.CPUCount, LimitFps: in.LimitFPS, CpuAffinityMask: in.CPUAffinityMask, ExtraCliFlagsJson: string(flags),
-		AutoUpdateServer: b2i(in.AutoUpdateServer), AutoUpdateMods: b2i(in.AutoUpdateMods), UpdateMode: in.UpdateMode, RestartCron: in.RestartCron,
+		AutoRestart: b2i(in.AutoRestart), AutoUpdateServer: b2i(in.AutoUpdateServer), AutoUpdateMods: b2i(in.AutoUpdateMods), UpdateMode: in.UpdateMode, RestartCron: in.RestartCron,
 		ShutdownWarnMinsJson: string(warn), KickBeforeShutdown: b2i(in.KickBeforeShutdown), BackupBeforeUpd: b2i(in.BackupBeforeUpdate),
 		BackupRetention: in.BackupRetention, BackupCron: in.BackupCron, ReadyTimeoutSec: in.ReadyTimeoutSec, RestartWhenEmpty: b2i(in.RestartWhenEmpty),
 		RestartMaxDeferMin: in.RestartMaxDeferMin, MemRestartMb: in.MemRestartMB, UpdatedAt: now.UnixMilli(), ID: id,
@@ -645,16 +654,41 @@ func (s *Service) History(ctx context.Context, id string) ([]dbq.ConfigRevision,
 	return s.Store.R.ListRevisions(ctx, id)
 }
 
-func (s *Service) revision(ctx context.Context, id string, rev int64) (Snapshot, error) {
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7F {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) revisionWithRaw(ctx context.Context, id string, rev int64) (Snapshot, string, error) {
 	r, err := s.Store.R.GetRevision(ctx, dbq.GetRevisionParams{InstanceID: id, Rev: rev})
 	if err != nil {
-		return Snapshot{}, usage("revisao %d de %s nao existe", rev, id)
+		return Snapshot{}, "", usage("revisao %d de %s nao existe", rev, id)
 	}
 	var snap Snapshot
 	if err := json.Unmarshal([]byte(r.SnapshotJson), &snap); err != nil {
-		return Snapshot{}, fmt.Errorf("revisao %d ilegivel: %w", rev, err)
+		return Snapshot{}, "", fmt.Errorf("revisao %d ilegivel: %w", rev, err)
 	}
-	return snap, nil
+	return snap, r.SnapshotJson, nil
+}
+
+func (s *Service) revision(ctx context.Context, id string, rev int64) (Snapshot, error) {
+	snap, _, err := s.revisionWithRaw(ctx, id, rev)
+	return snap, err
+}
+
+func snapshotHasInstanceField(raw, field string) bool {
+	var doc struct {
+		Instance map[string]json.RawMessage `json:"instance"`
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc.Instance == nil {
+		return false
+	}
+	_, ok := doc.Instance[field]
+	return ok
 }
 
 // Restore cria uma revisao nova igual a rev, preservando as senhas atuais (spec §4.8).
@@ -665,13 +699,16 @@ func (s *Service) Restore(ctx context.Context, id string, rev int64, by string) 
 	}
 	defer leave()
 
-	snap, err := s.revision(ctx, id, rev)
+	snap, rawSnap, err := s.revisionWithRaw(ctx, id, rev)
 	if err != nil {
 		return Result{}, err
 	}
 	cur, inst, err := s.Current(ctx, id)
 	if err != nil {
 		return Result{}, err
+	}
+	if !snapshotHasInstanceField(rawSnap, "auto_restart") {
+		snap.Instance.AutoRestart = cur.Instance.AutoRestart
 	}
 	warnings := []string{}
 	if snap.Instance.MissionFolder != "" && snap.Instance.MissionFolder != cur.Instance.MissionFolder {

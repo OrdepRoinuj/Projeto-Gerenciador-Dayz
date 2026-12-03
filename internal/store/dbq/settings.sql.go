@@ -224,7 +224,7 @@ func (q *Queries) UpdateInstanceMissionFolder(ctx context.Context, arg UpdateIns
 const updateInstanceSettings = `-- name: UpdateInstanceSettings :exec
 UPDATE instances SET
     name = ?, cpu_count = ?, limit_fps = ?, cpu_affinity_mask = ?, extra_cli_flags_json = ?,
-    auto_update_server = ?, auto_update_mods = ?, update_mode = ?, restart_cron = ?, shutdown_warn_mins_json = ?,
+    auto_restart = ?, auto_update_server = ?, auto_update_mods = ?, update_mode = ?, restart_cron = ?, shutdown_warn_mins_json = ?,
     kick_before_shutdown = ?, backup_before_upd = ?, backup_retention = ?, backup_cron = ?, ready_timeout_sec = ?,
     restart_when_empty = ?, restart_max_defer_min = ?, mem_restart_mb = ?, updated_at = ?
 WHERE id = ?
@@ -236,6 +236,7 @@ type UpdateInstanceSettingsParams struct {
 	LimitFps             int64
 	CpuAffinityMask      *string
 	ExtraCliFlagsJson    string
+	AutoRestart          int64
 	AutoUpdateServer     int64
 	AutoUpdateMods       int64
 	UpdateMode           string
@@ -260,6 +261,7 @@ func (q *Queries) UpdateInstanceSettings(ctx context.Context, arg UpdateInstance
 		arg.LimitFps,
 		arg.CpuAffinityMask,
 		arg.ExtraCliFlagsJson,
+		arg.AutoRestart,
 		arg.AutoUpdateServer,
 		arg.AutoUpdateMods,
 		arg.UpdateMode,

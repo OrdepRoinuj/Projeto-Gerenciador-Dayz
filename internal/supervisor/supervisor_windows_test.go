@@ -395,6 +395,8 @@ func TestExternalGracefulShutdownIsNotACrash(t *testing.T) {
 
 func TestHostShutdownKeepsDesiredStateAndRestartsOnBoot(t *testing.T) {
 	e := newEnv(t, "normal", nil)
+	_, err := e.st.Write.Exec(`UPDATE instances SET auto_restart = 1 WHERE id = ?`, e.id)
+	require.NoError(t, err)
 	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
 	id, _ := e.identity()
 	p, err := proc.Open(id)
@@ -412,6 +414,63 @@ func TestHostShutdownKeepsDesiredStateAndRestartsOnBoot(t *testing.T) {
 	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
 	e.waitStatus(supervisor.StatusRunning, 30*time.Second)
 	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestHostShutdownWithAutoRestartOffStaysStoppedOnBoot(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	assert.EqualValues(t, 0, e.inst().AutoRestart, "padrao e off (somente inicio manual)")
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	id, _ := e.identity()
+	p, err := proc.Open(id)
+	require.NoError(t, err)
+	defer p.Close()
+
+	e.sup.ShutdownAll(ctxT(t, 30*time.Second))
+	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
+	assert.False(t, p.Alive())
+
+	// Reinicio do host/daemon com auto_restart=0: instancia NAO sobe automaticamente.
+	e.sup.Close()
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	time.Sleep(600 * time.Millisecond) // maior que RestartBackoff (200ms)
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status, "com auto_restart=off a instancia aguarda start manual")
+	assert.Nil(t, i.Pid)
+
+	// Start manual continua funcionando normalmente.
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	assert.Equal(t, supervisor.StatusRunning, e.inst().Status)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}
+
+func TestDaemonRestartWithAutoRestartOffKeepsAliveAndDoesNotStartDead(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	assert.EqualValues(t, 0, e.inst().AutoRestart)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	id, _ := e.identity()
+
+	// ADR-03: reiniciar o daemon com auto_restart=0 NUNCA derruba processo vivo.
+	e.sup.Close()
+	p, err := proc.Open(id)
+	require.NoError(t, err)
+	defer p.Close()
+	assert.True(t, p.Alive())
+
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	assert.Equal(t, supervisor.StatusRunning, e.inst().Status)
+	assert.True(t, p.Alive())
+
+	// Se o processo morreu enquanto o daemon estava parado e auto_restart=0, fica crashed sem auto-start.
+	e.sup.Close()
+	e.killLeftover()
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	time.Sleep(600 * time.Millisecond)
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusCrashed, i.Status)
+	assert.Nil(t, i.Pid)
 }
 
 // publishMod cria uma versao no deposito com uma .bikey e registra mods/mod_versions.

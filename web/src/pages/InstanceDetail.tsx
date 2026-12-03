@@ -190,6 +190,7 @@ function Summary({ inst }: { inst: Instance }) {
           <Fact k="Readiness" v={rt.last_ready_ms ? duration(rt.last_ready_ms) : "—"} />
           <Fact k="Próximo restart" v={<RestartCountdown targetMs={rt.next_restart_at} format="duration" prefix="em " empty="sem agenda" />} />
           <Fact k="Estado desejado" v={rt.desired_state} />
+          <Fact k="Auto restart (arranque)" v={rt.auto_restart ? "ligado" : "desligado (somente manual)"} />
           <Fact k="Config pendente" v={rt.config_pending_restart ? "sim, aplica no próximo restart" : "não"} />
           <Fact k="Crashes seguidos" v={rt.crash_count} />
         </dl>
@@ -547,7 +548,13 @@ function ConfigTab({ id, canEdit }: { id: string; canEdit: boolean }) {
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
   const [reason, setReason] = useState("");
-  const isGeneralDirty = key !== "" || value !== "" || reason !== "";
+  const [joinPassword, setJoinPassword] = useState("");
+  const [joinPwErr, setJoinPwErr] = useState<unknown>(null);
+  const [joinPwMsg, setJoinPwMsg] = useState<string | null>(null);
+  const [autoRestartErr, setAutoRestartErr] = useState<unknown>(null);
+  const [autoRestartMsg, setAutoRestartMsg] = useState<string | null>(null);
+  const isGeneralDirty = key !== "" || value !== "" || reason !== "" || joinPassword !== "";
+
   const set = useMutation({
     mutationFn: () => withOTP((otp) => api(`/v1/instances/${id}/config`, { method: "POST", body: { set: [`${key}=${value}`], reason }, otp })),
     onSuccess: () => {
@@ -555,20 +562,103 @@ function ConfigTab({ id, canEdit }: { id: string; canEdit: boolean }) {
       setValue("");
       setReason("");
       void qc.invalidateQueries({ queryKey: ["instance", id] });
+      void qc.invalidateQueries({ queryKey: ["instances"] });
     },
   });
+
+  const joinPasswordMut = useMutation({
+    mutationFn: (nextPassword: string) =>
+      withOTP((otp) =>
+        api<{ rev: number; pending_restart: boolean }>(`/v1/instances/${id}/config`, {
+          method: "POST",
+          body: {
+            set: [`password=${nextPassword}`],
+            reason: nextPassword === "" ? "remover senha de entrada" : "atualizar senha de entrada",
+          },
+          otp,
+        }),
+      ),
+    onMutate: () => {
+      setJoinPwErr(null);
+      setJoinPwMsg(null);
+    },
+    onSuccess: (res, nextPassword) => {
+      setJoinPassword("");
+      const action = nextPassword === "" ? "Senha de entrada removida" : "Senha de entrada atualizada";
+      setJoinPwMsg(
+        res.pending_restart
+          ? `${action} (r${res.rev}). Entra em vigor no próximo restart; o servidor ativo não foi reiniciado.`
+          : `${action} (r${res.rev}).`,
+      );
+      void qc.invalidateQueries({ queryKey: ["instance", id] });
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 0 && err.message === "cancelado") return;
+      setJoinPwErr(err);
+    },
+  });
+
+  const autoRestartMut = useMutation({
+    mutationFn: (enabled: boolean) =>
+      api<{ rev: number; pending_restart: boolean }>(`/v1/instances/${id}/config`, {
+        method: "POST",
+        body: {
+          set: [`auto_restart=${enabled ? "true" : "false"}`],
+          reason: enabled ? "ligar auto restart no arranque" : "desligar auto restart no arranque",
+        },
+      }),
+    onMutate: () => {
+      setAutoRestartErr(null);
+      setAutoRestartMsg(null);
+    },
+    onSuccess: (res, enabled) => {
+      setAutoRestartMsg(
+        enabled
+          ? `Auto restart no arranque ligado (r${res.rev}).`
+          : `Auto restart no arranque desligado (r${res.rev}): a instância só iniciará manualmente.`,
+      );
+      void qc.invalidateQueries({ queryKey: ["instance", id] });
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+    },
+    onError: (err) => {
+      setAutoRestartErr(err);
+    },
+  });
+
   if (cfg.isError) return <div className="card alert">{errText(cfg.error)}</div>;
   if (!cfg.data) return <div className="muted">Carregando…</div>;
   const s = cfg.data.snapshot;
-  const rows: Array<[string, unknown]> = [
-    ...Object.entries(s.server_cfg).filter(([k]) => k !== "extra"),
-    ...Object.entries(s.instance),
-  ];
+  const autoRestart = Boolean(s.instance.auto_restart);
+  const serverEntries = Object.entries(s.server_cfg).filter(([k]) => k !== "extra");
+  const hostnameEntry = serverEntries.find(([k]) => k === "hostname");
+  const otherServerEntries = serverEntries.filter(([k]) => k !== "hostname");
+  const instanceEntries = Object.entries(s.instance).filter(([k]) => k !== "auto_restart");
   const show = (v: unknown) => (v === null || v === undefined ? "—" : typeof v === "object" ? JSON.stringify(v) : String(v));
   const submit = (e: FormEvent) => {
     e.preventDefault();
     set.mutate();
   };
+  const renderConfigRow = ([k, v]: [string, unknown]) => (
+    <tr key={k}>
+      <td className="mono small">{k}</td>
+      <td className="mono small">{show(v)}</td>
+      <td className="row-actions">
+        {canEdit && cfg.data.keys.includes(k) && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setKey(k);
+              setValue(typeof v === "object" && v !== null ? JSON.stringify(v) : v == null ? "" : String(v));
+            }}
+          >
+            Editar
+          </button>
+        )}
+      </td>
+    </tr>
+  );
   return (
     <div className="stack">
       <MissionCard id={id} canEdit={canEdit} hasUnsavedConfig={isGeneralDirty} pendingRestart={cfg.data.pending_restart} />
@@ -578,30 +668,133 @@ function ConfigTab({ id, canEdit }: { id: string; canEdit: boolean }) {
           {cfg.data.pending_restart && <p className="warn">Há alterações que só valem no próximo restart.</p>}
           <table className="table">
             <tbody>
-              {rows.map(([k, v]) => (
-                <tr key={k}>
-                  <td className="mono small">{k}</td>
-                  <td className="mono small">{show(v)}</td>
-                  <td className="row-actions">
-                    {canEdit && cfg.data.keys.includes(k) && (
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          setKey(k);
-                          setValue(typeof v === "object" && v !== null ? JSON.stringify(v) : v == null ? "" : String(v));
-                        }}
-                      >
-                        Editar
-                      </button>
+              {hostnameEntry && renderConfigRow(hostnameEntry)}
+              <tr key="join_password" className="config-special-row">
+                <td className="small">
+                  <strong>Senha de entrada</strong>
+                  <div className="mono small muted">password (serverDZ.cfg)</div>
+                </td>
+                <td colSpan={2}>
+                  <div className="config-inline-block">
+                    <div className="config-inline-head">
+                      <span className={`badge ${s.secrets.has_password ? "ok" : "neutral"}`}>
+                        <span className="dot" />
+                        {s.secrets.has_password ? `Definida (v${s.secrets.password_ver})` : "Sem senha"}
+                      </span>
+                      <span className="small muted">
+                        Distinta de <code className="mono">passwordAdmin</code> e RCon/BattlEye. Nunca é exibida após salva.
+                      </span>
+                    </div>
+                    {canEdit && (
+                      <div className="config-password-controls">
+                        <input
+                          type="password"
+                          aria-label="Senha de entrada"
+                          placeholder={s.secrets.has_password ? "Nova senha de entrada…" : "Definir senha de entrada…"}
+                          value={joinPassword}
+                          onChange={(e) => {
+                            setJoinPassword(e.target.value);
+                            if (joinPwErr) setJoinPwErr(null);
+                            if (joinPwMsg) setJoinPwMsg(null);
+                          }}
+                          autoComplete="new-password"
+                          disabled={joinPasswordMut.isPending}
+                        />
+                        <button
+                          type="button"
+                          className="btn primary-btn"
+                          disabled={!joinPassword || joinPasswordMut.isPending}
+                          onClick={() => joinPasswordMut.mutate(joinPassword)}
+                        >
+                          {joinPasswordMut.isPending ? "Salvando…" : s.secrets.has_password ? "Alterar senha" : "Definir senha"}
+                        </button>
+                        {s.secrets.has_password && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={joinPasswordMut.isPending}
+                            onClick={() => joinPasswordMut.mutate("")}
+                          >
+                            Remover senha
+                          </button>
+                        )}
+                        {joinPassword !== "" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={joinPasswordMut.isPending}
+                            onClick={() => {
+                              setJoinPassword("");
+                              setJoinPwErr(null);
+                            }}
+                          >
+                            Limpar
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </td>
-                </tr>
-              ))}
+                    {canEdit && <p className="small muted config-inline-note">Alterar ou remover a senha de entrada exige código TOTP e aplica no próximo restart.</p>}
+                    {joinPwMsg && (
+                      <p className="ok small config-inline-note" role="status">
+                        {joinPwMsg}
+                      </p>
+                    )}
+                    {errText(joinPwErr) && (
+                      <p className="form-error config-inline-note" role="alert">
+                        {errText(joinPwErr)}
+                      </p>
+                    )}
+                  </div>
+                </td>
+              </tr>
+              <tr key="auto_restart" className="config-special-row">
+                <td className="small">
+                  <strong>Auto restart (arranque)</strong>
+                  <div className="mono small muted">auto_restart</div>
+                </td>
+                <td colSpan={2}>
+                  <div className="config-inline-block">
+                    <div className="config-switch-row">
+                      <span className={`badge ${autoRestart ? "ok" : "neutral"}`}>
+                        <span className="dot" />
+                        {autoRestart ? "Ligado" : "Desligado (somente manual)"}
+                      </span>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={autoRestart}
+                          aria-label="Auto restart no arranque (host/serviço)"
+                          className={`btn config-switch-btn ${autoRestart ? "on" : "off"}`}
+                          disabled={autoRestartMut.isPending}
+                          onClick={() => autoRestartMut.mutate(!autoRestart)}
+                        >
+                          {autoRestartMut.isPending ? "Salvando…" : autoRestart ? "Desligar" : "Ligar"}
+                        </button>
+                      )}
+                    </div>
+                    <p className="small muted config-inline-note">
+                      Desligado: a instância só inicia manualmente, independente de restart do serviço ou do host. Alterar esta opção não reinicia servidores em execução.
+                    </p>
+                    {autoRestartMsg && (
+                      <p className="ok small config-inline-note" role="status">
+                        {autoRestartMsg}
+                      </p>
+                    )}
+                    {errText(autoRestartErr) && (
+                      <p className="form-error config-inline-note" role="alert">
+                        {errText(autoRestartErr)}
+                      </p>
+                    )}
+                  </div>
+                </td>
+              </tr>
+              {otherServerEntries.map(renderConfigRow)}
+              {instanceEntries.map(renderConfigRow)}
               <tr>
-                <td className="mono small">senhas</td>
+                <td className="mono small">senhas admin / rcon</td>
                 <td className="small muted">
-                  entrada: {s.secrets.has_password ? `definida (v${s.secrets.password_ver})` : "nenhuma"} · admin v{s.secrets.admin_password_ver} · rcon v{s.secrets.rcon_password_ver}
+                  admin v{s.secrets.admin_password_ver} · rcon v{s.secrets.rcon_password_ver}
                 </td>
                 <td />
               </tr>

@@ -202,3 +202,77 @@ func TestHistoryRetention(t *testing.T) {
 	assert.EqualValues(t, 5, hist[0].Rev)
 	assert.EqualValues(t, 3, hist[2].Rev)
 }
+
+func TestAutoRestartAndJoinPasswordValidation(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+
+	// Padrao de auto_restart e desligado (false).
+	snap, _, err := e.svc.Current(ctx, "i1")
+	require.NoError(t, err)
+	assert.False(t, snap.Instance.AutoRestart)
+
+	// Instancia rodando: alterar apenas auto_restart NAO marca config_pending_restart.
+	_, err = e.st.Write.Exec(`UPDATE instances SET status='running', config_pending_restart=0 WHERE id='i1'`)
+	require.NoError(t, err)
+	res, err := e.svc.Set(ctx, "i1", []string{"auto_restart=true"}, "ligar no boot", "admin")
+	require.NoError(t, err)
+	assert.True(t, res.Snapshot.Instance.AutoRestart)
+	assert.False(t, res.PendingRestart, "auto_restart nao exige restart do DayZServer")
+	inst, err := e.st.R.GetInstance(ctx, "i1")
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, inst.AutoRestart)
+	assert.EqualValues(t, 0, inst.ConfigPendingRestart)
+
+	// Alterar password em instancia rodando marca config_pending_restart e nunca vaza valor.
+	res, err = e.svc.Set(ctx, "i1", []string{"password=EntradaSecreta!"}, "senha de entrada", "admin")
+	require.NoError(t, err)
+	assert.True(t, res.PendingRestart)
+	assert.True(t, res.Snapshot.Secrets.HasPassword)
+	assert.EqualValues(t, 1, res.Snapshot.Secrets.PasswordVer)
+
+	// Se ja existe pendencia, alternar auto_restart preserva config_pending_restart=1.
+	res, err = e.svc.Set(ctx, "i1", []string{"auto_restart=false"}, "desligar no boot", "admin")
+	require.NoError(t, err)
+	assert.False(t, res.Snapshot.Instance.AutoRestart)
+	assert.True(t, res.PendingRestart)
+	diff, err := e.svc.Diff(ctx, "i1", 1, 3)
+	require.NoError(t, err)
+	assert.Contains(t, diff, "auto_restart=true")
+	assert.Contains(t, diff, "auto_restart=false")
+	assert.NotContains(t, diff, "EntradaSecreta!")
+
+	// Caracteres de controle (ex.: tab) sao rejeitados sem ecoar o segredo no erro.
+	_, err = e.svc.Set(ctx, "i1", []string{"password=segredo\tproibido"}, "", "admin")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	assert.NotContains(t, err.Error(), "segredo")
+	assert.NotContains(t, err.Error(), "proibido")
+
+	// Remover senha de entrada com valor vazio limpa password_enc.
+	res, err = e.svc.Set(ctx, "i1", []string{"password="}, "abrir servidor", "admin")
+	require.NoError(t, err)
+	assert.False(t, res.Snapshot.Secrets.HasPassword)
+	assert.EqualValues(t, 2, res.Snapshot.Secrets.PasswordVer)
+	scfg, err := e.st.R.GetServerCfg(ctx, "i1")
+	require.NoError(t, err)
+	assert.Nil(t, scfg.PasswordEnc)
+
+	// Restore de revisao legada sem o campo auto_restart preserva o valor atual.
+	_, err = e.svc.Set(ctx, "i1", []string{"auto_restart=true"}, "religar", "admin")
+	require.NoError(t, err)
+	legacySnap, _, err := e.svc.Current(ctx, "i1")
+	require.NoError(t, err)
+	var doc map[string]any
+	raw, err := json.Marshal(legacySnap)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	delete(doc["instance"].(map[string]any), "auto_restart")
+	legacyJSON, err := json.Marshal(doc)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO config_revisions (instance_id, rev, snapshot_json, reason, created_by, created_at) VALUES ('i1', 99, ?, 'legado', 'admin', 1)`, string(legacyJSON))
+	require.NoError(t, err)
+	restored, err := e.svc.Restore(ctx, "i1", 99, "admin")
+	require.NoError(t, err)
+	assert.True(t, restored.Snapshot.Instance.AutoRestart, "revisao legada sem auto_restart preserva configuracao atual")
+}

@@ -60,8 +60,8 @@ func render(s Snapshot, inst dbq.Instance) (string, error) {
 	}
 	b.WriteString("## automacao\n")
 	in := s.Instance
-	fmt.Fprintf(&b, "update_mode=%s restart_cron=%s warn=%v backup_before_update=%v backup_cron=%s\n",
-		in.UpdateMode, deref(in.RestartCron), in.ShutdownWarnMins, in.BackupBeforeUpdate, deref(in.BackupCron))
+	fmt.Fprintf(&b, "auto_restart=%v update_mode=%s restart_cron=%s warn=%v backup_before_update=%v backup_cron=%s\n",
+		in.AutoRestart, in.UpdateMode, deref(in.RestartCron), in.ShutdownWarnMins, in.BackupBeforeUpdate, deref(in.BackupCron))
 	b.WriteString("## mods\n")
 	for _, m := range s.Mods {
 		fmt.Fprintf(&b, "%s %d %s ativa=%s fixada=%s keys=%v habilitado=%v\n", m.Type, m.LoadOrder, m.WorkshopID,
