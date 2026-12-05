@@ -1,0 +1,24 @@
+{
+  "entries": [
+    {
+      "path": "cc-skills-golang-main/skills",
+      "include_only": [
+        "golang-cli",
+        "golang-concurrency",
+        "golang-context",
+        "golang-database",
+        "golang-error-handling",
+        "golang-lint",
+        "golang-modernize",
+        "golang-performance",
+        "golang-safety",
+        "golang-security",
+        "golang-spf13-cobra",
+        "golang-spf13-viper",
+        "golang-stretchr-testify",
+        "golang-testing",
+        "golang-troubleshooting"
+      ]
+    }
+  ]
+}
