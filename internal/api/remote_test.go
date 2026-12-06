@@ -605,3 +605,311 @@ func TestSessionCookieAttributesAndLogout(t *testing.T) {
 		assert.NotContains(t, r.MetadataJson, ownerPW)
 	}
 }
+
+func TestClientIP(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		remoteAddr string
+		headers    http.Header
+		want       string
+	}{
+		{
+			name:       "loopback_ipv4_com_cf_ipv4_valido",
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.42"}},
+			want:       "203.0.113.42",
+		},
+		{
+			name:       "loopback_ipv6_com_cf_ipv6_normalizado",
+			remoteAddr: "[::1]:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"  2001:0DB8:0000:0000:0000:0000:0000:0009  "}},
+			want:       "2001:db8::9",
+		},
+		{
+			name:       "loopback_ipv6_com_zona_windows_e_cf_valido",
+			remoteAddr: "[::1%1]:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"198.51.100.12"}},
+			want:       "198.51.100.12",
+		},
+		{
+			name:       "loopback_ipv4_mapped_ipv6_desmapeia_cf_ip",
+			remoteAddr: "[::ffff:127.0.0.1]:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"::ffff:203.0.113.77"}},
+			want:       "203.0.113.77",
+		},
+		{
+			name:       "loopback_chave_nao_canonica_no_mapa_header",
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"CF-Connecting-IP": {"198.51.100.33"}},
+			want:       "198.51.100.33",
+		},
+		{
+			name:       "loopback_sem_cf_ignora_x_forwarded_for",
+			remoteAddr: "[::1]:54321",
+			headers:    http.Header{"X-Forwarded-For": {"198.51.100.99"}},
+			want:       "::1",
+		},
+		{
+			name:       "loopback_cf_vazio_cai_no_remote_addr",
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"   "}},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "loopback_cf_texto_invalido_cai_no_remote_addr",
+			remoteAddr: "[::1]:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"nao-e-um-ip"}},
+			want:       "::1",
+		},
+		{
+			name:       "loopback_cf_lista_com_virgula_cai_no_remote_addr",
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.1, 10.0.0.1"}},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "loopback_cf_com_porta_cai_no_remote_addr",
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.1:8443"}},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "loopback_cf_com_zona_ipv6_cai_no_remote_addr",
+			remoteAddr: "[::1]:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"fe80::1%eth0"}},
+			want:       "::1",
+		},
+		{
+			name:       "loopback_cf_nao_especificado_zero_cai_no_remote_addr",
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"0.0.0.0"}},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "loopback_cf_ipv6_nao_especificado_cai_no_remote_addr",
+			remoteAddr: "[::1]:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"::"}},
+			want:       "::1",
+		},
+		{
+			name:       "loopback_cf_duplicado_rejeitado_cai_no_remote_addr",
+			remoteAddr: "127.0.0.1:54321",
+			headers: http.Header{
+				"Cf-Connecting-Ip": {"203.0.113.1", "203.0.113.2"},
+			},
+			want: "127.0.0.1",
+		},
+		{
+			name:       "fora_do_loopback_ipv4_ignora_cf_forjado",
+			remoteAddr: "192.0.2.50:44321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.99"}},
+			want:       "192.0.2.50",
+		},
+		{
+			name:       "fora_do_loopback_ipv6_ignora_cf_forjado_e_normaliza_host",
+			remoteAddr: "[2001:0DB8::0050]:44321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.99"}},
+			want:       "2001:db8::50",
+		},
+		{
+			name:       "fora_do_loopback_lan_privada_ignora_cf_forjado",
+			remoteAddr: "10.0.0.25:55111",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.99"}},
+			want:       "10.0.0.25",
+		},
+	}
+
+	assert.Empty(t, api.ClientIP(nil))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, "http://panel.local/v1/health", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Header = tc.headers.Clone()
+			assert.Equal(t, tc.want, api.ClientIP(req))
+		})
+	}
+}
+
+func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{
+		ID: "chernarus_1", Name: "chernarus_1", RootPath: `C:\x\chernarus_1`,
+		MissionTemplate: "t", MissionFolder: "f", PortSlot: 0, GamePort: 2302, QueryPort: 27016,
+		RconPort: 2310, RconPasswordEnc: "x", CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1,
+	}))
+	require.NoError(t, st.W.CreateServerCfg(ctx, dbq.CreateServerCfgParams{
+		InstanceID: "chernarus_1", Hostname: "chernarus_1", AdminPasswordEnc: "x", MaxPlayers: 10,
+	}))
+
+	key, err := secrets.GenerateKey()
+	require.NoError(t, err)
+	box, err := secrets.NewBox(key)
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 6, 16, 0, 0, 0, time.UTC)
+	svc := &auth.Service{
+		Store: st, Box: box, Secret: []byte("0123456789abcdef0123456789abcdef"),
+		AccessTTL: 15 * time.Minute, RefreshTTL: time.Hour,
+		Now: func() time.Time { return now },
+	}
+	_, enr, err := svc.InitOwner(ctx, "dono", ownerPW)
+	require.NoError(t, err)
+
+	srv := &api.Server{Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	handler := srv.RemoteHandler()
+
+	nextOTP := func() string {
+		now = now.Add(30 * time.Second)
+		code, oerr := totp.GenerateCode(enr.Secret, now)
+		require.NoError(t, oerr)
+		return code
+	}
+
+	serveReq := func(method, path, remoteAddr, token string, body any, hdr map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, merr := json.Marshal(body)
+			require.NoError(t, merr)
+			rd = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, "http://toxicloopz.ordmodding.com"+path, rd)
+		req.RemoteAddr = remoteAddr
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// (a) Loopback IPv4 (127.0.0.1) e IPv6 ([::1]) com CF-Connecting-IP valido.
+	loginRec := serveReq(http.MethodPost, "/api/auth/login", "127.0.0.1:52000", "", api.LoginRequest{
+		Username: "dono", Password: ownerPW,
+	}, map[string]string{
+		"CF-Connecting-IP":  "203.0.113.10",
+		"X-Forwarded-Proto": "https",
+	})
+	require.Equal(t, http.StatusOK, loginRec.Code, loginRec.Body.String())
+	refreshCookie := assertSessionCookieHeader(t, loginRec.Result(), true)
+	var sess auth.Session
+	require.NoError(t, json.Unmarshal(loginRec.Body.Bytes(), &sess))
+
+	// Acao autenticada via [::1] com CF-Connecting-IP IPv6 nao-canonico -> normalizado em audit_logs.
+	rec := serveReq(http.MethodPost, "/v1/instances/chernarus_1/start", "[::1]:52001", sess.AccessToken, nil, map[string]string{
+		"CF-Connecting-IP": "2001:0DB8:0000:0000:0000:0000:0000:002A",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Criacao e uso de API key com step-up MFA atras do tunel loopback.
+	otpCode := nextOTP()
+	rec = serveReq(http.MethodPost, "/v1/auth/keys", "[::1]:52002", sess.AccessToken, api.KeyCreate{
+		Name: "tunnel-ci", Role: "admin", ExpiresIn: "24h",
+	}, map[string]string{
+		"CF-Connecting-IP": "203.0.113.10",
+		api.OTPHeader:      otpCode,
+	})
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var createdKey auth.CreatedKey
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &createdKey))
+
+	rec = serveReq(http.MethodPost, "/v1/instances/chernarus_1/relink", "127.0.0.1:52003", createdKey.Plain, nil, map[string]string{
+		"CF-Connecting-IP": "198.51.100.44",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Rate-limiting por IP real atras do tunel: 5 falhas de um atacante nao bloqueiam o IP do operador.
+	badPW := "senha-atacante-errada"
+	for range 5 {
+		r := serveReq(http.MethodPost, "/api/auth/login", "[::1]:52010", "", api.LoginRequest{
+			Username: "dono", Password: badPW,
+		}, map[string]string{"CF-Connecting-IP": "198.51.100.66"})
+		assert.Equal(t, http.StatusUnauthorized, r.Code)
+	}
+	blocked := serveReq(http.MethodPost, "/api/auth/login", "[::1]:52011", "", api.LoginRequest{
+		Username: "dono", Password: ownerPW,
+	}, map[string]string{"CF-Connecting-IP": "198.51.100.66"})
+	assert.Equal(t, http.StatusUnauthorized, blocked.Code, "IP atacante fica em lockout")
+
+	legit := serveReq(http.MethodPost, "/api/auth/login", "[::1]:52012", "", api.LoginRequest{
+		Username: "dono", Password: ownerPW,
+	}, map[string]string{"CF-Connecting-IP": "203.0.113.10"})
+	require.Equal(t, http.StatusOK, legit.Code, "outro CF-Connecting-IP legitimo nao sofre lockout do atacante")
+
+	// (b) CF-Connecting-IP vazio ou invalido em loopback faz fallback para o host de RemoteAddr.
+	rec = serveReq(http.MethodPost, "/v1/instances/chernarus_1/stop", "127.0.0.1:53001", sess.AccessToken, api.StopRequest{}, map[string]string{
+		"CF-Connecting-IP": "",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	rec = serveReq(http.MethodPost, "/v1/instances/chernarus_1/restart", "[::1]:53002", sess.AccessToken, api.RestartRequest{Reason: "teste"}, map[string]string{
+		"CF-Connecting-IP": "invalido, 1.2.3.4",
+		"X-Forwarded-For":  "198.51.100.99",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// (c) Fora de loopback com CF-Connecting-IP forjado ignora o cabecalho e usa RemoteAddr.
+	rec = serveReq(http.MethodPost, "/api/auth/login", "192.0.2.50:44321", "", api.LoginRequest{
+		Username: "dono", Password: ownerPW,
+	}, map[string]string{"CF-Connecting-IP": "203.0.113.200"})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	rec = serveReq(http.MethodPost, "/v1/instances/chernarus_1/wipe", "[2001:0DB8::0050]:44321", sess.AccessToken, api.WipeRequest{Mode: "world"}, map[string]string{
+		"CF-Connecting-IP": "203.0.113.200",
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code, "sem OTP gera access.denied com o IP real da conexao direta")
+
+	// (d) Verifica os IPs gravados em audit_logs, integridade audit.Verify e zero vazamento de segredos.
+	nVerified, err := audit.Verify(ctx, st)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, nVerified, 11)
+
+	verifyRec := serveReq(http.MethodGet, "/v1/audit/verify", "127.0.0.1:54000", sess.AccessToken, nil, nil)
+	require.Equal(t, http.StatusOK, verifyRec.Code)
+	var av api.AuditVerify
+	require.NoError(t, json.Unmarshal(verifyRec.Body.Bytes(), &av))
+	assert.True(t, av.OK)
+	assert.Equal(t, nVerified, av.Rows)
+
+	rows, err := st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+
+	ipByAction := map[string][]string{}
+	for _, row := range rows {
+		ipByAction[row.Action+":"+row.Result] = append(ipByAction[row.Action+":"+row.Result], row.ActorIp)
+		for _, secret := range []string{
+			ownerPW,
+			badPW,
+			sess.AccessToken,
+			refreshCookie.Value,
+			createdKey.Plain,
+			enr.Secret,
+			otpCode,
+		} {
+			assert.NotContains(t, row.MetadataJson, secret, "segredo vazou em metadata_json na acao %s", row.Action)
+			assert.NotContains(t, row.ActorID, secret, "segredo vazou em actor_id na acao %s", row.Action)
+			assert.NotContains(t, row.ActorIp, secret, "segredo vazou em actor_ip na acao %s", row.Action)
+		}
+	}
+
+	assert.Contains(t, ipByAction["auth.login:success"], "203.0.113.10", "login via loopback com CF-Connecting-IP valido")
+	assert.Contains(t, ipByAction["auth.login:success"], "192.0.2.50", "login fora de loopback ignora CF-Connecting-IP forjado")
+	assert.NotContains(t, ipByAction["auth.login:success"], "203.0.113.200", "CF-Connecting-IP forjado nunca entra em audit_logs")
+	assert.Contains(t, ipByAction["auth.login:failure"], "198.51.100.66", "falha de login registra CF-Connecting-IP do atacante")
+	assert.Contains(t, ipByAction["instance.start:success"], "2001:db8::2a", "IPv6 em CF-Connecting-IP e normalizado")
+	assert.Contains(t, ipByAction["auth.create_key:success"], "203.0.113.10")
+	assert.Contains(t, ipByAction["instance.relink:success"], "198.51.100.44", "API key registra CF-Connecting-IP valido")
+	assert.Contains(t, ipByAction["instance.stop:success"], "127.0.0.1", "CF-Connecting-IP vazio cai em 127.0.0.1")
+	assert.Contains(t, ipByAction["instance.restart:success"], "::1", "CF-Connecting-IP invalido cai em ::1")
+	assert.Contains(t, ipByAction["access.denied:denied"], "2001:db8::50", "access.denied fora de loopback ignora CF-Connecting-IP forjado")
+}

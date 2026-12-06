@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -38,17 +39,80 @@ func (s *Server) RemoteHandler() http.Handler {
 	return s.secure(root)
 }
 
+// CFConnectingIPHeader e o cabecalho enviado pelo Cloudflare Tunnel com o IP real do cliente.
+const CFConnectingIPHeader = "CF-Connecting-IP"
+
+// peerAddr extrai o host da conexao direta (r.RemoteAddr) e, quando for um IP valido,
+// devolve o endereco normalizado (IPv4-mapped IPv6 desmapeado e sem zona de interface).
+func peerAddr(r *http.Request) (netip.Addr, string) {
+	if r == nil {
+		return netip.Addr{}, ""
+	}
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if raw == "" {
+		return netip.Addr{}, ""
+	}
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		host = raw
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, host
+	}
+	clean := addr.Unmap().WithZone("")
+	return clean, clean.String()
+}
+
+func isLoopbackAddr(addr netip.Addr) bool {
+	return addr.IsValid() && addr.IsLoopback()
+}
+
 // isLoopbackPeer informa se a conexao TCP veio do proprio host (proxy/tunel local confiavel).
 func isLoopbackPeer(r *http.Request) bool {
-	if r == nil {
-		return false
+	addr, _ := peerAddr(r)
+	return isLoopbackAddr(addr)
+}
+
+// parseCFConnectingIP valida e normaliza CF-Connecting-IP. Rejeita cabecalhos vazios, multiplos
+// valores, listas com virgula, portas, zonas IPv6 ou enderecos nao especificados (0.0.0.0 / ::).
+func parseCFConnectingIP(h http.Header) (string, bool) {
+	if len(h) == 0 {
+		return "", false
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
+	var raw string
+	count := 0
+	for k, vals := range h {
+		if !strings.EqualFold(k, CFConnectingIPHeader) {
+			continue
+		}
+		for _, v := range vals {
+			count++
+			if count > 1 {
+				return "", false
+			}
+			raw = v
+		}
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if count != 1 {
+		return "", false
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	clean := addr.Unmap()
+	if !clean.IsValid() || clean.IsUnspecified() {
+		return "", false
+	}
+	return clean.String(), true
 }
 
 // isHTTPS informa se a requisicao chegou por HTTPS (TLS direto ou atras de proxy/tunel local
@@ -70,23 +134,21 @@ func isHTTPS(r *http.Request) bool {
 	return false
 }
 
-// clientIP usa o endereco da conexao. Atras de um proxy/tunel local (conexao de loopback) usa
-// CF-Connecting-IP ou o ultimo X-Forwarded-For, que o proxy acrescenta.
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	if isLoopbackPeer(r) {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+// ClientIP resolve o IP real do cliente. Somente quando a conexao direta (r.RemoteAddr) vem de
+// loopback confiavel (127.0.0.1 / ::1) e CF-Connecting-IP contem um IP valido devolve esse IP
+// normalizado; caso contrario, faz fallback seguro para o host de r.RemoteAddr.
+func ClientIP(r *http.Request) string {
+	peer, host := peerAddr(r)
+	if isLoopbackAddr(peer) {
+		if cf, ok := parseCFConnectingIP(r.Header); ok {
 			return cf
-		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			return strings.TrimSpace(parts[len(parts)-1])
 		}
 	}
 	return host
+}
+
+func clientIP(r *http.Request) string {
+	return ClientIP(r)
 }
 
 // secure acrescenta cabecalhos de seguranca e o CORS de desenvolvimento (ORD_CORS_ORIGINS).

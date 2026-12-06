@@ -267,9 +267,13 @@ func (s *Server) recordResult(r *http.Request, id, action, res string, meta map[
 	if name == "" {
 		name = "desconhecido"
 	}
+	actorIP := p.IP
+	if actorIP == "" && p.Kind != auth.KindLocal {
+		actorIP = clientIP(r)
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.opCtx()), 5*time.Second)
 	defer cancel()
-	if err := s.Audit.Record(ctx, audit.Entry{ActorType: actorType, ActorID: name, ActorIP: p.IP,
+	if err := s.Audit.Record(ctx, audit.Entry{ActorType: actorType, ActorID: name, ActorIP: actorIP,
 		InstanceID: id, Action: action, Result: res, Metadata: meta}); err != nil {
 		s.Log.Error("falha ao gravar auditoria", "action", action, "err", err)
 	}
