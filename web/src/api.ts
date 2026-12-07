@@ -1283,6 +1283,35 @@ export function relinkInstance(id: string): Promise<RelinkResult> {
   return api<RelinkResult>(`/v1/instances/${encodeURIComponent(id)}/relink`, { method: "POST" });
 }
 
+export interface InstanceModInput {
+  ref: string;
+  type: "mod" | "servermod";
+  enabled?: boolean;
+  keys?: boolean;
+  pinned_version?: string | null;
+}
+
+export interface ApplyInstanceModsDownload {
+  workshop_id: string;
+  job_id: string;
+  deduplicated: boolean;
+}
+
+export interface ApplyInstanceModsResult {
+  added: number;
+  removed: number;
+  updated: number;
+  downloads: ApplyInstanceModsDownload[];
+  config_pending_restart: boolean;
+}
+
+export function applyInstanceMods(id: string, mods: InstanceModInput[]): Promise<ApplyInstanceModsResult> {
+  return api<ApplyInstanceModsResult>(`/v1/instances/${encodeURIComponent(id)}/mods`, {
+    method: "PUT",
+    body: { mods },
+  });
+}
+
 export function previewOmegaMigration(req: OmegaPreviewRequest): Promise<OmegaPreview> {
   return api<OmegaPreview>("/v1/instances/migrate/omega/preview", { method: "POST", body: req });
 }

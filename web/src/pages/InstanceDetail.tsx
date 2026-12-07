@@ -4,12 +4,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   ApiError,
+  applyInstanceMods,
   getInstanceMissions,
   importLocalMod,
   relinkInstance,
   setInstanceMission,
+  type ApplyInstanceModsResult,
   type DepotVersion,
   type Instance,
+  type InstanceModInput,
   type ModFull,
   type RelinkResult,
   type Revision,
@@ -19,7 +22,7 @@ import {
 } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
-import { duration, memory, playersText, statusLabel, statusTone } from "../format";
+import { duration, memory, playersText, statusLabel, statusTone, workshopItemUrl } from "../format";
 import { useLifecycle } from "../actions";
 import { useDialogs } from "../components/Dialogs";
 import { ServerConsole } from "../components/ServerConsole";
@@ -59,8 +62,6 @@ function errKind(e: unknown): LocalUiErrorKind {
   return "network";
 }
 
-const LOCAL_SLUG_RE = /^[a-z0-9_]{2,40}$/;
-
 function validateLocalPathClient(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return "Informe o caminho absoluto da pasta do mod no host.";
@@ -74,6 +75,52 @@ function validateLocalPathClient(raw: string): string | null {
   if (!(/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("/"))) {
     return "Informe um caminho absoluto (ex.: D:\\ModsLocais\\MeuMod).";
   }
+  return null;
+}
+
+/** Deriva um slug valido (^[a-z0-9_]{2,40}$) e unico para mod local a partir do nome ou caminho. */
+export function deriveLocalSlug(name: string, path: string, existingIds: Set<string>): string {
+  const trimmedName = name.trim();
+  const pathSegs = path.trim().replaceAll("\\", "/").split("/").filter(Boolean);
+  const lastSeg = pathSegs[pathSegs.length - 1] ?? "";
+  const raw = trimmedName || lastSeg;
+  let base = raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/^@+/, "")
+    .replace(/^local_+/, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (base.length === 0) {
+    base = "mod_local";
+  } else if (base.length === 1) {
+    base = `${base}_mod`;
+  }
+  if (base.length > 40) {
+    base = base.slice(0, 40).replace(/_+$/, "");
+    if (base.length < 2) base = "mod_local";
+  }
+  if (!existingIds.has(`local_${base}`)) {
+    return base;
+  }
+  for (let n = 2; n < 1000; n += 1) {
+    const suffix = `_${n}`;
+    const trimmedBase = base.slice(0, Math.max(2, 40 - suffix.length)).replace(/_+$/, "") || "m";
+    const candidate = `${trimmedBase}${suffix}`;
+    if (!existingIds.has(`local_${candidate}`)) {
+      return candidate;
+    }
+  }
+  return `${base.slice(0, 32)}_${Date.now() % 100000}`;
+}
+
+function parseWorkshopRefClient(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return s;
+  const m = s.match(/[?&]id=(\d+)/);
+  if (m) return m[1];
   return null;
 }
 
@@ -310,19 +357,104 @@ function Fact({ k, v, mono }: { k: string; v: ReactNode; mono?: boolean }) {
   );
 }
 
+interface DraftMod {
+  workshop_id: string;
+  ref: string;
+  name: string;
+  source: string;
+  type: "mod" | "servermod";
+  enabled: boolean;
+  active_version: string | null;
+  latest_version: string | null;
+  pinned_version: string | null;
+  sync_status: string;
+  isNew?: boolean;
+}
+
+function toDraftMods(list: ModFull[]): DraftMod[] {
+  return list.map((m) => ({
+    workshop_id: m.workshop_id,
+    ref: m.workshop_id,
+    name: m.name,
+    source: m.source ?? (m.workshop_id.startsWith("local_") ? "local" : "steam"),
+    type: m.type,
+    enabled: m.enabled,
+    active_version: m.active_version,
+    latest_version: m.latest_version,
+    pinned_version: m.pinned_version,
+    sync_status: m.sync_status,
+  }));
+}
+
+function countModChanges(serverMods: DraftMod[], draftMods: DraftMod[]): number {
+  const serverById = new Map(serverMods.map((m) => [m.workshop_id, m]));
+  const draftById = new Map(draftMods.map((m) => [m.workshop_id, m]));
+  let changes = 0;
+
+  for (const s of serverMods) {
+    if (!draftById.has(s.workshop_id)) changes += 1;
+  }
+  const serverOrderByType = {
+    mod: serverMods.filter((m) => m.type === "mod").map((m) => m.workshop_id),
+    servermod: serverMods.filter((m) => m.type === "servermod").map((m) => m.workshop_id),
+  };
+  const draftOrderByType = {
+    mod: draftMods.filter((m) => m.type === "mod").map((m) => m.workshop_id),
+    servermod: draftMods.filter((m) => m.type === "servermod").map((m) => m.workshop_id),
+  };
+
+  for (const d of draftMods) {
+    const s = serverById.get(d.workshop_id);
+    if (!s) {
+      changes += 1;
+      continue;
+    }
+    const sIdx = serverOrderByType[s.type].indexOf(s.workshop_id);
+    const dIdx = draftOrderByType[d.type].indexOf(d.workshop_id);
+    if (
+      s.type !== d.type ||
+      s.enabled !== d.enabled ||
+      (s.pinned_version ?? null) !== (d.pinned_version ?? null) ||
+      sIdx !== dIdx
+    ) {
+      changes += 1;
+    }
+  }
+  return changes;
+}
+
+function formatApplySummary(res: ApplyInstanceModsResult): string {
+  const parts: string[] = [];
+  if (res.added > 0) parts.push(`${res.added} adicionado(s)`);
+  if (res.removed > 0) parts.push(`${res.removed} removido(s)`);
+  if (res.updated > 0) parts.push(`${res.updated} atualizado(s)`);
+  if (res.downloads.length > 0) parts.push(`${res.downloads.length} download(s) na fila SteamCMD`);
+  const base = parts.length > 0 ? `Alterações aplicadas: ${parts.join(", ")}.` : "Nenhuma alteração pendente para aplicar.";
+  return res.config_pending_restart
+    ? `${base} Entram em vigor no próximo restart (DayZServer_x64.exe ativo não foi interrompido).`
+    : base;
+}
+
 function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: boolean; canImportLocal: boolean }) {
   const qc = useQueryClient();
-  const mods = inst.mods as ModFull[];
+  const serverMods = useMemo(() => toDraftMods(inst.mods as ModFull[]), [inst.mods]);
+  const [draftMods, setDraftMods] = useState<DraftMod[] | null>(null);
+  const effectiveMods = draftMods ?? serverMods;
+  const pendingCount = useMemo(() => (draftMods ? countModChanges(serverMods, draftMods) : 0), [serverMods, draftMods]);
+  const hasPendingChanges = pendingCount > 0;
+
   const stopped = ["stopped", "crashed", "crash_loop"].includes(inst.runtime.status);
   const [ref, setRef] = useState("");
   const [kind, setKind] = useState<"mod" | "servermod">("mod");
+  const [addInputErr, setAddInputErr] = useState<string | null>(null);
+  const [applyBanner, setApplyBanner] = useState<string | null>(null);
+  const [applyErr, setApplyErr] = useState<{ kind: LocalUiErrorKind; message: string } | null>(null);
   const [relinkRes, setRelinkRes] = useState<RelinkResult | null>(null);
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
 
-  // Mod local: vincular existente no deposito ou importar novo + vincular
+  // Mod local: vincular existente no deposito ou importar novo (com slug derivado automaticamente)
   const [selectedLocalId, setSelectedLocalId] = useState("");
   const [localAttachKind, setLocalAttachKind] = useState<"mod" | "servermod">("servermod");
-  const [localSlug, setLocalSlug] = useState("");
   const [localPath, setLocalPath] = useState("");
   const [localName, setLocalName] = useState("");
   const [localImportKind, setLocalImportKind] = useState<"mod" | "servermod">("servermod");
@@ -335,8 +467,24 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
     enabled: canEdit,
   });
 
+  const existingLocalIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const v of depotQ.data ?? []) {
+      if (v.source === "local") ids.add(v.workshop_id);
+    }
+    for (const m of effectiveMods) {
+      if (m.source === "local" || m.workshop_id.startsWith("local_")) ids.add(m.workshop_id);
+    }
+    return ids;
+  }, [depotQ.data, effectiveMods]);
+
+  const derivedSlug = useMemo(
+    () => (localPath.trim() || localName.trim() ? deriveLocalSlug(localName, localPath, existingLocalIds) : ""),
+    [localName, localPath, existingLocalIds],
+  );
+
   const localDepotMods = useMemo(() => {
-    const attached = new Set(mods.map((m) => m.workshop_id));
+    const attached = new Set(effectiveMods.map((m) => m.workshop_id));
     const byId = new Map<string, { id: string; name: string; version: string; attached: boolean }>();
     for (const v of depotQ.data ?? []) {
       if (v.source !== "local") continue;
@@ -350,7 +498,7 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
       }
     }
     return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [depotQ.data, mods]);
+  }, [depotQ.data, effectiveMods]);
 
   const availableLocalMods = useMemo(() => localDepotMods.filter((m) => !m.attached), [localDepotMods]);
   const effectiveLocalId =
@@ -358,11 +506,22 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
       ? selectedLocalId
       : (availableLocalMods[0]?.id ?? "");
 
+  const updateDraft = (updater: (cur: DraftMod[]) => DraftMod[]) => {
+    setApplyErr(null);
+    setApplyBanner(null);
+    setDraftMods((prev) => {
+      const next = updater(prev ?? serverMods);
+      return countModChanges(serverMods, next) === 0 ? null : next;
+    });
+  };
+
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
     void qc.invalidateQueries({ queryKey: ["instances"] });
     void qc.invalidateQueries({ queryKey: ["depot"] });
+    void qc.invalidateQueries({ queryKey: ["jobs"] });
   };
+
   const relink = useMutation({
     mutationFn: () => relinkInstance(inst.id),
     onSuccess: (res) => {
@@ -375,102 +534,237 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
       setRelinkErr(errText(e));
     },
   });
-  const add = useMutation({
-    mutationFn: () => api<{ workshop_id: string; job_id?: string }>(`/v1/instances/${inst.id}/mods`, { method: "POST", body: { ref, type: kind } }),
-    onSuccess: () => {
-      setRef("");
-      refresh();
+
+  const applyMut = useMutation({
+    mutationFn: (list: DraftMod[]) => {
+      const payload: InstanceModInput[] = list.map((m) => ({
+        ref: m.ref,
+        type: m.type,
+        enabled: m.enabled,
+        pinned_version: m.pinned_version,
+      }));
+      return applyInstanceMods(inst.id, payload);
     },
-  });
-  const attachLocalMut = useMutation({
-    mutationFn: ({ modId, modType }: { modId: string; modType: "mod" | "servermod" }) =>
-      api<{ workshop_id: string; name: string; active_version: string | null }>(`/v1/instances/${inst.id}/mods`, {
-        method: "POST",
-        body: { ref: modId, type: modType },
-      }),
     onMutate: () => {
-      setLocalErr(null);
-      setLocalBanner(null);
+      setApplyErr(null);
+      setApplyBanner(null);
     },
     onSuccess: (res) => {
-      setSelectedLocalId("");
-      setLocalBanner(
-        `Mod local ${res.workshop_id} (${res.active_version ?? "sem versão"}) vinculado à instância. Entra em vigor no próximo boot (servidor ativo não foi interrompido).`,
-      );
+      setDraftMods(null);
+      setApplyBanner(formatApplySummary(res));
       refresh();
     },
     onError: (e) => {
       const msg = errText(e);
-      if (msg) setLocalErr({ kind: errKind(e), message: msg });
+      if (msg) setApplyErr({ kind: errKind(e), message: msg });
     },
   });
-  const importAndAttachLocalMut = useMutation({
+
+  const importLocalToDraftMut = useMutation({
     mutationFn: async () => {
+      const slug = deriveLocalSlug(localName, localPath, existingLocalIds);
       const imported = await importLocalMod({
-        slug: localSlug.trim(),
+        slug,
         path: localPath.trim(),
         name: localName.trim() || undefined,
       });
-      await api(`/v1/instances/${inst.id}/mods`, {
-        method: "POST",
-        body: { ref: imported.workshop_id, type: localImportKind },
-      });
-      return imported;
+      return {
+        imported,
+        displayName: localName.trim() || slug,
+        modType: localImportKind,
+      };
     },
     onMutate: () => {
       setLocalErr(null);
       setLocalBanner(null);
     },
-    onSuccess: (imported) => {
-      setLocalSlug("");
+    onSuccess: ({ imported, displayName, modType }) => {
       setLocalPath("");
       setLocalName("");
+      updateDraft((cur) => {
+        if (cur.some((m) => m.workshop_id === imported.workshop_id)) return cur;
+        return [
+          ...cur,
+          {
+            workshop_id: imported.workshop_id,
+            ref: imported.workshop_id,
+            name: displayName,
+            source: "local",
+            type: modType,
+            enabled: true,
+            active_version: imported.version,
+            latest_version: imported.version,
+            pinned_version: null,
+            sync_status: "pendente (aplicar)",
+            isNew: true,
+          },
+        ];
+      });
       setLocalBanner(
-        `Mod local ${imported.workshop_id} importado (${imported.version}) e vinculado à instância. Entra em vigor no próximo boot (servidor ativo não foi interrompido).`,
+        `Mod local ${imported.workshop_id} (${imported.version}) importado para o depósito e adicionado ao rascunho. Clique em "Aplicar" para gravar na instância.`,
       );
-      refresh();
+      void qc.invalidateQueries({ queryKey: ["depot"] });
     },
     onError: (e) => {
       const msg = errText(e);
       if (msg) setLocalErr({ kind: errKind(e), message: msg });
     },
   });
-  const submitImportAndAttach = (e: FormEvent) => {
+
+  const submitImportLocal = (e: FormEvent) => {
     e.preventDefault();
-    const slug = localSlug.trim();
-    if (!LOCAL_SLUG_RE.test(slug)) {
-      setLocalErr({
-        kind: "validation",
-        message: "Slug inválido: use de 2 a 40 caracteres (apenas letras minúsculas, números e _).",
-      });
-      return;
-    }
     const pathErr = validateLocalPathClient(localPath);
     if (pathErr) {
       setLocalErr({ kind: "validation", message: pathErr });
       return;
     }
-    importAndAttachLocalMut.mutate();
+    importLocalToDraftMut.mutate();
   };
-  const op = useMutation({
-    mutationFn: ({ path, method, body }: { path: string; method: string; body?: unknown }) => api(`/v1/instances/${inst.id}/mods${path}`, { method, body }),
-    onSuccess: refresh,
-  });
-  const move = (type: "mod" | "servermod", id: string, delta: number) => {
-    const ids = mods.filter((m) => m.type === type).map((m) => m.workshop_id);
-    const i = ids.indexOf(id);
-    const j = i + delta;
-    if (j < 0 || j >= ids.length) return;
-    [ids[i], ids[j]] = [ids[j], ids[i]];
-    op.mutate({ path: "/reorder", method: "POST", body: { type, ids } });
-  };
-  const submit = (e: FormEvent) => {
+
+  const attachLocalToDraft = (e: FormEvent) => {
     e.preventDefault();
-    add.mutate();
+    if (!effectiveLocalId) return;
+    const found = availableLocalMods.find((m) => m.id === effectiveLocalId);
+    if (!found) return;
+    setLocalErr(null);
+    updateDraft((cur) => {
+      if (cur.some((m) => m.workshop_id === found.id)) return cur;
+      return [
+        ...cur,
+        {
+          workshop_id: found.id,
+          ref: found.id,
+          name: found.name,
+          source: "local",
+          type: localAttachKind,
+          enabled: true,
+          active_version: found.version,
+          latest_version: found.version,
+          pinned_version: null,
+          sync_status: "pendente (aplicar)",
+          isNew: true,
+        },
+      ];
+    });
+    setSelectedLocalId("");
+    setLocalBanner(`Mod local ${found.id} (${found.version}) adicionado ao rascunho. Clique em "Aplicar" para gravar na instância.`);
+  };
+
+  const move = (type: "mod" | "servermod", id: string, delta: number) => {
+    updateDraft((cur) => {
+      const indices: number[] = [];
+      cur.forEach((m, idx) => {
+        if (m.type === type) indices.push(idx);
+      });
+      const pos = indices.findIndex((idx) => cur[idx].workshop_id === id);
+      const targetPos = pos + delta;
+      if (pos < 0 || targetPos < 0 || targetPos >= indices.length) return cur;
+      const next = cur.slice();
+      const a = indices[pos];
+      const b = indices[targetPos];
+      [next[a], next[b]] = [next[b], next[a]];
+      return next;
+    });
+  };
+
+  const toggleEnabled = (id: string) => {
+    updateDraft((cur) => cur.map((m) => (m.workshop_id === id ? { ...m, enabled: !m.enabled } : m)));
+  };
+
+  const togglePin = (id: string) => {
+    updateDraft((cur) =>
+      cur.map((m) => {
+        if (m.workshop_id !== id) return m;
+        if (m.pinned_version) return { ...m, pinned_version: null };
+        if (!m.active_version) return m;
+        return { ...m, pinned_version: m.active_version };
+      }),
+    );
+  };
+
+  const removeFromDraft = (id: string) => {
+    updateDraft((cur) => cur.filter((m) => m.workshop_id !== id));
+  };
+
+  const addWorkshopToDraft = (e: FormEvent) => {
+    e.preventDefault();
+    const raw = ref.trim();
+    const wid = parseWorkshopRefClient(raw);
+    if (!wid) {
+      setAddInputErr("Informe um ID numérico ou link válido do Steam Workshop (ex.: 1559212036).");
+      return;
+    }
+    if (effectiveMods.some((m) => m.workshop_id === wid)) {
+      setAddInputErr(`O mod ${wid} já está na lista da instância.`);
+      return;
+    }
+    setAddInputErr(null);
+    const depotMatch = (depotQ.data ?? []).find((v) => v.workshop_id === wid);
+    updateDraft((cur) => [
+      ...cur,
+      {
+        workshop_id: wid,
+        ref: raw,
+        name: depotMatch?.name || wid,
+        source: "steam",
+        type: kind,
+        enabled: true,
+        active_version: depotMatch?.version ?? null,
+        latest_version: depotMatch?.version ?? null,
+        pinned_version: null,
+        sync_status: "pendente (aplicar)",
+        isNew: true,
+      },
+    ]);
+    setRef("");
+  };
+
+  const discardDraft = () => {
+    setDraftMods(null);
+    setApplyErr(null);
+    setApplyBanner(null);
+    setAddInputErr(null);
   };
 
   return (
     <div className="stack">
+      {canEdit && hasPendingChanges && (
+        <section className="card" role="region" aria-label="Alterações pendentes de mods">
+          <div className="row" style={{ alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <div>
+              <strong>{pendingCount} alteração(ões) pendente(s) na lista de mods</strong>
+              <p className="muted small">
+                Ao aplicar, as mudanças entram em vigor no próximo restart; processos <code className="mono">DayZServer_x64.exe</code> em execução não são interrompidos.
+              </p>
+            </div>
+            <div className="row" style={{ gap: 8 }}>
+              <button type="button" className="btn" disabled={applyMut.isPending} onClick={discardDraft}>
+                Descartar
+              </button>
+              <button type="button" className="btn primary-btn" disabled={applyMut.isPending} onClick={() => applyMut.mutate(effectiveMods)}>
+                {applyMut.isPending ? "Aplicando…" : "Aplicar"}
+              </button>
+            </div>
+          </div>
+          {applyErr && (
+            <p className="form-error" role="alert" data-error-kind={applyErr.kind} style={{ marginTop: 10 }}>
+              {applyErr.message}
+            </p>
+          )}
+        </section>
+      )}
+      {applyBanner && (
+        <div className="card" role="status">
+          <p className="ok small">{applyBanner}</p>
+        </div>
+      )}
+      {!stopped && inst.runtime.config_pending_restart && (
+        <div className="card">
+          <p className="warn small">
+            Há alterações pendentes nesta instância que entrarão em vigor no próximo restart (o processo <code className="mono">DayZServer_x64.exe</code> ativo permanece em execução).
+          </p>
+        </div>
+      )}
       {canEdit && (
         <div className="card">
           <div className="row" style={{ alignItems: "center", justifyContent: "space-between", gap: 12 }}>
@@ -478,15 +772,23 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
               <h2>Junctions de mods</h2>
               <p className="muted small">
                 {stopped
-                  ? "Reconstrói os links NTFS (@<id>) em server/ a partir do depósito. Mods pendentes são listados sem interromper os demais."
+                  ? hasPendingChanges
+                    ? "Aplique ou descarte as alterações pendentes antes de recriar os links NTFS."
+                    : "Reconstrói os links NTFS em server/ a partir do depósito. Mods pendentes são listados sem interromper os demais."
                   : "Instância em execução: pare o servidor para recriar links sem interferir no DayZServer_x64.exe."}
               </p>
             </div>
             <button
               type="button"
               className="btn"
-              disabled={!stopped || relink.isPending}
-              title={stopped ? "Recria as junctions NTFS dos mods habilitados" : "Pare a instância para recriar os links de mods"}
+              disabled={!stopped || relink.isPending || hasPendingChanges}
+              title={
+                !stopped
+                  ? "Pare a instância para recriar os links de mods"
+                  : hasPendingChanges
+                    ? "Aplique ou descarte as alterações pendentes antes de recriar os links"
+                    : "Recria as junctions NTFS dos mods habilitados"
+              }
               onClick={() => relink.mutate()}
             >
               {relink.isPending ? "Recriando…" : "Recriar Links"}
@@ -514,7 +816,7 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
         </div>
       )}
       {(["mod", "servermod"] as const).map((type) => {
-        const group = mods.filter((m) => m.type === type);
+        const group = effectiveMods.filter((m) => m.type === type);
         return (
           <div className="card table-card" key={type}>
             <h2>{type === "mod" ? "Mods (-mod)" : "Server mods (-serverMod)"}</h2>
@@ -525,6 +827,7 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
                 <thead>
                   <tr>
                     <th>#</th>
+                    <th>Ativo</th>
                     <th>Mod</th>
                     <th>Versão ativa</th>
                     <th>Mais recente</th>
@@ -533,66 +836,94 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
                   </tr>
                 </thead>
                 <tbody>
-                  {group.map((m, idx) => (
-                    <tr key={m.workshop_id}>
-                      <td className="mono">{idx + 1}</td>
-                      <td>
-                        <strong>{m.name || m.workshop_id}</strong>
-                        <div className="mono small muted">@{m.workshop_id}</div>
-                      </td>
-                      <td className="mono small">
-                        {m.active_version ?? "—"}
-                        {m.pinned_version && <span className="chip">fixada</span>}
-                      </td>
-                      <td className="mono small">{m.latest_version ?? "—"}</td>
-                      <td>{m.sync_status}</td>
-                      <td className="row-actions">
-                        {canEdit && (
-                          <>
-                            <button type="button" className="btn icon" aria-label={`Subir ${m.name}`} disabled={idx === 0 || op.isPending} onClick={() => move(type, m.workshop_id, -1)}>
-                              ↑
-                            </button>
-                            <button type="button" className="btn icon" aria-label={`Descer ${m.name}`} disabled={idx === group.length - 1 || op.isPending} onClick={() => move(type, m.workshop_id, 1)}>
-                              ↓
-                            </button>
-                            {m.pinned_version ? (
-                              <button type="button" className="btn" disabled={op.isPending} onClick={() => op.mutate({ path: `/${m.workshop_id}/pin`, method: "DELETE" })}>
-                                Desafixar
+                  {group.map((m, idx) => {
+                    const wsUrl = workshopItemUrl(m.workshop_id, m.source);
+                    return (
+                      <tr key={m.workshop_id}>
+                        <td className="mono">{idx + 1}</td>
+                        <td>
+                          {canEdit ? (
+                            <input
+                              type="checkbox"
+                              checked={m.enabled}
+                              aria-label={`Habilitar ${m.name || m.workshop_id}`}
+                              disabled={applyMut.isPending}
+                              onChange={() => toggleEnabled(m.workshop_id)}
+                            />
+                          ) : m.enabled ? (
+                            "sim"
+                          ) : (
+                            "não"
+                          )}
+                        </td>
+                        <td>
+                          {wsUrl ? (
+                            <strong>
+                              <a href={wsUrl} target="_blank" rel="noopener noreferrer" className="strong-link" title="Abrir no Steam Workshop">
+                                {m.name || m.workshop_id}
+                              </a>
+                            </strong>
+                          ) : (
+                            <strong>{m.name || m.workshop_id}</strong>
+                          )}
+                          <div className="mono small muted">@{m.workshop_id}</div>
+                        </td>
+                        <td className="mono small">
+                          {m.active_version ?? "—"}
+                          {m.pinned_version && <span className="chip">fixada</span>}
+                        </td>
+                        <td className="mono small">{m.latest_version ?? "—"}</td>
+                        <td>
+                          {!m.enabled && <span className="badge idle">desabilitado</span>} {m.sync_status}
+                        </td>
+                        <td className="row-actions">
+                          {canEdit && (
+                            <>
+                              <button type="button" className="btn icon" aria-label={`Subir ${m.name || m.workshop_id}`} disabled={idx === 0 || applyMut.isPending} onClick={() => move(type, m.workshop_id, -1)}>
+                                ↑
                               </button>
-                            ) : (
-                              <button type="button" className="btn" disabled={op.isPending || !m.active_version} onClick={() => op.mutate({ path: `/${m.workshop_id}/pin`, method: "POST", body: {} })}>
-                                Fixar
+                              <button type="button" className="btn icon" aria-label={`Descer ${m.name || m.workshop_id}`} disabled={idx === group.length - 1 || applyMut.isPending} onClick={() => move(type, m.workshop_id, 1)}>
+                                ↓
                               </button>
-                            )}
-                            <button type="button" className="btn" disabled={op.isPending} onClick={() => op.mutate({ path: `/${m.workshop_id}`, method: "DELETE" })}>
-                              Remover
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                              {m.pinned_version ? (
+                                <button type="button" className="btn" disabled={applyMut.isPending} onClick={() => togglePin(m.workshop_id)}>
+                                  Desafixar
+                                </button>
+                              ) : (
+                                <button type="button" className="btn" disabled={applyMut.isPending || !m.active_version} onClick={() => togglePin(m.workshop_id)}>
+                                  Fixar
+                                </button>
+                              )}
+                              <button type="button" className="btn" disabled={applyMut.isPending} onClick={() => removeFromDraft(m.workshop_id)}>
+                                Remover
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
           </div>
         );
       })}
-      {errText(op.error) && <p className="form-error">{errText(op.error)}</p>}
       {canEdit && (
-        <form className="card inline-form" onSubmit={submit}>
+        <form className="card inline-form" onSubmit={addWorkshopToDraft}>
           <h2>Adicionar mod</h2>
           <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder="ID ou link do Workshop" aria-label="ID ou link do Workshop" required />
           <select value={kind} onChange={(e) => setKind(e.target.value as "mod" | "servermod")} aria-label="Tipo">
             <option value="mod">mod</option>
             <option value="servermod">servermod</option>
           </select>
-          <button type="submit" className="btn primary-btn" disabled={add.isPending}>
-            Adicionar
+          <button type="submit" className="btn primary-btn" disabled={applyMut.isPending}>
+            Adicionar à lista
           </button>
-          <p className="muted small full">Se a versão ainda não está no depósito, o download entra na Fila SteamCMD. O mod passa a valer no próximo boot.</p>
-          {errText(add.error) && <p className="form-error full">{errText(add.error)}</p>}
-          {add.data?.job_id && <p className="ok small full">Download enfileirado (job {add.data.job_id}).</p>}
+          <p className="muted small full">
+            As alterações ficam no rascunho até clicar em <strong>Aplicar</strong>. Se a versão ainda não está no depósito, o download entra na Fila SteamCMD e passa a valer no próximo boot.
+          </p>
+          {addInputErr && <p className="form-error full">{addInputErr}</p>}
         </form>
       )}
       {canEdit && (
@@ -603,19 +934,12 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
               Vincule um mod local já publicado no depósito (ou importe uma nova pasta local para o depósito imutável). Nunca interrompe nem reinicia <code className="mono">DayZServer_x64.exe</code> em execução.
             </p>
           </div>
-          <form
-            className="inline-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!effectiveLocalId) return;
-              attachLocalMut.mutate({ modId: effectiveLocalId, modType: localAttachKind });
-            }}
-          >
+          <form className="inline-form" onSubmit={attachLocalToDraft}>
             <select
               aria-label="Mod local do depósito"
               value={effectiveLocalId}
               onChange={(e) => setSelectedLocalId(e.target.value)}
-              disabled={availableLocalMods.length === 0 || attachLocalMut.isPending}
+              disabled={availableLocalMods.length === 0 || applyMut.isPending}
             >
               {availableLocalMods.length === 0 ? (
                 <option value="">
@@ -633,40 +957,27 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
               aria-label="Tipo do mod local"
               value={localAttachKind}
               onChange={(e) => setLocalAttachKind(e.target.value as "mod" | "servermod")}
-              disabled={attachLocalMut.isPending}
+              disabled={applyMut.isPending}
             >
               <option value="mod">mod</option>
               <option value="servermod">servermod</option>
             </select>
-            <button
-              type="submit"
-              className="btn"
-              disabled={!effectiveLocalId || attachLocalMut.isPending}
-            >
-              {attachLocalMut.isPending ? "Vinculando…" : "Vincular mod local"}
+            <button type="submit" className="btn" disabled={!effectiveLocalId || applyMut.isPending}>
+              Vincular mod local
             </button>
           </form>
           {canImportLocal && (
-            <form className="inline-form" onSubmit={submitImportAndAttach}>
+            <form className="inline-form" onSubmit={submitImportLocal}>
               <h3 className="full" style={{ margin: "6px 0 0", fontSize: "0.95rem" }}>
-                Importar novo mod local e vincular
+                Importar novo mod local e adicionar à lista
               </h3>
-              <input
-                value={localSlug}
-                onChange={(e) => setLocalSlug(e.target.value)}
-                placeholder="Slug (ex.: server_tweaks)"
-                aria-label="Slug do mod local"
-                autoComplete="off"
-                disabled={importAndAttachLocalMut.isPending}
-                required
-              />
               <input
                 value={localPath}
                 onChange={(e) => setLocalPath(e.target.value)}
                 placeholder="Caminho absoluto (ex.: D:\ModsLocais\Tweaks)"
                 aria-label="Caminho do mod local"
                 autoComplete="off"
-                disabled={importAndAttachLocalMut.isPending}
+                disabled={importLocalToDraftMut.isPending || applyMut.isPending}
                 required
               />
               <input
@@ -675,20 +986,25 @@ function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: b
                 placeholder="Nome (opcional)"
                 aria-label="Nome do mod local"
                 autoComplete="off"
-                disabled={importAndAttachLocalMut.isPending}
+                disabled={importLocalToDraftMut.isPending || applyMut.isPending}
               />
               <select
                 aria-label="Tipo ao importar mod local"
                 value={localImportKind}
                 onChange={(e) => setLocalImportKind(e.target.value as "mod" | "servermod")}
-                disabled={importAndAttachLocalMut.isPending}
+                disabled={importLocalToDraftMut.isPending || applyMut.isPending}
               >
                 <option value="mod">mod</option>
                 <option value="servermod">servermod</option>
               </select>
-              <button type="submit" className="btn primary-btn" disabled={importAndAttachLocalMut.isPending}>
-                {importAndAttachLocalMut.isPending ? "Importando…" : "Importar e vincular"}
+              <button type="submit" className="btn primary-btn" disabled={importLocalToDraftMut.isPending || applyMut.isPending}>
+                {importLocalToDraftMut.isPending ? "Importando…" : "Importar e vincular"}
               </button>
+              {derivedSlug && (
+                <p className="muted small full">
+                  ID gerado automaticamente: <code className="mono">local_{derivedSlug}</code>
+                </p>
+              )}
             </form>
           )}
           {localBanner && (

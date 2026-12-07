@@ -1,4 +1,4 @@
-# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.4
+# ToxicLoopZ — Especificação Arquitetural (SPEC.md) · v3.5
 
 > **Propósito deste documento:** Fonte de verdade técnica (*Source of Truth*) para planejamento, implementação e auditoria assistida por agentes de IA do **ToxicLoopZ**, um gerenciador local e remoto de múltiplas instâncias de servidores dedicados DayZ (SteamCMD).
 >
@@ -285,7 +285,8 @@ Antes dessa tabela, o daemon resolve os lotes de publicação de conteúdo preso
 
 Existem **dois tipos de serialização**, que não devem ser confundidos:
 
-1. **Fila global do SteamCMD (`queue = 'steamcmd'`):** ordenada por `jobs.priority DESC, jobs.seq ASC`, com **uma única execução por vez** (mutex). Prioridade `1` (**urgente**) é dada a jobs que bloqueiam uma instância **já parada**, como o `update_server` disparado no passo 6 do `apply_update` (§5.3); os demais têm prioridade `0`. Um job urgente passa à frente dos que estão `queued`, mas nunca interrompe o job em execução. Dentro da mesma prioridade, a ordem é FIFO. Cobre `deploy`, `update_server` e `download_mod`. Impede a corrupção concorrente de `appworkshop_221100.acf` e `appmanifest_*.acf`. A saída (`stdout`/`stderr`) é transmitida em tempo real.
+1. **Fila global do SteamCMD (`queue = 'steamcmd'`):** ordenada por `jobs.priority DESC, jobs.seq ASC`, com **uma única execução por vez** (mutex). Prioridade `1` (**urgente**) é dada a jobs que bloqueiam uma instância **já parada**, como o `update_server` disparado no passo 6 do `apply_update` (§5.3); os demais têm prioridade `0`. Um job urgente passa à frente dos que estão `queued`, mas nunca interrompe o job em execução. Dentro da mesma prioridade, a ordem é FIFO. Cobre `deploy`, `update_server` e `download_mod`. Impede a corrupção concorrente de `appworkshop_221100.acf` e `appmanifest_*.acf`. A saída (`stdout`/`stderr`) é transmitida em tempo real pelo `StreamBroker` sanitizado (500 eventos / 256 KB, sem credenciais após `+login`).
+   * **Agrupamento em lote de `download_mod` (v3.5):** quando há múltiplos jobs `download_mod` contíguos na cabeça da fila com a mesma `priority`, mesmo `job_type` (nunca atravessando `deploy`/`update_server` anteriores) e `workshop_id` distinto, o executor (`RegisterBatch`, teto padrão `20` itens) os agrupa em **uma única chamada/autenticação** do `steamcmd.exe` (`RunWorkshopBatch`, sem reter stdout completo em RAM). Cada candidato passa por claim atômico (`StartJob`) + re-leitura (`GetJob`) para capturar eventual promoção concorrente a `repair = true`; jobs cancelados antes do claim são descartados. Cada item publicado com sucesso conclui imediatamente (`completed`); itens com falha parcial/transitória recebem **fallback individual** via `Download`, enquanto falhas fatais de sessão/disco (`FailSteamGuard`, `FailAuthRequired`, `FailLogin`, `FailNoSubscribe`, `FailDiskSpace`) ou cancelamento de contexto encerram o lote sem fallback. Lotes de 1 item usam o caminho unitário `runOne`. Pausa de `steamcmd_worker` bloqueia novos lotes sem abortar jobs já `running`.
 2. **Trava por instância (`queue = 'instance'`):** no máximo **uma operação de ciclo de vida por instância** ao mesmo tempo (`start`, `stop`, `restart`, `backup`, `restore`, `apply_update`, `wipe`, `wipe_undo`, `cleanup`, `content_publish`). Operações em instâncias diferentes rodam em paralelo e **não** aguardam a fila do SteamCMD.
 
 Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_mod` dos quais dependa (`payload_json.depends_on`).
@@ -309,11 +310,11 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 
 **Autenticação, autorização e auditoria [F2]:**
 
-* **JWT** de acesso curto (`15m`, HMAC-SHA256) + **Refresh Token rotativo** (armazenado só como hash no banco) em cookie `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/auth`. Reutilizar um refresh token já rotacionado revoga toda a família de tokens.
+* **JWT** de acesso curto (`15m`, HMAC-SHA256, armazenado **exclusivamente em memória** no navegador, com `authEpoch` contra corrida de refresh) + **Refresh Token rotativo** (armazenado só como hash no banco) em cookie de **sessão** (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/auth`, **sem `Max-Age`/`Expires`** — CR-004). No boot do `ordd`, todos os refresh tokens ativos são revogados e o segredo JWT é derivado de forma efêmera. Reutilizar um refresh token já rotacionado revoga toda a família de tokens.
 * Senhas de usuário com **Argon2id** (m=19 MiB, t=2, p=1, mínimo de 12 caracteres).
 * **Força bruta:** 5 falhas por usuário+IP bloqueiam por 15 minutos. Usuário inexistente gasta o mesmo tempo de verificação.
 * **API Keys com escopo** (`ord_sk_<prefixo>_<segredo>`): só o hash SHA-256 é armazenado. Podem ter escopo global ou por instância e expiração. **Nunca** executam ações que exigem MFA.
-* **MFA (TOTP):** enviado em `X-Ord-OTP` a cada ação; `users.totp_last_step` impede reuso no mesmo passo de 30 s. Obrigatório para: `instance delete`, `backup restore`, `wipe`, `wipe-undo`, `stop --force`, `config set` de senhas, `auth create-key`, troca de senha/TOTP de outro usuário, `service.restart`, `service.stop` e parada do subsistema `liveness`.
+* **MFA (TOTP):** enviado em `X-Ord-OTP` a cada ação; `users.totp_last_step` impede reuso no mesmo passo de 30 s. Obrigatório para: `instance delete`, `backup restore`, `wipe`, `wipe-undo`, `stop --force`, `config set` de senhas, `PUT /v1/instances/{id}/config/mission` (CR-003), `POST /v1/instances/migrate/omega`, `auth create-key`, troca de senha/TOTP de outro usuário, `service.restart`, `service.stop` e parada do subsistema `liveness`.
 * **RBAC por instância:** papéis `Owner`, `Admin`, `Moderator` e `Viewer` (matriz na §3.5). Cada rota `/v1` possui política explícita; um teste falha se alguma rota registrada ficar sem política.
 * **Audit Log append-only** com cadeia de hash (§8.1).
 
@@ -327,7 +328,9 @@ Um job `apply_update` de instância MAY aguardar a conclusão de jobs `download_
 | start / stop / restart de instâncias | ✅ | ✅ | ✅ | ❌ |
 | Ver status de serviços e subsistemas (`/ops/services`) | ✅ | ✅ | ❌ | ❌ |
 | Reiniciar/parar `ToxicLoopZDaemon` (MFA) e controlar subsistemas | ✅ | ❌ | ❌ | ❌ |
-| Gerenciar mods, configs, backups | ✅ | ✅ | ❌ | ❌ |
+| Gerenciar mods (`PUT /v1/instances/{id}/mods`, depot update/repair), configs, backups, agendamento SteamCMD | ✅ | ✅ | ❌ | ❌ |
+| Troca de missão (`PUT /v1/instances/{id}/config/mission`, MFA) e Migração Omega (MFA) | ✅ | ✅ | ❌ | ❌ |
+| Políticas operacionais globais (`PUT /v1/service/config`) | ✅ | ❌ | ❌ | ❌ |
 | `backup restore`, *wipe*, *wipe-undo* (MFA) | ✅ | ✅ | ❌ | ❌ |
 | Criar/excluir instância (MFA na exclusão) | ✅ | ❌ | ❌ | ❌ |
 | Usuários, papéis, API keys, segredos | ✅ | ❌ | ❌ | ❌ |
@@ -392,8 +395,8 @@ ${ORD_DATA_DIR}/                             # Ex: C:\ToxicLoopZ ou /var/lib/tox
         │   │   ├── dayzOffline.chernarusplus/   # Template vanilla: o validate pode sobrescrever
         │   │   └── ord.chernarusplus/           # Missão da instância (clonada do template)
         │   │       └── storage_1/               # Persistência (storage_<instanceId>)
-        │   ├── @1559212036 -> <DATA_DIR>\depot\mods\1559212036\1732400000   (Junction, caminho ABSOLUTO)
-        │   └── @local_server_tweaks -> <DATA_DIR>\depot\mods\local_server_tweaks\sha256-3f9a...
+        │   ├── @CF -> <DATA_DIR>\depot\mods\1559212036\1732400000             (Junction, caminho ABSOLUTO)
+        │   └── @Server_Tweaks -> <DATA_DIR>\depot\mods\local_server_tweaks\sha256-3f9a...
         ├── profiles/                        # .RPT, .ADM, script_*.log e configs JSON de mods
         ├── battleye/                        # -BEpath: BEServer_x64.dll (sincronizado pelo DayZ) + BEServer_x64.cfg (gerado)
         ├── configs/
@@ -406,9 +409,10 @@ ${ORD_DATA_DIR}/                             # Ex: C:\ToxicLoopZ ou /var/lib/tox
 
 **Regras de links:**
 
-* **Windows:** NTFS Junctions (`CreateSymbolicLink` não é usado). Junctions **só aceitam alvo absoluto**, então mover `ORD_DATA_DIR` invalida todos os links. `ordd doctor` MUST detectar links quebrados e `ord instance relink <slug>` (ou `doctor --fix`) os recria a partir do banco.
+* **Windows:** NTFS Junctions (`CreateSymbolicLink` não é usado). Junctions **só aceitam alvo absoluto**, então mover `ORD_DATA_DIR` invalida todos os links. `ordd doctor` MUST detectar links quebrados e junctions legadas/órfãs apontando para `depot/mods`; `ord instance relink <slug>` ou `doctor --fix` os recria **apenas em instâncias paradas** (em instâncias rodando o `doctor` emite apenas `Warn`, preservando ADR-03). Pastas comuns e junctions manuais apontando para fora de `depot/mods` (`!IsManagedTarget`) são sempre preservadas.
 * **Linux [F4]:** symlinks absolutos.
-* O nome do link é sempre `@<workshop_id>`.
+* **Nome físico da junction (v3.5):** na pasta `server\` da instância, o nome da junction é `@<NomeDoMod>` sanitizado via `depot.ResolveLinkNames` (para leitura rápida no Windows Explorer): remove `@` iniciais, translitera acentos, substitui espaços e caracteres proibidos do Windows/CLI por `_` (compatível com `^@[A-Za-z0-9_.\-]+$`), limita a `64` caracteres, evita dispositivos reservados Windows (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) e resolve colisões case-insensitive (NTFS) de forma determinística aplicando o sufixo `_<workshop_id>` a todos os colidentes (fallback para `@<workshop_id>` se vazio).
+* **Referências internas preservadas:** banco `ord.db`, depósito físico (`depot/mods/<workshop_id>/<versão>`), API/CLI, `audit_logs`, `keys.Sync`, `content/catalog.go`, `updates` e snapshots/diffs em `settings` continuam **estritamente por `workshop_id`**.
 
 ### 4.2 Alocação Determinística de Portas
 
@@ -440,16 +444,16 @@ rcon_port  = game_port + ORD_PORT_RCON_OFFSET                      (padrão +8)
 
 **Fluxo de download (Steam):**
 
-1. O SteamCMD baixa para `depot/cache/` (`force_install_dir depot/cache`, `workshop_download_item 221100 <id> validate`).
+1. O SteamCMD baixa para `depot/cache/` (`force_install_dir depot/cache`, `workshop_download_item 221100 <id> validate`). Quando há múltiplos jobs `download_mod` elegíveis na fila, uma única sessão encadeia `+workshop_download_item 221100 <id> validate` por item via `RunWorkshopBatch` (§3.3). Em jobs de reparo (`repair = true`, via `POST /v1/mods/{mod}/repair`), o cache do item é limpo antes do `validate`, a republicação preserva versões usadas por instâncias ativas (ADR-03) e o relink pós-reparo roda apenas em instâncias paradas.
 2. Concluído o download, o daemon lê o `timeupdated` **efetivamente gravado** pelo SteamCMD em `depot/cache/steamapps/workshop/appworkshop_221100.acf`. **Esse valor é a versão.** Se já existir em `mod_versions`, é idempotente.
 3. O daemon **copia** o conteúdo para `depot/mods/<id>/<timeupdated>.tmp/`, calcula `content_hash` e tamanho, indexa os `.bikey` e faz `rename` atômico para `depot/mods/<id>/<timeupdated>/`. Hardlinks a partir do cache são **proibidos** (⚠ Spike S-5).
 4. Registra a linha em `mod_versions` com `status = 'ready'` e atualiza `mods.remote_updated_at = max(remote_updated_at, timeupdated * 1000)`.
 
 **Normalização de *case* (Linux) [F4]:** ao publicar no depot em host Linux, renomeia a árvore para minúsculas e falha (`case_collision`) se houver colisão.
 
-**Coleções, dependências e mods locais:** `ord mod add` expande coleções via `ISteamRemoteStorage/GetCollectionDetails` com confirmação; itens obrigatórios da página web geram apenas alerta. `ord mod import-local` copia para `depot/mods/local_<slug>/sha256-<hash>/`.
+**Coleções, dependências e mods locais:** `ord mod add` expande coleções via `ISteamRemoteStorage/GetCollectionDetails` com confirmação; itens obrigatórios da página web geram apenas alerta. `ord mod import-local` (ou `POST /v1/mods/local`) copia para `depot/mods/local_<slug>/sha256-<hash>/`.
 
-**Troca de versão e GC:** a junction `@<id>` só muda com a instância parada. Versões sem referência fora das `ORD_DEPOT_KEEP_VERSIONS` mais recentes viram `gc_pending` e são removidas por `ord depot gc` (ou rotina diária).
+**Troca de versão e GC:** a junction física `@<NomeDoMod>` em `server\` só muda com a instância parada (migrando automaticamente eventuais links legados `@<id>`). Versões sem referência fora das `ORD_DEPOT_KEEP_VERSIONS` mais recentes viram `gc_pending` e são removidas por `ord depot gc` (ou rotina diária).
 
 ### 4.4 Missão da Instância
 
@@ -468,8 +472,8 @@ rcon_port  = game_port + ORD_PORT_RCON_OFFSET                      (padrão +8)
 | **Flags auxiliares** | `configs/launch_params.txt` (`-par=`) | `-doLogs`, `-adminLog`, `-netLog`, `-freezeCheck` e demais itens de `extra_cli_flags_json` |
 
 * `extra_cli_flags_json` MUST rejeitar (exit `2`) qualquer flag estrutural, com `=` contendo caminho/porta, `-par` e `-mission` (`-mission=` entra em modo de teste e encerra o servidor em 10 s).
-* Validar limite de 32 767 caracteres do `CreateProcessW` (exit `6`). Working directory: `<root>\server`.
-* `mod reorder` atualiza `load_order` em **duas fases** na mesma transação (`-load_order`, depois `1..N`).
+* Validar limite de 32 767 caracteres do `CreateProcessW` (exit `6`). Working directory: `<root>\server`. No boot (`prepare.go`), `-mod=` e `-serverMod=` recebem os nomes físicos sanitizados `@<NomeDoMod>` resolvidos por `depot.ResolveLinkNames` (compatíveis com `^@[A-Za-z0-9_.\-]+$`).
+* `mod reorder` e `PUT /v1/instances/{id}/mods` atualizam `load_order` em **duas fases** na mesma transação (`-load_order`, depois `1..N`).
 
 ### 4.6 BattlEye
 
@@ -730,7 +734,7 @@ ord content status|validate|fix|diff|publish|discard|history|revert <slug> ...
 
 **Convenções:** todos os timestamps são `INTEGER` em **epoch milissegundos UTC**. Campos `*_enc` usam AES-256-GCM (`base64(nonce || ciphertext || tag)`).
 
-### 8.1 Esquema (`ord.db` — SQLite WAL, alinhado às migrações `00001`–`00004`)
+### 8.1 Esquema (`ord.db` — SQLite WAL, alinhado às migrações `00001`–`00006`)
 
 ```sql
 -- Pragmas aplicados POR CONEXÃO via DSN (§2.4):
@@ -745,6 +749,7 @@ CREATE TABLE instances (
                                               'updating','crashed','crash_loop','frozen')),
     desired_state           TEXT NOT NULL DEFAULT 'stopped'
                             CHECK (desired_state IN ('running','stopped')),
+    auto_restart            INTEGER NOT NULL DEFAULT 0 CHECK (auto_restart IN (0, 1)), -- migração 00005
     restart_paused          INTEGER NOT NULL DEFAULT 0,
     crash_count             INTEGER NOT NULL DEFAULT 0,
     config_pending_restart  INTEGER NOT NULL DEFAULT 0,
@@ -1051,6 +1056,16 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
 
 CREATE TRIGGER audit_logs_no_delete BEFORE DELETE ON audit_logs
 BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
+
+-- ============================================================
+-- Configurações dinâmicas globais do daemon (migração 00006)
+-- ============================================================
+CREATE TABLE daemon_settings (
+    key                     TEXT PRIMARY KEY,                     -- políticas operacionais dinâmicas (sem segredos)
+    value                   TEXT NOT NULL,
+    updated_by              TEXT NOT NULL,
+    updated_at              INTEGER NOT NULL
+);
 ```
 
 ### 8.2 Contrato JSON Canônico (API REST e Exportação)
@@ -1062,6 +1077,7 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
   "runtime": {
     "status": "running",
     "desired_state": "running",
+    "auto_restart": false,
     "restart_paused": false,
     "crash_count": 0,
     "config_pending_restart": false,
@@ -1146,6 +1162,11 @@ BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END;
 
 A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc`, `totp_secret_enc`, hashes de tokens ou qualquer segredo descriptografado.
 
+**Contratos complementares de Jobs e Aplicação Atômica de Mods (v3.5):**
+
+* **`api.Job` (`GET /v1/jobs`, `GET /v1/jobs/{id}`, `/api/events`):** inclui opcionalmente `workshop_id` (`string,omitempty`) e `repair` (`bool,omitempty`) extraídos exclusivamente de `payload_json` quando `job_type == "download_mod"` (sem vazar segredos — ADR-05).
+* **`PUT /v1/instances/{id}/mods` (`inst(RoleAdmin)`):** recebe `{ "mods": [{ "ref", "type", "enabled", "keys", "pinned_version" }] }`, resolve metadados Steam fora da transação SQLite, aplica adições/remoções/`enabled`/`load_order` (2 fases)/`pinned_version` + `MarkConfigPending` atomicamente em `Store.InTx`, enfileira downloads fora da transação e retorna `{ "added", "removed", "updated", "downloads": [{ "workshop_id", "job_id", "deduplicated" }], "config_pending_restart" }`, gravando auditoria `mod.apply` e revisão em `config_revisions`.
+
 ---
 
 ## 9. Regras e Invariantes para Agentes de IA (Implementation Guardrails)
@@ -1173,11 +1194,16 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 * [F3] Preservar formato nos arquivos XML (`xmlpatch`) e JSON (`jsonpatch`) editados e manter o teste de *round-trip* byte a byte.
 * [F3] Validar `rel_path` proibindo `..`, `\`, caminhos absolutos, drive (`C:`), ADS (`:`), dispositivos reservados (`CON`, `NUL`, ...), segmentos terminados em ponto/espaço e nomes 8.3; normalizar para minúsculas no Windows; recusar diretamente qualquer junction ou symlink dentro da missão (`content.Resolve`, sem depender de `filepath.EvalSymlinks` no Windows).
 * [F3.2] Processar `mapgrouppos.xml` em *streaming* no relatório de Saúde da Economia, sem manter DOM residente em RAM, preservando a meta `< 40 MB`.
+* [v3.5] Agrupar `download_mod` em lote respeitando estritamente prioridade e ordem contígua (sem atravessar `deploy`/`update_server`), relendo `GetJob` após `StartJob`, publicando itens íntegros imediatamente e executando fallback individual apenas em falhas não fatais; manter `captureOutput = false` em downloads.
+* [v3.5] Usar `@<NomeDoMod>` (sanitizado via `depot.ResolveLinkNames`, espaços → `_`) apenas para junctions físicas em `server\` e `-mod=`/`-serverMod=` no boot, mantendo todas as referências internas por `workshop_id` e migrando links legados `@<ID>` apenas em instâncias paradas.
+* [v3.5] Em `PUT /v1/instances/{id}/mods`, resolver metadados na Steam Web API e enfileirar downloads **fora** de `Store.InTx`, preservando o rascunho na UI em caso de erro ADR-08.
 
 ### MUST NOT
 
 * Nunca encerrar à força (`TerminateProcess`/`SIGKILL`) uma instância saudável cujo RCon esteja disponível antes de esgotar o timeout gracioso.
 * Nunca alterar arquivos dentro de `depot/mods/<id>/<versão>/` depois de publicados, nem criar hardlinks entre `depot/cache/` e `depot/mods/`.
+* Nunca executar fallback individual de lote SteamCMD após erro fatal de sessão/espaço (`FailSteamGuard`, `FailAuthRequired`, `FailLogin`, `FailNoSubscribe`, `FailDiskSpace`) nem migrar junctions `@<ID>` → `@<NomeDoMod>` em instância ativa.
+* Nunca usar seletor de diretórios do sistema de arquivos do host na interface web para mods locais.
 * Nunca usar a pasta de missão vanilla como missão ativa de uma instância.
 * Nunca gravar parâmetros estruturais ou `-mission=` no arquivo `-par=`.
 * Nunca remover `dayz.bikey`, nunca incluir `servermod` em `-mod=`, nunca gravar `RConIP 0.0.0.0`, nunca guardar senhas em `config_revisions`, nunca aceitar `ORD_MASTER_KEY` em produção.
@@ -1207,6 +1233,10 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 | **T-48** | [F3.2] Extrair 5 itens com o **Type Splitter** para `custom/weapons_types.xml` | Cria arquivo e registra em `cfgeconomycore.xml` dentro do rascunho; disco intacto até publicação. |
 | **T-49** | [F3.2] Validador encontra item com `crafted="1"` e `nominal="5"` e evento referenciando grupo inexistente em `cfgeventgroups.xml` | Reporta aviso/erro correspondente sem falsos positivos em `ZmbM*`/`Animal*`. |
 | **T-50** | [F3.2] Tentar abrir `db/types.xml` no editor bruto de **Configs da Missão** | Bloqueado com redirecionamento para o editor estruturado de Loot; `cfgEffectArea.json` abre normalmente com validação JSON no rascunho. |
+| **T-51** | [v3.5] Enfileirar múltiplos `download_mod` com prioridades distintas e um `deploy` no meio, simulando falha transitória em 1 item | Agrupa contíguos por prioridade/tipo sem atravessar `deploy`; 1 invocação em lote publica os íntegros e faz fallback individual apenas do item falho; `FailSteamGuard` aborta sem fallback. |
+| **T-52** | [v3.5] Sanitizar nomes com acentos/espaços/reservados/colisão e rodar `doctor --fix` sobre junction legada `@<ID>` | Gera `@<NomeDoMod>` com `_<workshop_id>` em colisão; instancia parada migra `@<ID>` → `@<NomeDoMod>` preservando links externos; instância rodando emite apenas `Warn` sem tocar no processo ativo. |
+| **T-53** | [v3.5] `PUT /v1/instances/{id}/mods` + `GET /v1/jobs` (`Moderator` vs `Admin`) | `403` para Moderator, `400` em duplicata, `200` atômico para Admin com `enabled`, downloads e `audit.Verify` íntegro; `GET /v1/jobs` expõe `workshop_id`/`repair` em `download_mod` sem segredos. |
+| **T-54** | [v3.5] UI `Depot.tsx`, `Queue.tsx` e `InstanceDetail.tsx` (status dinâmico, Aplicar/Descartar, auto-slug, Workshop links) | `Depot` exibe `Atualizando…`/`Reparando…` e limpa ao concluir; `InstanceDetail` acumula rascunho com **Aplicar**/**Descartar**, bloqueia **Recriar Links** com pendências, deriva `local_<slug>` sem campo manual e exibe link Steam Workshop apenas para `source !== "local"`. |
 
 ---
 
@@ -1259,7 +1289,7 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 
 ### 12.3–12.8 Implementação Base da F2 (Fatias 1–5)
 
-* **Rotas:** `/ops/overview`, `/ops/instances/:slug`, `/ops/services`, `/ops/mods`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/definitions`, `/content/:slug/economy-core`, `/content/:slug/health`, `/content/:slug/territories`, `/content/:slug/configs`, ..., `/content/:slug/publish`.
+* **Rotas:** `/ops/overview`, `/ops/instances/:slug`, `/ops/services`, `/ops/depot`, `/ops/queue`, `/ops/backups`, `/ops/rcon/:slug`, `/ops/audit`, `/ops/settings`, `/content/:slug/types`, `/content/:slug/definitions`, `/content/:slug/economy-core`, `/content/:slug/health`, `/content/:slug/territories`, `/content/:slug/configs`, ..., `/content/:slug/publish`.
 * **Build e CSP:** `web/dist/` embarcado via `go:embed`; CSP `default-src 'self'` (`style-src 'unsafe-inline'`, `img-src 'self' data: blob:`, `frame-ancestors 'none'`); fontes empacotadas sem CDN.
 * **Eventos (`GET /api/events`):** autenticação na primeira mensagem (`5s`), origin check, expiração junto ao JWT; atualiza cache do TanStack Query.
 * **Telemetria, Alertas Discord e CLI Remota:** coleta CPU/RAM a cada 5 s, `mem_restart_mb`, webhook Discord com âncora diária da auditoria, `ord --api-url https://...` via `ORD_CLI_API_KEY`.
@@ -1277,6 +1307,16 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
   * Hook `web/src/hooks/useClockSecond.ts` (`useSyncExternalStore`) consumido **apenas** por `<RestartCountdown />` e `<DaemonUptime />` (com `tabular-nums`).
   * `App`, `Sidebar`, `AreaSwitcher` e `BrandLogo` declarados no nível de módulo, sem `setInterval`, protegidos por `React.memo` e `useCallback`.
   * Conexão WebSocket e estado de linhas encapsulados exclusivamente dentro de `<ServerConsole />`.
+
+### 12.10 Extensões v3.5 (CR-003, CR-004, CR-005 e Lote SteamCMD / Mods)
+
+* **Troca de missão (`mpmissions`, CR-003) e `auto_restart`:** operação isolada (`PUT /v1/instances/{id}/config/mission`, MFA) com inspeção de integridade (`init.c`, `cfgeconomycore.xml`, `db/types.xml`, `storage_*`) e alternância de `auto_restart` por instância (`00005_instance_auto_restart.sql`).
+* **Sessão não persistente (CR-004):** cookie `ord_refresh` estritamente de sessão, token de acesso somente em memória com `authEpoch` e revogação no boot do `ordd`.
+* **Políticas operacionais dinâmicas e Console SteamCMD ao vivo (CR-005):** tabela `daemon_settings` (`00006_daemon_settings.sql`) editável em `/ops/services` sem reescrever `ord.toml`; streaming sanitizado do SteamCMD (`StreamBroker`) e agendamento dinâmico em `/ops/queue`; migração guiada do Omega Manager (`preview` + `import` com MFA).
+* **Mods, Depósito e Fila (v3.5):**
+  * `/ops/depot`: status dinâmico **`Atualizando…`** / **`Reparando…`** com percentual sincronizado via `/v1/jobs` + `/api/events`, limpeza automática ao concluir, respeito à promoção para reparo e link externo seguro para o Steam Workshop (`source !== "local"`).
+  * `/ops/queue`: rótulo **`reparar mod`** para jobs `download_mod` com `repair = true` e exibição de `@<workshop_id>` no alvo.
+  * `/ops/instances/:slug` (aba **Mods**): rascunho local com barra de **Aplicar** (`PUT /v1/instances/{id}/mods`) e **Descartar**, toggle `enabled`, bloqueio de **Recriar Links** com pendências, aviso explícito de restart pendente sem interromper `DayZServer_x64.exe`, derivação automática de `slug` local (`deriveLocalSlug`, sem campo manual nem seletor de diretórios do host) e link externo do Steam Workshop apenas para mods não locais.
 
 ---
 
@@ -1358,6 +1398,15 @@ A API **nunca** retorna `rcon_password_enc`, `password_enc`, `admin_password_enc
 ---
 
 ## Apêndice A — Histórico de Revisões
+
+### v3.5
+
+| Área | Mudança | Motivo |
+| :--- | :--- | :--- |
+| Lote SteamCMD (§3.3, §4.3, §9, §10) | Agrupamento contíguo de `download_mod` em uma única autenticação/invocação (`RegisterBatch`, `RunWorkshopBatch`, `DownloadBatch`), re-leitura pós-claim para promoção de `repair`, conclusão imediata por item íntegro e fallback individual apenas em falhas não fatais. | Reduzir logins repetidos do SteamCMD e acelerar atualizações em massa mantendo orçamento `< 40 MB` e ADR-03/ADR-05. |
+| Junctions físicas `@<NomeDoMod>` (§4.1, §4.3, §4.5, §9, §10) | Junctions NTFS em `server\` e `-mod=`/`-serverMod=` no boot passam a usar `@<NomeDoMod>` sanitizado (Opção A: espaços → `_`, colisão determinística `_<workshop_id>`) com migração segura em instâncias paradas e detecção de órfãs no `doctor`. Todas as referências internas permanecem por `workshop_id`. | Facilitar leitura rápida das pastas de mods no Windows Explorer sem alterar referências internas. |
+| API & UI de Mods (§3.5, §8.2, §10, §12.3, §12.10) | Enriquecimento de `api.Job` (`workshop_id`, `repair`), novo endpoint atômico `PUT /v1/instances/{id}/mods` (`inst(RoleAdmin)` + auditoria `mod.apply`), status dinâmico + limpeza ao concluir em `Depot.tsx`, `reparar mod` em `Queue.tsx`, rascunho **Aplicar**/**Descartar** + `enabled` + auto-slug local em `InstanceDetail.tsx` e links externos do Steam Workshop. | Eliminar mutações fragmentadas na aba Mods, refletir o estado real da fila e melhorar a usabilidade operacional. |
+| Alinhamento CR-003 / CR-004 / CR-005 (§3.4, §3.5, §8.1, §8.2, §12.3, §12.10) | Incorporadas migrações `00005` (`auto_restart`) e `00006` (`daemon_settings`), sessão não persistente (CR-004), troca de missão com MFA (CR-003), rota `/ops/depot`, políticas operacionais dinâmicas e migração Omega (CR-005). | Manter a `SPEC.md` 100% sincronizada com o código em produção. |
 
 ### v3.4
 
