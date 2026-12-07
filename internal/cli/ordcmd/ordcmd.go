@@ -294,21 +294,26 @@ func relinkCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ch, err := cl.Relink(cmd.Context(), args[0])
+			res, err := cl.Relink(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
-			return g.emit(ch, func(w io.Writer) {
-				if len(ch) == 0 {
+			return g.emit(res, func(w io.Writer) {
+				if len(res.Changes) == 0 && len(res.Pending) == 0 {
 					fmt.Fprintln(w, "nenhum mod habilitado")
 					return
 				}
-				tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-				fmt.Fprintln(tw, "ACAO\tLINK\tALVO")
-				for _, c := range ch {
-					fmt.Fprintf(tw, "%s\t%s\t%s\n", c.Action, c.Link, c.Target)
+				if len(res.Changes) > 0 {
+					tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+					fmt.Fprintln(tw, "ACAO\tLINK\tALVO")
+					for _, c := range res.Changes {
+						fmt.Fprintf(tw, "%s\t%s\t%s\n", c.Action, c.Link, c.Target)
+					}
+					_ = tw.Flush()
 				}
-				_ = tw.Flush()
+				for _, p := range res.Pending {
+					fmt.Fprintf(w, "pendente\t@%s\t%s\n", p.WorkshopID, p.Reason)
+				}
 			})
 		},
 	}

@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "../auth";
 import { DialogsProvider } from "../components/Dialogs";
 import { Instances } from "./Instances";
-import type { OmegaPreview, RoleName } from "../api";
+import type { Instance, OmegaPreview, RoleName } from "../api";
 
 function jsonResp(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
@@ -73,6 +73,8 @@ function makePreview(overrides: Partial<OmegaPreview> = {}): OmegaPreview {
 
 interface RenderOpts {
   globalRole?: RoleName;
+  instances?: Instance[];
+  onRelink?: (id: string) => Promise<Response>;
   onPreview?: (body: unknown) => Promise<Response>;
   onImport?: (body: unknown, otp?: string) => Promise<Response>;
 }
@@ -93,7 +95,17 @@ function renderInstances(opts: RenderOpts = {}) {
       });
     }
     if (url.endsWith("/v1/instances") && (!init?.method || init.method === "GET")) {
-      return jsonResp([]);
+      return jsonResp(opts.instances ?? []);
+    }
+    const relinkMatch = url.match(/\/v1\/instances\/([^/]+)\/relink$/);
+    if (relinkMatch && init?.method === "POST") {
+      return opts.onRelink
+        ? opts.onRelink(relinkMatch[1])
+        : jsonResp({
+            changes: [{ link: "C:\\x\\server\\@1", action: "created", target: "C:\\depot\\mods\\1\\10" }],
+            pending: [{ workshop_id: "2", reason: "not_downloaded" }],
+            summary: { created: 1, retargeted: 0, removed: 0, kept: 0, pending: 1 },
+          });
     }
     if (url.endsWith("/v1/instances/migrate/omega/preview") && init?.method === "POST") {
       const body = init.body ? JSON.parse(String(init.body)) : {};
@@ -261,5 +273,66 @@ describe("Instances — Migrar do Omega Manager", () => {
       expect(err503.getAttribute("data-error-kind")).toBe("network");
       expect(err503.textContent).toMatch(/Serviço indisponível/);
     });
+  });
+
+  it("expoe Recriar Links apenas para admin+, desabilita quando rodando e exibe resumo quando parada", async () => {
+    const user = userEvent.setup();
+    const makeRowInst = (id: string, name: string, status: string): Instance => ({
+      id,
+      name,
+      runtime: {
+        status,
+        desired_state: status,
+        auto_restart: false,
+        restart_paused: false,
+        crash_count: 0,
+        config_pending_restart: false,
+        last_boot_failure: null,
+        pid: status === "running" ? 100 : null,
+        pid_started_at: null,
+        last_ready_ms: null,
+        server_branch: "stable",
+        server_build_id: "1",
+        live: null,
+        next_restart_at: null,
+      },
+      network: { port_slot: 0, game_port: 2302, query_port: 27016, rcon_port: 2310, rcon_bind_ip: "127.0.0.1" },
+      server_cfg: { hostname: name, has_password: false, max_players: 60 },
+      resources: { cpu_count: 4, limit_fps: 60 },
+      mods: [],
+    });
+
+    // Moderator nao ve o botao de Recriar Links
+    renderInstances({ globalRole: "moderator", instances: [makeRowInst("srv_stop", "Srv Parado", "stopped")] });
+    expect(await screen.findByText("Srv Parado")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Recriar Links/ })).toBeNull();
+    cleanup();
+
+    // Admin ve desabilitado quando rodando e ativo quando parada
+    const relinkCalls: string[] = [];
+    renderInstances({
+      globalRole: "admin",
+      instances: [makeRowInst("srv_run", "Srv Rodando", "running"), makeRowInst("srv_stop", "Srv Parado", "stopped")],
+      onRelink: async (id) => {
+        relinkCalls.push(id);
+        return jsonResp({
+          changes: [{ link: "C:\\x\\server\\@1", action: "created", target: "C:\\depot\\mods\\1\\10" }],
+          pending: [{ workshop_id: "2", reason: "not_downloaded" }],
+          summary: { created: 1, retargeted: 0, removed: 0, kept: 0, pending: 1 },
+        });
+      },
+    });
+
+    const btnRun = (await screen.findByRole("button", { name: "Recriar Links Srv Rodando" })) as HTMLButtonElement;
+    expect(btnRun.disabled).toBe(true);
+
+    const btnStop = screen.getByRole("button", { name: "Recriar Links Srv Parado" }) as HTMLButtonElement;
+    expect(btnStop.disabled).toBe(false);
+    await user.click(btnStop);
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/1 criado\(s\)/);
+    expect(status.textContent).toMatch(/1 pendente\(s\) no depósito/);
+    expect(relinkCalls).toEqual(["srv_stop"]);
   });
 });

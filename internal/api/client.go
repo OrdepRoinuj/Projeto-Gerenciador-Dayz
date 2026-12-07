@@ -173,8 +173,8 @@ func (c *Client) Stop(ctx context.Context, id string, force bool) (Instance, err
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", StopRequest{Force: force}, &out)
 }
 
-func (c *Client) Relink(ctx context.Context, id string) ([]LinkChange, error) {
-	var out []LinkChange
+func (c *Client) Relink(ctx context.Context, id string) (RelinkResult, error) {
+	var out RelinkResult
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/relink", nil, &out)
 }
 

@@ -428,4 +428,84 @@ describe("InstanceDetail — Senha de entrada e Auto restart", () => {
     const alert500 = await screen.findByRole("alert");
     expect(alert500.textContent).toContain("Erro do servidor (500)");
   });
+
+  it("expoe Recriar Links no cabecalho e aba Mods, bloqueia quando rodando e mostra resumo + pendentes quando parada", async () => {
+    const user = userEvent.setup();
+    const renderMods = (status: string, role: RoleName = "admin", onRelink?: () => Promise<Response>) => {
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+        if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+        if (url.includes("/api/auth/me")) {
+          return jsonResp({
+            kind: "user",
+            id: `u-${role}`,
+            name: role,
+            has_totp: true,
+            global_role: "none",
+            max_role: role,
+            instance_roles: { chernarus_1: role },
+          });
+        }
+        if (url.endsWith("/v1/instances/chernarus_1")) {
+          const inst = makeInstance(false);
+          inst.runtime.status = status;
+          inst.runtime.desired_state = status;
+          return jsonResp(inst);
+        }
+        if (url.endsWith("/v1/instances/chernarus_1/relink") && init?.method === "POST") {
+          return onRelink
+            ? onRelink()
+            : jsonResp({
+                changes: [
+                  { link: "C:\\x\\server\\@100", action: "created", target: "C:\\depot\\mods\\100\\1" },
+                  { link: "C:\\x\\server\\@200", action: "retargeted", target: "C:\\depot\\mods\\200\\2" },
+                ],
+                pending: [{ workshop_id: "300", reason: "not_downloaded" }],
+                summary: { created: 1, retargeted: 1, removed: 0, kept: 0, pending: 1 },
+              });
+        }
+        return jsonResp({ message: `unhandled ${url}` }, 404);
+      });
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/ops/instances/chernarus_1?tab=mods"]}>
+            <AuthProvider>
+              <DialogsProvider>
+                <Routes>
+                  <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+                </Routes>
+              </DialogsProvider>
+            </AuthProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    };
+
+    // Instancia rodando: botoes visiveis para admin mas desabilitados
+    renderMods("running", "admin");
+    const runningBtns = (await screen.findAllByRole("button", { name: "Recriar Links" })) as HTMLButtonElement[];
+    expect(runningBtns).toHaveLength(2);
+    expect(runningBtns.every((b) => b.disabled)).toBe(true);
+    cleanup();
+
+    // Instancia parada: aciona relink na aba Mods e mostra resumo + pendentes
+    renderMods("stopped", "admin");
+    const stoppedBtns = (await screen.findAllByRole("button", { name: "Recriar Links" })) as HTMLButtonElement[];
+    expect(stoppedBtns.every((b) => !b.disabled)).toBe(true);
+    await user.click(stoppedBtns[1]);
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/1 criado\(s\)/);
+    expect(status.textContent).toMatch(/1 reconstruído\(s\)/);
+    expect(status.textContent).toMatch(/1 pendente\(s\) no depósito/);
+    expect(status.textContent).toMatch(/@300/);
+    cleanup();
+
+    // Erro 412 / 403 tratados conforme ADR-08
+    renderMods("stopped", "admin", () => jsonResp({ error: "permissao insuficiente", exit_code: 5 }, 403));
+    const btns403 = await screen.findAllByRole("button", { name: "Recriar Links" });
+    await user.click(btns403[0]);
+    const alert403 = await screen.findByRole("alert");
+    expect(alert403.textContent).toContain("Acesso negado (403)");
+  });
 });

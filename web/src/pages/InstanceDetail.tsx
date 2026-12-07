@@ -5,9 +5,11 @@ import {
   api,
   ApiError,
   getInstanceMissions,
+  relinkInstance,
   setInstanceMission,
   type Instance,
   type ModFull,
+  type RelinkResult,
   type Revision,
   type RoleName,
   type SetInstanceMissionResponse,
@@ -36,10 +38,28 @@ function errText(e: unknown): string | null {
     if (e.status === 0 && e.message === "cancelado") return null;
     if (e.status === 401) return `Não autenticado (401): ${e.message || "sessão expirada; faça login novamente"}`;
     if (e.status === 403) return `Acesso negado (403): ${e.message || "permissão insuficiente para esta ação"}`;
+    if (e.status === 409 || e.status === 412) return `Conflito (${e.status}): ${e.message || "instância indisponível para esta operação"}`;
     if (e.status >= 500) return `Erro do servidor (${e.status}): ${e.message || "falha interna"}`;
     return e.message;
   }
   return "Falha de rede ao comunicar com o servidor.";
+}
+
+function formatRelinkResult(res: RelinkResult): string {
+  const s = res.summary;
+  const parts: string[] = [];
+  if (s.created > 0) parts.push(`${s.created} criado(s)`);
+  if (s.retargeted > 0) parts.push(`${s.retargeted} reconstruído(s)`);
+  if (s.removed > 0) parts.push(`${s.removed} removido(s)`);
+  if (s.kept > 0) parts.push(`${s.kept} mantido(s)`);
+  if (s.pending > 0) parts.push(`${s.pending} pendente(s) no depósito`);
+  return parts.length > 0 ? `Links atualizados: ${parts.join(", ")}.` : "Nenhum mod habilitado para vincular.";
+}
+
+function pendingReasonLabel(reason: string): string {
+  if (reason === "not_downloaded") return "aguardando download no depósito";
+  if (reason === "missing_in_depot") return "versão ausente no depósito";
+  return reason;
 }
 
 export function InstanceDetail() {
@@ -91,10 +111,26 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [delErr, setDelErr] = useState<string | null>(null);
+  const [relinkRes, setRelinkRes] = useState<RelinkResult | null>(null);
+  const [relinkErr, setRelinkErr] = useState<string | null>(null);
   const rt = inst.runtime;
   const tone = statusTone(rt.status);
   const stopped = ["stopped", "crashed", "crash_loop"].includes(rt.status);
   const canOperate = atLeast(role, "moderator");
+  const canAdmin = atLeast(role, "admin");
+  const relink = useMutation({
+    mutationFn: () => relinkInstance(inst.id),
+    onSuccess: (res) => {
+      setRelinkErr(null);
+      setRelinkRes(res);
+      void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+    },
+    onError: (e) => {
+      setRelinkRes(null);
+      setRelinkErr(errText(e));
+    },
+  });
 
   const remove = async () => {
     const typed = await confirm({
@@ -145,7 +181,18 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
             </button>
           </>
         )}
-        {atLeast(role, "admin") && stopped && (
+        {canAdmin && (
+          <button
+            type="button"
+            className="btn"
+            disabled={!stopped || relink.isPending}
+            title={stopped ? "Recria as junctions NTFS dos mods habilitados" : "Pare a instância para recriar os links de mods"}
+            onClick={() => relink.mutate()}
+          >
+            {relink.isPending ? "Recriando…" : "Recriar Links"}
+          </button>
+        )}
+        {canAdmin && stopped && (
           <button type="button" className="btn" disabled={act.pending} onClick={() => void act.run("deploy")}>
             Reimplantar
           </button>
@@ -156,9 +203,14 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
           </button>
         )}
       </div>
-      {(act.error || delErr) && (
+      {relinkRes && (
+        <p className="ok small full" role="status">
+          {formatRelinkResult(relinkRes)}
+        </p>
+      )}
+      {(act.error || delErr || relinkErr) && (
         <p className="form-error full" role="alert">
-          {act.error ?? delErr}
+          {act.error ?? delErr ?? relinkErr}
         </p>
       )}
     </header>
@@ -229,12 +281,27 @@ function Fact({ k, v, mono }: { k: string; v: ReactNode; mono?: boolean }) {
 function ModsTab({ inst, canEdit }: { inst: Instance; canEdit: boolean }) {
   const qc = useQueryClient();
   const mods = inst.mods as ModFull[];
+  const stopped = ["stopped", "crashed", "crash_loop"].includes(inst.runtime.status);
   const [ref, setRef] = useState("");
   const [kind, setKind] = useState<"mod" | "servermod">("mod");
+  const [relinkRes, setRelinkRes] = useState<RelinkResult | null>(null);
+  const [relinkErr, setRelinkErr] = useState<string | null>(null);
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
     void qc.invalidateQueries({ queryKey: ["instances"] });
   };
+  const relink = useMutation({
+    mutationFn: () => relinkInstance(inst.id),
+    onSuccess: (res) => {
+      setRelinkErr(null);
+      setRelinkRes(res);
+      refresh();
+    },
+    onError: (e) => {
+      setRelinkRes(null);
+      setRelinkErr(errText(e));
+    },
+  });
   const add = useMutation({
     mutationFn: () => api<{ workshop_id: string; job_id?: string }>(`/v1/instances/${inst.id}/mods`, { method: "POST", body: { ref, type: kind } }),
     onSuccess: () => {
@@ -261,6 +328,48 @@ function ModsTab({ inst, canEdit }: { inst: Instance; canEdit: boolean }) {
 
   return (
     <div className="stack">
+      {canEdit && (
+        <div className="card">
+          <div className="row" style={{ alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <div>
+              <h2>Junctions de mods</h2>
+              <p className="muted small">
+                {stopped
+                  ? "Reconstrói os links NTFS (@<id>) em server/ a partir do depósito. Mods pendentes são listados sem interromper os demais."
+                  : "Instância em execução: pare o servidor para recriar links sem interferir no DayZServer_x64.exe."}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              disabled={!stopped || relink.isPending}
+              title={stopped ? "Recria as junctions NTFS dos mods habilitados" : "Pare a instância para recriar os links de mods"}
+              onClick={() => relink.mutate()}
+            >
+              {relink.isPending ? "Recriando…" : "Recriar Links"}
+            </button>
+          </div>
+          {relinkRes && (
+            <div role="status" style={{ marginTop: 10 }}>
+              <p className="ok small">{formatRelinkResult(relinkRes)}</p>
+              {relinkRes.pending.length > 0 && (
+                <ul className="muted small" style={{ marginTop: 6, paddingLeft: 18 }}>
+                  {relinkRes.pending.map((p) => (
+                    <li key={p.workshop_id} className="mono">
+                      @{p.workshop_id}: {pendingReasonLabel(p.reason)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {relinkErr && (
+            <p className="form-error" role="alert" style={{ marginTop: 10 }}>
+              {relinkErr}
+            </p>
+          )}
+        </div>
+      )}
       {(["mod", "servermod"] as const).map((type) => {
         const group = mods.filter((m) => m.type === type);
         return (

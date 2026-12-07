@@ -6,9 +6,11 @@ import {
   ApiError,
   importOmegaMigration,
   previewOmegaMigration,
+  relinkInstance,
   type Instance,
   type OmegaMod,
   type OmegaPreview,
+  type RelinkResult,
 } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
@@ -66,7 +68,12 @@ export function Instances() {
           </thead>
           <tbody>
             {list.map((i) => (
-              <Row key={i.id} inst={i} canOperate={atLeast(roleFor(me, i.id), "moderator")} />
+              <Row
+                key={i.id}
+                inst={i}
+                canOperate={atLeast(roleFor(me, i.id), "moderator")}
+                canAdmin={atLeast(roleFor(me, i.id), "admin")}
+              />
             ))}
             {q.isSuccess && list.length === 0 && (
               <tr>
@@ -84,10 +91,38 @@ export function Instances() {
   );
 }
 
-function Row({ inst, canOperate }: { inst: Instance; canOperate: boolean }) {
+function formatRelinkSummary(res: RelinkResult): string {
+  const s = res.summary;
+  const parts: string[] = [];
+  if (s.created > 0) parts.push(`${s.created} criado(s)`);
+  if (s.retargeted > 0) parts.push(`${s.retargeted} reconstruído(s)`);
+  if (s.removed > 0) parts.push(`${s.removed} removido(s)`);
+  if (s.kept > 0) parts.push(`${s.kept} mantido(s)`);
+  if (s.pending > 0) parts.push(`${s.pending} pendente(s) no depósito`);
+  return parts.length > 0 ? `Links: ${parts.join(", ")}.` : "Nenhum mod habilitado para vincular.";
+}
+
+function Row({ inst, canOperate, canAdmin }: { inst: Instance; canOperate: boolean; canAdmin: boolean }) {
+  const qc = useQueryClient();
   const act = useLifecycle(inst);
   const rt = inst.runtime;
   const tone = statusTone(rt.status);
+  const stopped = ["stopped", "crashed", "crash_loop"].includes(rt.status);
+  const [relinkNote, setRelinkNote] = useState<string | null>(null);
+  const [relinkErr, setRelinkErr] = useState<UiError | null>(null);
+  const relink = useMutation({
+    mutationFn: () => relinkInstance(inst.id),
+    onSuccess: (res) => {
+      setRelinkErr(null);
+      setRelinkNote(formatRelinkSummary(res));
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+      void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
+    },
+    onError: (err) => {
+      setRelinkNote(null);
+      setRelinkErr(classifyError(err));
+    },
+  });
   return (
     <tr>
       <td>
@@ -113,12 +148,34 @@ function Row({ inst, canOperate }: { inst: Instance; canOperate: boolean }) {
             <Icon name="restart" />
           </button>
         )}
-        {canOperate && ["stopped", "crashed", "crash_loop"].includes(rt.status) && (
+        {canOperate && stopped && (
           <button type="button" className="btn icon" title="Iniciar" aria-label={`Iniciar ${inst.name}`} disabled={act.pending} onClick={() => void act.run("start")}>
             <Icon name="play" />
           </button>
         )}
+        {canAdmin && (
+          <button
+            type="button"
+            className="btn icon"
+            title={stopped ? "Recriar Links de mods" : "Pare a instância para recriar as junctions de mods"}
+            aria-label={`Recriar Links ${inst.name}`}
+            disabled={!stopped || relink.isPending}
+            onClick={() => relink.mutate()}
+          >
+            <Icon name="link" />
+          </button>
+        )}
         {act.error && <span className="bad small">{act.error}</span>}
+        {relinkNote && (
+          <span className="ok small" role="status">
+            {relinkNote}
+          </span>
+        )}
+        {relinkErr && (
+          <span className="bad small" role="alert" data-error-kind={relinkErr.kind}>
+            {relinkErr.message}
+          </span>
+        )}
       </td>
     </tr>
   );
@@ -232,7 +289,7 @@ function classifyError(err: unknown): UiError {
     if (err.status === 401 || err.status === 403) {
       return { kind: "auth", message: `Acesso restrito: ${err.message}` };
     }
-    if (err.status === 409) {
+    if (err.status === 409 || err.status === 412) {
       return { kind: "conflict", message: `Conflito: ${err.message}` };
     }
     if (err.status === 0 || err.status >= 500) {

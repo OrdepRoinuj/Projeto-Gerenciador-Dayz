@@ -1186,6 +1186,36 @@ export interface OmegaImported {
   warnings: string[];
 }
 
+export interface LinkChange {
+  link: string;
+  action: "created" | "retargeted" | "removed" | "kept" | string;
+  target: string;
+}
+
+export interface PendingLink {
+  workshop_id: string;
+  version?: string;
+  reason: "not_downloaded" | "missing_in_depot" | string;
+}
+
+export interface RelinkSummary {
+  created: number;
+  retargeted: number;
+  removed: number;
+  kept: number;
+  pending: number;
+}
+
+export interface RelinkResult {
+  changes: LinkChange[];
+  pending: PendingLink[];
+  summary: RelinkSummary;
+}
+
+export function relinkInstance(id: string): Promise<RelinkResult> {
+  return api<RelinkResult>(`/v1/instances/${encodeURIComponent(id)}/relink`, { method: "POST" });
+}
+
 export function previewOmegaMigration(req: OmegaPreviewRequest): Promise<OmegaPreview> {
   return api<OmegaPreview>("/v1/instances/migrate/omega/preview", { method: "POST", body: req });
 }

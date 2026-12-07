@@ -111,4 +111,50 @@ func TestRelinkErrors(t *testing.T) {
 	_, err = depot.Relink(server, depotDir, []depot.ModLink{{WorkshopID: "1", ActiveVersion: "10"}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pasta comum")
+
+	// path traversal e segmentos invalidos
+	for _, bad := range []depot.ModLink{
+		{WorkshopID: "..", ActiveVersion: "10"},
+		{WorkshopID: "a..b", ActiveVersion: "10"},
+		{WorkshopID: "1", ActiveVersion: ".."},
+		{WorkshopID: "1/2", ActiveVersion: "10"},
+		{WorkshopID: "1\x00", ActiveVersion: "10"},
+	} {
+		_, err = depot.RelinkPartial(server, depotDir, []depot.ModLink{bad})
+		require.Error(t, err, "deve recusar %+v", bad)
+	}
+}
+
+func TestRelinkPartialWithPendingAndEscape(t *testing.T) {
+	dir := t.TempDir()
+	depotDir := filepath.Join(dir, "depot")
+	server := filepath.Join(dir, "server")
+	require.NoError(t, os.MkdirAll(server, 0o750))
+	mkVersion(t, depotDir, "100", "1")
+	mkVersion(t, depotDir, "200", "2")
+
+	// Cria um link antigo para um mod que sera removido
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@200"), depot.VersionDir(depotDir, "200", "2")))
+
+	res, err := depot.RelinkPartial(server, depotDir, []depot.ModLink{
+		{WorkshopID: "100", ActiveVersion: "1"},
+		{WorkshopID: "300", ActiveVersion: ""},       // nao baixado
+		{WorkshopID: "400", ActiveVersion: "999999"}, // ausente no deposito
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"@100": "created", "@200": "removed"}, actions(res.Changes))
+	assert.Equal(t, depot.RelinkSummary{Created: 1, Removed: 1, Pending: 2}, res.Summary)
+	require.Len(t, res.Pending, 2)
+	assert.Equal(t, depot.PendingMod{WorkshopID: "300", Reason: "not_downloaded"}, res.Pending[0])
+	assert.Equal(t, depot.PendingMod{WorkshopID: "400", Version: "999999", Reason: "missing_in_depot"}, res.Pending[1])
+
+	// Junction dentro do deposito apontando para fora deve ser rejeitada
+	outside := filepath.Join(dir, "outside")
+	require.NoError(t, os.MkdirAll(outside, 0o750))
+	escapedDir := depot.VersionDir(depotDir, "500", "1")
+	require.NoError(t, os.MkdirAll(filepath.Dir(escapedDir), 0o750))
+	require.NoError(t, depot.CreateJunction(escapedDir, outside))
+	_, err = depot.RelinkPartial(server, depotDir, []depot.ModLink{{WorkshopID: "500", ActiveVersion: "1"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "escapa do deposito")
 }
