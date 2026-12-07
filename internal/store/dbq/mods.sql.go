@@ -220,20 +220,24 @@ func (q *Queries) LatestReadyVersion(ctx context.Context, workshopID string) (st
 }
 
 const listAllModVersions = `-- name: ListAllModVersions :many
-SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at, m.name, m.source
+SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at,
+       m.name, m.source, m.remote_updated_at, m.remote_status, m.last_checked_at
 FROM mod_versions mv JOIN mods m ON m.workshop_id = mv.workshop_id
 ORDER BY mv.workshop_id, mv.installed_at DESC, mv.version DESC
 `
 
 type ListAllModVersionsRow struct {
-	WorkshopID  string
-	Version     string
-	Path        string
-	SizeBytes   int64
-	Status      string
-	InstalledAt int64
-	Name        string
-	Source      string
+	WorkshopID      string
+	Version         string
+	Path            string
+	SizeBytes       int64
+	Status          string
+	InstalledAt     int64
+	Name            string
+	Source          string
+	RemoteUpdatedAt int64
+	RemoteStatus    string
+	LastCheckedAt   *int64
 }
 
 func (q *Queries) ListAllModVersions(ctx context.Context) ([]ListAllModVersionsRow, error) {
@@ -254,6 +258,9 @@ func (q *Queries) ListAllModVersions(ctx context.Context) ([]ListAllModVersionsR
 			&i.InstalledAt,
 			&i.Name,
 			&i.Source,
+			&i.RemoteUpdatedAt,
+			&i.RemoteStatus,
+			&i.LastCheckedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -399,6 +406,44 @@ func (q *Queries) ListServerApps(ctx context.Context) ([]int64, error) {
 	return items, nil
 }
 
+const listSteamMods = `-- name: ListSteamMods :many
+SELECT workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at
+FROM mods
+WHERE source = 'steam'
+ORDER BY workshop_id
+`
+
+func (q *Queries) ListSteamMods(ctx context.Context) ([]Mod, error) {
+	rows, err := q.db.QueryContext(ctx, listSteamMods)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Mod{}
+	for rows.Next() {
+		var i Mod
+		if err := rows.Scan(
+			&i.WorkshopID,
+			&i.Name,
+			&i.Source,
+			&i.LocalSourcePath,
+			&i.RemoteUpdatedAt,
+			&i.RemoteStatus,
+			&i.LastCheckedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markConfigPending = `-- name: MarkConfigPending :exec
 UPDATE instances SET config_pending_restart = 1, updated_at = ?
 WHERE id = ? AND status NOT IN ('stopped', 'crashed', 'crash_loop')
@@ -499,6 +544,22 @@ LIMIT 1
 
 func (q *Queries) PendingModDownload(ctx context.Context, payloadJson string) (string, error) {
 	row := q.db.QueryRowContext(ctx, pendingModDownload, payloadJson)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const pendingModDownloadByWorkshopID = `-- name: PendingModDownloadByWorkshopID :one
+SELECT id FROM jobs
+WHERE job_type = 'download_mod'
+  AND status IN ('queued', 'running')
+  AND json_extract(payload_json, '$.workshop_id') = CAST(?1 AS TEXT)
+ORDER BY seq ASC
+LIMIT 1
+`
+
+func (q *Queries) PendingModDownloadByWorkshopID(ctx context.Context, workshopID string) (string, error) {
+	row := q.db.QueryRowContext(ctx, pendingModDownloadByWorkshopID, workshopID)
 	var id string
 	err := row.Scan(&id)
 	return id, err

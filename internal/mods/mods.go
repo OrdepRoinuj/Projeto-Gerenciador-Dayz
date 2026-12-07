@@ -178,13 +178,102 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (AddResult, error) {
 	return res, nil
 }
 
+// UpdateResult descreve o enfileiramento de atualizacao de um mod no deposito.
+type UpdateResult struct {
+	WorkshopID   string `json:"workshop_id"`
+	Name         string `json:"name,omitempty"`
+	JobID        string `json:"job_id"`
+	Deduplicated bool   `json:"deduplicated"`
+}
+
+// PendingUpdatesResult descreve a atualizacao em lote de mods pendentes no deposito.
+type PendingUpdatesResult struct {
+	Enqueued     []UpdateResult    `json:"enqueued"`
+	Deduplicated []UpdateResult    `json:"deduplicated"`
+	Skipped      map[string]string `json:"skipped"`
+}
+
 // EnqueueDownload enfileira download_mod, reaproveitando um download ja pendente do mesmo item.
 func (m *Manager) EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error) {
-	payload, _ := json.Marshal(downloadPayload{WorkshopID: workshopID})
-	if id, err := m.Store.R.PendingModDownload(ctx, string(payload)); err == nil {
-		return id, nil
+	id, _, err := m.enqueueDownload(ctx, workshopID, requestedBy)
+	return id, err
+}
+
+func (m *Manager) enqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, bool, error) {
+	if id, err := m.Store.R.PendingModDownloadByWorkshopID(ctx, workshopID); err == nil {
+		return id, true, nil
 	}
-	return m.Queue.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: downloadPayload{WorkshopID: workshopID}, RequestedBy: requestedBy})
+	id, err := m.Queue.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: downloadPayload{WorkshopID: workshopID}, RequestedBy: requestedBy})
+	return id, false, err
+}
+
+// EnqueueUpdate enfileira download_mod para atualizar um mod Steam no deposito sem reiniciar instancias.
+func (m *Manager) EnqueueUpdate(ctx context.Context, workshopID, requestedBy string) (UpdateResult, error) {
+	workshopID = strings.TrimSpace(workshopID)
+	if workshopID == "" {
+		return UpdateResult{}, usage("workshop_id obrigatorio")
+	}
+	mod, err := m.Store.R.GetMod(ctx, workshopID)
+	if err != nil {
+		if IsNotFound(err) {
+			return UpdateResult{}, usage("mod %s nao esta cadastrado no deposito", workshopID)
+		}
+		return UpdateResult{}, err
+	}
+	if mod.Source != "steam" {
+		return UpdateResult{}, usage("mod %s e local e nao pode ser atualizado via Workshop", workshopID)
+	}
+	if mod.RemoteStatus == "removed" || mod.RemoteStatus == "private" {
+		return UpdateResult{}, cli.Codef(cli.ExitPrecondition, "mod %s indisponivel no Workshop (%s)", workshopID, mod.RemoteStatus)
+	}
+	jobID, dedup, err := m.enqueueDownload(ctx, mod.WorkshopID, requestedBy)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	return UpdateResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: jobID, Deduplicated: dedup}, nil
+}
+
+// EnqueuePendingUpdates enfileira download_mod para todos os mods Steam com atualizacao pendente no deposito.
+func (m *Manager) EnqueuePendingUpdates(ctx context.Context, requestedBy string) (PendingUpdatesResult, error) {
+	res := PendingUpdatesResult{
+		Enqueued:     []UpdateResult{},
+		Deduplicated: []UpdateResult{},
+		Skipped:      map[string]string{},
+	}
+	all, err := m.Store.R.ListSteamMods(ctx)
+	if err != nil {
+		return res, err
+	}
+	for _, mod := range all {
+		if mod.RemoteStatus != "ok" {
+			res.Skipped[mod.WorkshopID] = "workshop_" + mod.RemoteStatus
+			continue
+		}
+		pending := false
+		latest, err := m.Store.R.LatestReadyVersion(ctx, mod.WorkshopID)
+		if err != nil {
+			pending = true
+		} else if mod.RemoteUpdatedAt > 0 {
+			cur, perr := strconv.ParseInt(latest, 10, 64)
+			if perr != nil || (mod.RemoteUpdatedAt/1000) > cur {
+				pending = true
+			}
+		}
+		if !pending {
+			continue
+		}
+		jobID, dedup, err := m.enqueueDownload(ctx, mod.WorkshopID, requestedBy)
+		if err != nil {
+			return res, err
+		}
+		item := UpdateResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: jobID, Deduplicated: dedup}
+		if dedup {
+			res.Deduplicated = append(res.Deduplicated, item)
+		} else {
+			res.Enqueued = append(res.Enqueued, item)
+		}
+	}
+	return res, nil
 }
 
 // Remove desvincula o mod. As versoes ficam no deposito ate o GC.

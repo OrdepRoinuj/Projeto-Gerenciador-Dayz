@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -13,14 +14,18 @@ import (
 
 // VersionInfo descreve uma versao no deposito para status e GC.
 type VersionInfo struct {
-	WorkshopID string   `json:"workshop_id"`
-	Name       string   `json:"name"`
-	Source     string   `json:"source"`
-	Version    string   `json:"version"`
-	Path       string   `json:"path"`
-	SizeBytes  int64    `json:"size_bytes"`
-	UsedBy     []string `json:"used_by"` // instancias que usam ou fixaram a versao
-	Collect    bool     `json:"collect"` // seria removida pelo GC
+	WorkshopID      string   `json:"workshop_id"`
+	Name            string   `json:"name"`
+	Source          string   `json:"source"`
+	Version         string   `json:"version"`
+	Path            string   `json:"path"`
+	SizeBytes       int64    `json:"size_bytes"`
+	UsedBy          []string `json:"used_by"` // instancias que usam ou fixaram a versao
+	Collect         bool     `json:"collect"` // seria removida pelo GC
+	RemoteUpdatedAt int64    `json:"remote_updated_at,omitempty"`
+	RemoteStatus    string   `json:"remote_status,omitempty"`
+	LastCheckedAt   *int64   `json:"last_checked_at,omitempty"`
+	UpdateAvailable bool     `json:"update_available"`
 }
 
 func (m *Manager) depotKeepVersions() int {
@@ -55,14 +60,34 @@ func (m *Manager) DepotStatus(ctx context.Context) ([]VersionInfo, error) {
 	keep := m.depotKeepVersions()
 	out := make([]VersionInfo, 0, len(all))
 	rank := map[string]int{}
+	latestVersion := map[string]string{}
+	for _, v := range all {
+		if _, ok := latestVersion[v.WorkshopID]; !ok && v.Status == "ready" {
+			latestVersion[v.WorkshopID] = v.Version
+		}
+	}
 	for _, v := range all {
 		rank[v.WorkshopID]++ // ja vem ordenado da mais nova para a mais antiga
 		users := used[v.WorkshopID+"\x00"+v.Version]
 		if users == nil {
 			users = []string{}
 		}
-		out = append(out, VersionInfo{WorkshopID: v.WorkshopID, Name: v.Name, Source: v.Source, Version: v.Version, Path: v.Path,
-			SizeBytes: v.SizeBytes, UsedBy: users, Collect: len(users) == 0 && rank[v.WorkshopID] > keep})
+		updateAvail := false
+		if v.Source == "steam" && v.RemoteStatus == "ok" && v.RemoteUpdatedAt > 0 {
+			remoteSec := v.RemoteUpdatedAt / 1000
+			if latest, ok := latestVersion[v.WorkshopID]; ok {
+				cur, err := strconv.ParseInt(latest, 10, 64)
+				updateAvail = err != nil || remoteSec > cur
+			} else {
+				updateAvail = true
+			}
+		}
+		out = append(out, VersionInfo{
+			WorkshopID: v.WorkshopID, Name: v.Name, Source: v.Source, Version: v.Version, Path: v.Path,
+			SizeBytes: v.SizeBytes, UsedBy: users, Collect: len(users) == 0 && rank[v.WorkshopID] > keep,
+			RemoteUpdatedAt: v.RemoteUpdatedAt, RemoteStatus: v.RemoteStatus, LastCheckedAt: v.LastCheckedAt,
+			UpdateAvailable: updateAvail,
+		})
 	}
 	return out, nil
 }

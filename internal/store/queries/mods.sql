@@ -76,6 +76,20 @@ SELECT id FROM jobs
 WHERE job_type = 'download_mod' AND status IN ('queued', 'running') AND payload_json = ?
 LIMIT 1;
 
+-- name: PendingModDownloadByWorkshopID :one
+SELECT id FROM jobs
+WHERE job_type = 'download_mod'
+  AND status IN ('queued', 'running')
+  AND json_extract(payload_json, '$.workshop_id') = CAST(sqlc.arg(workshop_id) AS TEXT)
+ORDER BY seq ASC
+LIMIT 1;
+
+-- name: ListSteamMods :many
+SELECT workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at
+FROM mods
+WHERE source = 'steam'
+ORDER BY workshop_id;
+
 -- name: MarkConfigPending :exec
 UPDATE instances SET config_pending_restart = 1, updated_at = ?
 WHERE id = ? AND status NOT IN ('stopped', 'crashed', 'crash_loop');
@@ -96,7 +110,8 @@ WHERE workshop_id = sqlc.arg(workshop_id);
 SELECT DISTINCT server_app_id FROM instances ORDER BY server_app_id;
 
 -- name: ListAllModVersions :many
-SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at, m.name, m.source
+SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at,
+       m.name, m.source, m.remote_updated_at, m.remote_status, m.last_checked_at
 FROM mod_versions mv JOIN mods m ON m.workshop_id = mv.workshop_id
 ORDER BY mv.workshop_id, mv.installed_at DESC, mv.version DESC;
 

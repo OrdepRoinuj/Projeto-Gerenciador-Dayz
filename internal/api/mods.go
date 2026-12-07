@@ -26,6 +26,8 @@ type ModControl interface {
 	DepotStatus(ctx context.Context) ([]mods.VersionInfo, error)
 	GC(ctx context.Context, dryRun bool) ([]mods.VersionInfo, error)
 	Collection(ctx context.Context, ref string) ([]mods.CollectionItem, bool, error)
+	EnqueueUpdate(ctx context.Context, workshopID, requestedBy string) (mods.UpdateResult, error)
+	EnqueuePendingUpdates(ctx context.Context, requestedBy string) (mods.PendingUpdatesResult, error)
 }
 
 // UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
@@ -98,6 +100,8 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/workshop/{ref}/collection", s.collection)
 	mux.HandleFunc("POST /v1/depot/gc", s.depotGC)
 	mux.HandleFunc("POST /v1/mods/check", s.modCheck)
+	mux.HandleFunc("POST /v1/mods/{mod}/update", s.updateMod)
+	mux.HandleFunc("POST /v1/mods/update-pending", s.updatePendingMods)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/check", s.modCheck)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/sync", s.modSync)
 }
@@ -320,6 +324,45 @@ func (s *Server) depotGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, removed)
+}
+
+func (s *Server) updateMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	modID := r.PathValue("mod")
+	res, err := s.Mods.EnqueueUpdate(s.opCtx(), modID, actorOf(r))
+	s.record(r, "", "mod.update", err, map[string]any{
+		"workshop_id":  modID,
+		"job_id":       res.JobID,
+		"deduplicated": res.Deduplicated,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) updatePendingMods(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	res, err := s.Mods.EnqueuePendingUpdates(s.opCtx(), actorOf(r))
+	s.record(r, "", "mod.update_pending", err, map[string]any{
+		"enqueued":     len(res.Enqueued),
+		"deduplicated": len(res.Deduplicated),
+		"skipped":      len(res.Skipped),
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	status := http.StatusOK
+	if len(res.Enqueued)+len(res.Deduplicated) > 0 {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
 }
 
 // CollectionResponse e a resposta de GET /v1/workshop/{ref}/collection.

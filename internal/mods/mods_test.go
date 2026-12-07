@@ -287,3 +287,60 @@ func TestAuthOnlyConfiguredAccount(t *testing.T) {
 	require.NoError(t, err, "nome de conta Steam nao diferencia maiusculas")
 	assert.True(t, r.OK)
 }
+
+func TestEnqueueUpdateAndPendingDeduplication(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	e.m.Queue.SetPaused(true) // mantem jobs em queued para validar deduplicacao
+
+	nowMs := time.Now().UnixMilli()
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at)
+		VALUES ('1001', 'CF', 'steam', NULL, 2000000, 'ok', ?),
+		       ('1002', 'COT', 'steam', NULL, 1000000, 'ok', ?),
+		       ('1003', 'RemovedMod', 'steam', NULL, 2000000, 'removed', ?),
+		       ('local_custom', 'Custom', 'local', 'C:\mods\custom', 0, 'ok', NULL)`, nowMs, nowMs, nowMs)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at)
+		VALUES ('1001', '1500', 'C:\depot\mods\1001\1500', 10, 'h1', 1),
+		       ('1002', '1000', 'C:\depot\mods\1002\1000', 10, 'h2', 1)`)
+	require.NoError(t, err)
+
+	// DepotStatus expoe remote_updated_at, remote_status, last_checked_at e update_available.
+	st, err := e.m.DepotStatus(ctx)
+	require.NoError(t, err)
+	byID := map[string]mods.VersionInfo{}
+	for _, v := range st {
+		byID[v.WorkshopID] = v
+	}
+	assert.True(t, byID["1001"].UpdateAvailable)
+	assert.Equal(t, int64(2000000), byID["1001"].RemoteUpdatedAt)
+	assert.Equal(t, "ok", byID["1001"].RemoteStatus)
+	assert.NotNil(t, byID["1001"].LastCheckedAt)
+	assert.False(t, byID["1002"].UpdateAvailable)
+
+	// Local e removido sao recusados em EnqueueUpdate.
+	_, err = e.m.EnqueueUpdate(ctx, "local_custom", "admin")
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	_, err = e.m.EnqueueUpdate(ctx, "1003", "admin")
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+
+	// EnqueueUpdate deduplica por workshop_id.
+	first, err := e.m.EnqueueUpdate(ctx, "1001", "admin")
+	require.NoError(t, err)
+	assert.False(t, first.Deduplicated)
+	assert.NotEmpty(t, first.JobID)
+
+	second, err := e.m.EnqueueUpdate(ctx, "1001", "admin")
+	require.NoError(t, err)
+	assert.True(t, second.Deduplicated)
+	assert.Equal(t, first.JobID, second.JobID)
+
+	// EnqueuePendingUpdates deduplica 1001 (ja na fila), ignora 1002 (atualizado) e pula 1003 (removed).
+	batch, err := e.m.EnqueuePendingUpdates(ctx, "admin")
+	require.NoError(t, err)
+	assert.Empty(t, batch.Enqueued)
+	require.Len(t, batch.Deduplicated, 1)
+	assert.Equal(t, "1001", batch.Deduplicated[0].WorkshopID)
+	assert.Equal(t, first.JobID, batch.Deduplicated[0].JobID)
+	assert.Equal(t, "workshop_removed", batch.Skipped["1003"])
+}

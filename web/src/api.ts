@@ -975,6 +975,44 @@ export interface DepotVersion {
   size_bytes: number;
   used_by: string[] | null;
   collect: boolean;
+  remote_updated_at?: number;
+  remote_status?: string;
+  last_checked_at?: number | null;
+  update_available?: boolean;
+}
+
+export interface ModCheck {
+  workshop_id: string;
+  name: string;
+  remote_status: string;
+  remote_updated: number;
+  latest_local?: string;
+  download: boolean;
+}
+
+export interface ModUpdateResult {
+  workshop_id: string;
+  name?: string;
+  job_id: string;
+  deduplicated: boolean;
+}
+
+export interface PendingModUpdatesResult {
+  enqueued: ModUpdateResult[];
+  deduplicated: ModUpdateResult[];
+  skipped: Record<string, string>;
+}
+
+export function checkAllMods(): Promise<ModCheck[]> {
+  return api<ModCheck[]>("/v1/mods/check", { method: "POST" });
+}
+
+export function updateMod(workshopId: string): Promise<ModUpdateResult> {
+  return api<ModUpdateResult>(`/v1/mods/${encodeURIComponent(workshopId)}/update`, { method: "POST" });
+}
+
+export function updatePendingMods(): Promise<PendingModUpdatesResult> {
+  return api<PendingModUpdatesResult>("/v1/mods/update-pending", { method: "POST" });
 }
 
 export type UpdateCheckScope = "all" | "mods" | "server";
