@@ -296,7 +296,7 @@ func (s *Supervisor) Relink(ctx context.Context, id string) (depot.RelinkResult,
 		if m.ActiveVersion != nil {
 			v = *m.ActiveVersion
 		}
-		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, ActiveVersion: v})
+		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, Name: m.Name, ActiveVersion: v})
 	}
 	res, err := depot.RelinkPartial(filepath.Join(inst.RootPath, "server"), s.cfg.DepotDir, links)
 	if err != nil {

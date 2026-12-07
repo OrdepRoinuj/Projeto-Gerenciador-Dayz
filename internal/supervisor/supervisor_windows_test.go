@@ -508,7 +508,7 @@ func TestBootAdvancesModVersionAndSyncsKeys(t *testing.T) {
 	var active string
 	require.NoError(t, e.st.Read.QueryRow(`SELECT active_version FROM instance_mods WHERE instance_id=? AND workshop_id='111'`, e.id).Scan(&active))
 	assert.Equal(t, "1700000100", active, "auto_update: o boot usa a versao mais recente")
-	target, err := depot.ReadJunction(filepath.Join(i.RootPath, "server", "@111"))
+	target, err := depot.ReadJunction(filepath.Join(i.RootPath, "server", "@mod_111"))
 	require.NoError(t, err)
 	assert.Equal(t, depot.VersionDir(e.cfg.DepotDir, "111", "1700000100"), target)
 	key, err := os.ReadFile(filepath.Join(i.RootPath, "server", "keys", "k111.bikey"))

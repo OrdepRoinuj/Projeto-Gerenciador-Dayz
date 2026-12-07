@@ -202,17 +202,45 @@ func checkInstance(ctx context.Context, cfg *config.Config, st *store.Store, ins
 	// Junctions dos mods (spec §4.1: mover ORD_DATA_DIR quebra todos os links).
 	mods, err := st.R.ListEnabledMods(ctx, inst.ID)
 	if err == nil {
+		links := make([]depot.ModLink, 0, len(mods))
+		for _, m := range mods {
+			v := ""
+			if m.ActiveVersion != nil {
+				v = *m.ActiveVersion
+			}
+			links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, Name: m.Name, ActiveVersion: v})
+		}
+		linkNames := depot.ResolveLinkNames(links)
+		wantKeys := make(map[string]bool, len(mods))
 		broken := 0
 		for _, m := range mods {
 			if m.ActiveVersion == nil {
 				continue
 			}
-			link := filepath.Join(server, "@"+m.WorkshopID)
+			linkName := linkNames[m.WorkshopID]
+			wantKeys[strings.ToLower(linkName)] = true
+			link := filepath.Join(server, linkName)
 			want := depot.VersionDir(cfg.DepotDir, m.WorkshopID, *m.ActiveVersion)
 			got, err := depot.ReadJunction(link)
 			_, terr := os.Stat(want)
 			if err != nil || !strings.EqualFold(filepath.Clean(got), filepath.Clean(want)) || terr != nil {
 				broken++
+			}
+		}
+		// Detecta tambem junctions legadas/orfas (ex.: @<ID>) apontando para o deposito gerenciado.
+		if entries, rerr := os.ReadDir(server); rerr == nil {
+			for _, e := range entries {
+				name := e.Name()
+				if !strings.HasPrefix(name, "@") || wantKeys[strings.ToLower(name)] {
+					continue
+				}
+				link := filepath.Join(server, name)
+				if !depot.IsJunction(link) {
+					continue
+				}
+				if cur, jerr := depot.ReadJunction(link); jerr == nil && depot.IsManagedTarget(cur, cfg.DepotDir) {
+					broken++
+				}
 			}
 		}
 		switch {
@@ -221,14 +249,6 @@ func checkInstance(ctx context.Context, cfg *config.Config, st *store.Store, ins
 				add(OK, "junctions", "%d junction(s) de mods corretas", len(mods))
 			}
 		case opt.Fix && stopped:
-			links := make([]depot.ModLink, 0, len(mods))
-			for _, m := range mods {
-				v := ""
-				if m.ActiveVersion != nil {
-					v = *m.ActiveVersion
-				}
-				links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, ActiveVersion: v})
-			}
 			if _, err := depot.Relink(server, cfg.DepotDir, links); err != nil {
 				add(Error, "junctions", "%d junction(s) quebradas; relink falhou: %v", broken, err)
 			} else {

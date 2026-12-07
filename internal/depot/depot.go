@@ -16,7 +16,218 @@ var ErrNotJunction = errors.New("depot: o caminho nao e uma junction")
 // ModLink e um mod habilitado de uma instancia com a versao ativa.
 type ModLink struct {
 	WorkshopID    string
+	Name          string // nome de exibicao do mod (vazio = fallback para WorkshopID)
 	ActiveVersion string // vazio = ainda nao baixado
+}
+
+const maxModFolderLen = 64
+
+// SanitizeModFolderName sanitiza o nome de exibicao de um mod para um nome de pasta seguro
+// no Windows NTFS e compativel com -mod=/-serverMod= do DayZ (Opcao A: espacos -> '_',
+// conjunto final ^[A-Za-z0-9_.\-]+$). Devolve o nome sem o prefixo "@".
+func SanitizeModFolderName(name, fallbackID string) string {
+	s := strings.TrimSpace(name)
+	s = strings.TrimLeft(s, "@")
+	s = transliterateAndClean(s)
+	s = collapseUnderscores(s)
+	s = strings.Trim(s, "._- ")
+	if len(s) > maxModFolderLen {
+		s = strings.TrimRight(s[:maxModFolderLen], "._- ")
+	}
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
+		s = fallbackID
+	}
+	if isReservedWindowsName(s) {
+		s = appendIDSuffix(s, fallbackID)
+	}
+	return s
+}
+
+// ResolveLinkNames mapeia cada WorkshopID para o nome fisico da junction ("@<NomeSanitizado>")
+// em server\. Resolve colisoes case-insensitive (NTFS) de forma deterministica aplicando o sufixo
+// "_<workshop_id>" a todos os mods colidentes, considerando toda a lista (inclusive pendentes).
+func ResolveLinkNames(mods []ModLink) map[string]string {
+	out := make(map[string]string, len(mods))
+	baseByID := make(map[string]string, len(mods))
+	counts := make(map[string]int, len(mods))
+	uniqueIDs := make([]string, 0, len(mods))
+
+	for _, m := range mods {
+		if _, seen := baseByID[m.WorkshopID]; seen {
+			continue
+		}
+		base := SanitizeModFolderName(m.Name, m.WorkshopID)
+		baseByID[m.WorkshopID] = base
+		counts[strings.ToLower(base)]++
+		uniqueIDs = append(uniqueIDs, m.WorkshopID)
+	}
+	for _, id := range uniqueIDs {
+		base := baseByID[id]
+		if counts[strings.ToLower(base)] > 1 {
+			base = appendIDSuffix(base, id)
+		}
+		out[id] = "@" + base
+	}
+	return out
+}
+
+func appendIDSuffix(base, id string) string {
+	suffix := "_" + id
+	if len(base)+len(suffix) > maxModFolderLen {
+		keep := max(maxModFolderLen-len(suffix), 1)
+		if keep < len(base) {
+			base = strings.TrimRight(base[:keep], "._- ")
+		}
+	}
+	if base == "" {
+		return id
+	}
+	return base + suffix
+}
+
+func transliterateAndClean(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7F {
+			b.WriteByte('_')
+			continue
+		}
+		if rep, ok := latinFold(r); ok {
+			b.WriteString(rep)
+			continue
+		}
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			// Espacos, caracteres proibidos no Windows (<>:"/\|?*) e metacaracteres CLI (;=,%&^!).
+			b.WriteByte('_')
+		}
+	}
+	res := b.String()
+	for strings.Contains(res, "..") {
+		res = strings.ReplaceAll(res, "..", "_")
+	}
+	return res
+}
+
+func collapseUnderscores(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prev := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '_' {
+			if !prev {
+				b.WriteByte('_')
+				prev = true
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+		prev = false
+	}
+	return b.String()
+}
+
+func isReservedWindowsName(name string) bool {
+	base := strings.TrimRight(name, ". ")
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func latinFold(r rune) (string, bool) {
+	switch r {
+	case 'á', 'à', 'â', 'ã', 'ä', 'å', 'ā', 'ă', 'ą':
+		return "a", true
+	case 'Á', 'À', 'Â', 'Ã', 'Ä', 'Å', 'Ā', 'Ă', 'Ą':
+		return "A", true
+	case 'é', 'è', 'ê', 'ë', 'ē', 'ĕ', 'ė', 'ę', 'ě':
+		return "e", true
+	case 'É', 'È', 'Ê', 'Ë', 'Ē', 'Ĕ', 'Ė', 'Ę', 'Ě':
+		return "E", true
+	case 'í', 'ì', 'î', 'ï', 'ĩ', 'ī', 'ĭ', 'į':
+		return "i", true
+	case 'Í', 'Ì', 'Î', 'Ï', 'Ĩ', 'Ī', 'Ĭ', 'Į':
+		return "I", true
+	case 'ó', 'ò', 'ô', 'õ', 'ö', 'ø', 'ō', 'ŏ', 'ő':
+		return "o", true
+	case 'Ó', 'Ò', 'Ô', 'Õ', 'Ö', 'Ø', 'Ō', 'Ŏ', 'Ő':
+		return "O", true
+	case 'ú', 'ù', 'û', 'ü', 'ũ', 'ū', 'ŭ', 'ů', 'ű', 'ų':
+		return "u", true
+	case 'Ú', 'Ù', 'Û', 'Ü', 'Ũ', 'Ū', 'Ŭ', 'Ů', 'Ű', 'Ų':
+		return "U", true
+	case 'ç', 'ć', 'ĉ', 'ċ', 'č':
+		return "c", true
+	case 'Ç', 'Ć', 'Ĉ', 'Ċ', 'Č':
+		return "C", true
+	case 'ñ', 'ń', 'ņ', 'ň':
+		return "n", true
+	case 'Ñ', 'Ń', 'Ņ', 'Ň':
+		return "N", true
+	case 'ý', 'ÿ', 'ŷ':
+		return "y", true
+	case 'Ý', 'Ÿ', 'Ŷ':
+		return "Y", true
+	case 'ž', 'ź', 'ż':
+		return "z", true
+	case 'Ž', 'Ź', 'Ż':
+		return "Z", true
+	case 'š', 'ś', 'ŝ', 'ş':
+		return "s", true
+	case 'Š', 'Ś', 'Ŝ', 'Ş':
+		return "S", true
+	case 'ß':
+		return "ss", true
+	case 'ł':
+		return "l", true
+	case 'Ł':
+		return "L", true
+	case 'ř':
+		return "r", true
+	case 'Ř':
+		return "R", true
+	case 'ď':
+		return "d", true
+	case 'Ď':
+		return "D", true
+	case 'ť':
+		return "t", true
+	case 'Ť':
+		return "T", true
+	default:
+		return "", false
+	}
+}
+
+// IsManagedTarget informa se o alvo de uma junction pertence ao deposito gerenciado (<depot>/mods)
+// ou esta quebrado (dangling). Links manuais apontando para diretorios existentes fora do deposito
+// retornam false e sao preservados pelo Relink.
+func IsManagedTarget(target, depotDir string) bool {
+	absDepot, err := filepath.Abs(depotDir)
+	if err != nil {
+		return false
+	}
+	modsRoot := filepath.Join(absDepot, "mods")
+	realModsRoot := evalOrClean(modsRoot)
+	cleanTarget := filepath.Clean(target)
+	if withinDir(modsRoot, cleanTarget) || withinDir(realModsRoot, evalOrClean(cleanTarget)) {
+		return true
+	}
+	if _, statErr := os.Stat(cleanTarget); os.IsNotExist(statErr) {
+		return true
+	}
+	return false
 }
 
 // VersionDir e a pasta imutavel de uma versao: <depot>/mods/<id>/<versao>.
@@ -112,15 +323,24 @@ func relink(serverDir, depotDir string, mods []ModLink, allowPending bool) (Reli
 	modsRoot := filepath.Join(absDepot, "mods")
 	realModsRoot := evalOrClean(modsRoot)
 
+	linkNames := ResolveLinkNames(mods)
 	want := map[string]string{}
-	orderedWanted := make([]ModLink, 0, len(mods))
+	type wantedLink struct {
+		linkName string
+		target   string
+	}
+	orderedWanted := make([]wantedLink, 0, len(mods))
 	pending := make([]PendingMod, 0)
 
 	for _, m := range mods {
 		if !validateSegment(m.WorkshopID) {
 			return RelinkResult{}, fmt.Errorf("depot: identificador invalido %q", m.WorkshopID)
 		}
-		linkCandidate := filepath.Join(absServer, "@"+m.WorkshopID)
+		linkName := linkNames[m.WorkshopID]
+		if !strings.HasPrefix(linkName, "@") || !validateSegment(strings.TrimPrefix(linkName, "@")) {
+			return RelinkResult{}, fmt.Errorf("depot: nome de link invalido %q para %s", linkName, m.WorkshopID)
+		}
+		linkCandidate := filepath.Join(absServer, linkName)
 		if !withinDir(absServer, linkCandidate) {
 			return RelinkResult{}, fmt.Errorf("depot: caminho de link fora da instancia: %s", m.WorkshopID)
 		}
@@ -156,8 +376,9 @@ func relink(serverDir, depotDir string, mods []ModLink, allowPending bool) (Reli
 		if !withinDir(realModsRoot, filepath.Clean(realTarget)) {
 			return RelinkResult{}, fmt.Errorf("depot: alvo %s escapa do deposito %s", m.WorkshopID, modsRoot)
 		}
-		want[strings.ToLower("@"+m.WorkshopID)] = target
-		orderedWanted = append(orderedWanted, m)
+		key := strings.ToLower(linkName)
+		want[key] = target
+		orderedWanted = append(orderedWanted, wantedLink{linkName: linkName, target: target})
 	}
 
 	changes := make([]Change, 0)
@@ -189,6 +410,9 @@ func relink(serverDir, depotDir string, mods []ModLink, allowPending bool) (Reli
 		}
 		switch {
 		case !wanted:
+			if !IsManagedTarget(cur, absDepot) {
+				continue // junction manual externa fora do deposito: preservar
+			}
 			if err := RemoveJunction(link); err != nil {
 				return RelinkResult{}, err
 			}
@@ -207,16 +431,16 @@ func relink(serverDir, depotDir string, mods []ModLink, allowPending bool) (Reli
 			have[key] = true
 		}
 	}
-	for _, m := range orderedWanted {
-		key := strings.ToLower("@" + m.WorkshopID)
+	for _, w := range orderedWanted {
+		key := strings.ToLower(w.linkName)
 		if have[key] {
 			continue
 		}
-		link := filepath.Join(absServer, "@"+m.WorkshopID)
-		if err := CreateJunction(link, want[key]); err != nil {
+		link := filepath.Join(absServer, w.linkName)
+		if err := CreateJunction(link, w.target); err != nil {
 			return RelinkResult{}, err
 		}
-		changes = append(changes, Change{Link: link, Action: "created", Target: want[key]})
+		changes = append(changes, Change{Link: link, Action: "created", Target: w.target})
 		have[key] = true
 	}
 

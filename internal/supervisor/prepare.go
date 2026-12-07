@@ -95,15 +95,16 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 		s.opt.OnEvent(inst.ID, "instance.mods_changed", map[string]any{"mods": changed}) // dispara a validacao do conteudo (spec §13.5)
 	}
 
-	// §4.3: as junctions server/@<id> sao recriadas a partir do banco a cada boot (instancia parada).
+	// §4.3: as junctions server/@<NomeDoMod> sao recriadas a partir do banco a cada boot (instancia parada).
 	links := make([]depot.ModLink, 0, len(mods))
 	for _, m := range mods {
 		v := ""
 		if m.ActiveVersion != nil {
 			v = *m.ActiveVersion
 		}
-		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, ActiveVersion: v})
+		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, Name: m.Name, ActiveVersion: v})
 	}
+	linkNames := depot.ResolveLinkNames(links)
 	if _, err := depot.Relink(server, s.cfg.DepotDir, links); err != nil {
 		return diag(bootdiag.MissingAddon, "junctions de mods: %v", err)
 	}
@@ -133,7 +134,7 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 
 	var clientMods, serverMods []string
 	for _, m := range mods {
-		dir := "@" + m.WorkshopID
+		dir := linkNames[m.WorkshopID]
 		if m.ModType == "servermod" {
 			serverMods = append(serverMods, dir)
 		} else {
