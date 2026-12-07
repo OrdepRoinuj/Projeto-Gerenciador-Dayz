@@ -63,6 +63,18 @@ func (q *Queries) DeleteInstanceMod(ctx context.Context, arg DeleteInstanceModPa
 	return result.RowsAffected()
 }
 
+const deleteMod = `-- name: DeleteMod :execrows
+DELETE FROM mods WHERE workshop_id = ?
+`
+
+func (q *Queries) DeleteMod(ctx context.Context, workshopID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMod, workshopID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteModVersion = `-- name: DeleteModVersion :exec
 DELETE FROM mod_versions WHERE workshop_id = ? AND version = ?
 `
@@ -74,6 +86,15 @@ type DeleteModVersionParams struct {
 
 func (q *Queries) DeleteModVersion(ctx context.Context, arg DeleteModVersionParams) error {
 	_, err := q.db.ExecContext(ctx, deleteModVersion, arg.WorkshopID, arg.Version)
+	return err
+}
+
+const deleteModVersionsByWorkshopID = `-- name: DeleteModVersionsByWorkshopID :exec
+DELETE FROM mod_versions WHERE workshop_id = ?
+`
+
+func (q *Queries) DeleteModVersionsByWorkshopID(ctx context.Context, workshopID string) error {
+	_, err := q.db.ExecContext(ctx, deleteModVersionsByWorkshopID, workshopID)
 	return err
 }
 

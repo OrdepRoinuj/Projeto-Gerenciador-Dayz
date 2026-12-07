@@ -62,6 +62,7 @@ var policies = map[string]policy{
 	"POST /v1/mods/{mod}/update":                    global(auth.RoleAdmin), // enfileira download_mod sem reiniciar instancias
 	"POST /v1/mods/update-pending":                  global(auth.RoleAdmin), // enfileira download_mod para pendentes no deposito
 	"POST /v1/mods/{mod}/repair":                    global(auth.RoleAdmin), // revalida via SteamCMD e relinka instancias paradas
+	"DELETE /v1/mods/{mod}":                         global(auth.RoleAdmin), // exclui mod sem instancias vinculadas do deposito
 	"POST /v1/instances/{id}/mods/check":            inst(auth.RoleModerator),
 	"POST /v1/instances/{id}/mods/sync":             inst(auth.RoleAdmin), // baixa e reinicia
 	"GET /v1/updates/schedule":                      anyRole,              // leitura do agendamento na tela Fila SteamCMD

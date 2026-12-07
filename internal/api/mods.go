@@ -31,6 +31,7 @@ type ModControl interface {
 	EnqueuePendingUpdates(ctx context.Context, requestedBy string) (mods.PendingUpdatesResult, error)
 	EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (mods.RepairResult, error)
 	ApplyInstanceMods(ctx context.Context, req mods.ApplyInstanceModsRequest) (mods.ApplyInstanceModsResult, error)
+	DeleteMod(ctx context.Context, workshopID string) (mods.DeleteResult, error)
 }
 
 // UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
@@ -107,6 +108,7 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/mods/{mod}/update", s.updateMod)
 	mux.HandleFunc("POST /v1/mods/update-pending", s.updatePendingMods)
 	mux.HandleFunc("POST /v1/mods/{mod}/repair", s.repairMod)
+	mux.HandleFunc("DELETE /v1/mods/{mod}", s.deleteDepotMod)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/check", s.modCheck)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/sync", s.modSync)
 }
@@ -410,6 +412,26 @@ func (s *Server) repairMod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) deleteDepotMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	modID := r.PathValue("mod")
+	res, err := s.Mods.DeleteMod(s.opCtx(), modID)
+	s.record(r, "", "mod.delete", err, map[string]any{
+		"workshop_id":      modID,
+		"name":             res.Name,
+		"source":           res.Source,
+		"versions_removed": res.VersionsRemoved,
+		"freed_bytes":      res.FreedBytes,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // CollectionResponse e a resposta de GET /v1/workshop/{ref}/collection.

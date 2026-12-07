@@ -58,12 +58,13 @@ function makeVersions(): DepotVersion[] {
 
 interface RenderOpts {
   globalRole?: RoleName;
-  versions?: DepotVersion[];
+  versions?: DepotVersion[] | (() => DepotVersion[]);
   jobs?: Job[] | (() => Job[]);
   onCheck?: () => Promise<Response>;
   onUpdateOne?: (id: string) => Promise<Response>;
   onUpdatePending?: () => Promise<Response>;
   onRepair?: (id: string) => Promise<Response>;
+  onDelete?: (id: string) => Promise<Response>;
   onImportLocal?: (body: { slug: string; path: string; name?: string }) => Promise<Response>;
 }
 
@@ -83,7 +84,8 @@ function renderDepot(opts: RenderOpts = {}) {
       });
     }
     if (url.endsWith("/v1/depot") && (!init?.method || init.method === "GET")) {
-      return jsonResp(opts.versions ?? makeVersions());
+      const list = typeof opts.versions === "function" ? opts.versions() : (opts.versions ?? makeVersions());
+      return jsonResp(list);
     }
     if (url.includes("/v1/jobs") && (!init?.method || init.method === "GET")) {
       const list = typeof opts.jobs === "function" ? opts.jobs() : (opts.jobs ?? []);
@@ -116,6 +118,12 @@ function renderDepot(opts: RenderOpts = {}) {
       return opts.onRepair
         ? opts.onRepair(repOne[1])
         : jsonResp({ workshop_id: repOne[1], name: "CF", job_id: "job_rep_1", deduplicated: false, promoted: false }, 202);
+    }
+    const delOne = url.match(/\/v1\/mods\/([^/]+)$/);
+    if (delOne && init?.method === "DELETE") {
+      return opts.onDelete
+        ? opts.onDelete(delOne[1])
+        : jsonResp({ workshop_id: delOne[1], name: "Custom Local", source: "local", versions_removed: 1, freed_bytes: 2 * 1024 * 1024 }, 200);
     }
     if (url.endsWith("/v1/mods/local") && init?.method === "POST") {
       const parsed = init.body ? (JSON.parse(String(init.body)) as { slug: string; path: string; name?: string }) : { slug: "", path: "" };
@@ -158,6 +166,7 @@ describe("Depot — Atualizar Mod (individual e em lote)", () => {
     expect(screen.queryByRole("button", { name: /Atualizar pendentes/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Atualizar" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Reparar" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Excluir" })).toBeNull();
   });
 
   it("permite verificar Workshop, atualizar mod individual (com deduplicacao) e atualizar pendentes em lote", async () => {
@@ -393,5 +402,95 @@ describe("Depot — Atualizar Mod (individual e em lote)", () => {
     expect(within(cfRow).queryByText("job job_run_cf")).toBeNull();
     expect(within(cotRow).getByText("Atualizado")).toBeTruthy();
     expect(within(cotRow).queryByText("job job_rep_cot")).toBeNull();
+  });
+
+  it("identifica mod sem instancias, exibe Excluir apenas para Admin+ e exige confirmacao explicita", async () => {
+    const user = userEvent.setup();
+    let currentVersions = makeVersions();
+    const deletedIds: string[] = [];
+
+    renderDepot({
+      globalRole: "admin",
+      versions: () => currentVersions,
+      onDelete: async (id) => {
+        deletedIds.push(id);
+        currentVersions = currentVersions.filter((v) => v.workshop_id !== id);
+        return jsonResp({ workshop_id: id, name: "Custom Local", source: "local", versions_removed: 1, freed_bytes: 2 * 1024 * 1024 }, 200);
+      },
+    });
+
+    const cfRow = (await screen.findByText("CF")).closest("tr")!;
+    const localRow = screen.getByText("Custom Local").closest("tr")!;
+
+    // Mod vinculado nao exibe badge "Sem instâncias" nem botao Excluir.
+    expect(within(cfRow).queryByText("Sem instâncias")).toBeNull();
+    expect(within(cfRow).queryByRole("button", { name: "Excluir" })).toBeNull();
+
+    // Mod sem instancias exibe badge "Sem instâncias" e botao Excluir habilitado.
+    expect(within(localRow).getByText("Sem instâncias")).toBeTruthy();
+    const delBtn = within(localRow).getByRole("button", { name: "Excluir" }) as HTMLButtonElement;
+    expect(delBtn.disabled).toBe(false);
+
+    // Cancelar confirmacao nao chama a API.
+    await user.click(delBtn);
+    const dlgCancel = await screen.findByRole("dialog", { name: "Excluir Custom Local do depósito?" });
+    await user.click(within(dlgCancel).getByRole("button", { name: "Cancelar" }));
+    expect(deletedIds).toEqual([]);
+
+    // Confirmar exclusao chama DELETE /v1/mods/local_custom, exibe status e remove o item da lista.
+    await user.click(delBtn);
+    const dlgConfirm = await screen.findByRole("dialog", { name: "Excluir Custom Local do depósito?" });
+    await user.click(within(dlgConfirm).getByRole("button", { name: "Excluir mod" }));
+
+    expect(deletedIds).toEqual(["local_custom"]);
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/Custom Local excluído do depósito/);
+    expect(screen.queryByText("Custom Local")).toBeNull();
+  });
+
+  it("oculta Excluir para Viewer e trata erros 403, 409 e 503/rede na exclusao (ADR-08)", async () => {
+    const user = userEvent.setup();
+
+    // Viewer ve o badge "Sem instâncias" mas nao ve acao Excluir.
+    renderDepot({ globalRole: "viewer" });
+    expect(await screen.findByText("Sem instâncias")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Excluir" })).toBeNull();
+    cleanup();
+
+    // Admin recebe 403, 409 e 503 na exclusao.
+    let attempt = 0;
+    renderDepot({
+      globalRole: "admin",
+      onDelete: async () => {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "permissao negada" }, 403);
+        if (attempt === 2) return jsonResp({ error: "mod ainda vinculado a instancia" }, 409);
+        return jsonResp({ error: "daemon indisponivel" }, 503);
+      },
+    });
+
+    const localRow = (await screen.findByText("Custom Local")).closest("tr")!;
+    const delBtn = within(localRow).getByRole("button", { name: "Excluir" });
+
+    // 403 -> auth
+    await user.click(delBtn);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Excluir mod" }));
+    const e403 = await screen.findByRole("alert");
+    expect(e403.getAttribute("data-error-kind")).toBe("auth");
+    expect(e403.textContent).toMatch(/Acesso restrito/);
+
+    // 409 -> conflict
+    await user.click(delBtn);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Excluir mod" }));
+    const e409 = await screen.findByRole("alert");
+    expect(e409.getAttribute("data-error-kind")).toBe("conflict");
+    expect(e409.textContent).toMatch(/Conflito/);
+
+    // 503 -> network
+    await user.click(delBtn);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Excluir mod" }));
+    const e503 = await screen.findByRole("alert");
+    expect(e503.getAttribute("data-error-kind")).toBe("network");
+    expect(e503.textContent).toMatch(/Serviço indisponível/);
   });
 });

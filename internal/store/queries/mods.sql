@@ -165,3 +165,9 @@ UPDATE mod_versions SET status = 'gc_pending' WHERE workshop_id = ? AND version 
 
 -- name: DeleteModVersion :exec
 DELETE FROM mod_versions WHERE workshop_id = ? AND version = ?;
+
+-- name: DeleteModVersionsByWorkshopID :exec
+DELETE FROM mod_versions WHERE workshop_id = ?;
+
+-- name: DeleteMod :execrows
+DELETE FROM mods WHERE workshop_id = ?;

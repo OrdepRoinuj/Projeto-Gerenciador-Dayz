@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   checkAllMods,
+  deleteDepotMod,
   importLocalMod,
   repairMod,
   updateMod,
@@ -276,6 +277,21 @@ export function Depot() {
     },
   });
 
+  const deleteMut = useMutation({
+    mutationFn: (workshopId: string) => deleteDepotMod(workshopId),
+    onSuccess: (res) => {
+      setUiErr(null);
+      setBanner({
+        text: `${res.name || res.workshop_id} excluído do depósito (${res.versions_removed} versão(ões), ${mb(res.freed_bytes)} liberados).`,
+      });
+      void qc.invalidateQueries({ queryKey: ["depot"] });
+    },
+    onError: (err) => {
+      setBanner(null);
+      setUiErr(classifyError(err));
+    },
+  });
+
   const updatePendingMut = useMutation({
     mutationFn: () => updatePendingMods(),
     onSuccess: (res) => {
@@ -366,6 +382,16 @@ export function Depot() {
     if (ok) repairMut.mutate(g.id);
   };
 
+  const runDelete = async (g: Group) => {
+    const ok = await confirm({
+      title: `Excluir ${g.name || g.id} do depósito?`,
+      message: `Remove permanentemente todas as ${g.versions.length} versão(ões) (${mb(g.size)}) de @${g.id} do depósito. Permitido apenas porque nenhuma instância está vinculada. Nenhuma instância ativa ou missão será alterada.`,
+      danger: true,
+      confirmLabel: "Excluir mod",
+    });
+    if (ok) deleteMut.mutate(g.id);
+  };
+
   const queryErr = q.isError ? classifyError(q.error) : null;
 
   return (
@@ -445,6 +471,9 @@ export function Depot() {
               const queued = optimistic && !terminalJobIds.has(optimistic.job_id) ? optimistic : undefined;
               const isUpdatingThis = updateOneMut.isPending && updateOneMut.variables === g.id;
               const isRepairingThis = repairMut.isPending && repairMut.variables === g.id;
+              const isDeletingThis = deleteMut.isPending && deleteMut.variables === g.id;
+              const usedBy = [...new Set(g.versions.flatMap((v) => v.used_by ?? []))];
+              const unlinked = usedBy.length === 0;
               const steamUnavailable = g.remoteStatus === "removed" || g.remoteStatus === "private";
               const wsUrl = workshopItemUrl(g.id, g.source);
               const activeLabel = activeJob
@@ -495,7 +524,15 @@ export function Depot() {
                       ))}
                     </div>
                   </td>
-                  <td className="small">{[...new Set(g.versions.flatMap((v) => v.used_by ?? []))].join(", ") || <span className="muted">nenhuma</span>}</td>
+                  <td className="small">
+                    {usedBy.length > 0 ? (
+                      usedBy.join(", ")
+                    ) : (
+                      <span className="badge idle" title="Nenhuma instância vinculada — pode ser excluído do depósito">
+                        Sem instâncias
+                      </span>
+                    )}
+                  </td>
                   <td className="mono small">{mb(g.size)}</td>
                   {canAdmin && (
                     <td className="row-actions">
@@ -504,7 +541,7 @@ export function Depot() {
                           <button
                             type="button"
                             className="btn"
-                            disabled={isUpdatingThis || isRepairingThis || steamUnavailable || Boolean(activeJob)}
+                            disabled={isUpdatingThis || isRepairingThis || isDeletingThis || steamUnavailable || Boolean(activeJob)}
                             onClick={() => updateOneMut.mutate(g.id)}
                           >
                             {isUpdatingThis ? "Enfileirando…" : "Atualizar"}
@@ -512,12 +549,22 @@ export function Depot() {
                           <button
                             type="button"
                             className="btn"
-                            disabled={isRepairingThis || isUpdatingThis || steamUnavailable || Boolean(activeJob?.repair)}
+                            disabled={isRepairingThis || isUpdatingThis || isDeletingThis || steamUnavailable || Boolean(activeJob?.repair)}
                             onClick={() => void runRepair(g)}
                           >
                             {isRepairingThis ? "Reparando…" : "Reparar"}
                           </button>
                         </>
+                      )}
+                      {unlinked && (
+                        <button
+                          type="button"
+                          className="btn danger"
+                          disabled={isDeletingThis || isUpdatingThis || isRepairingThis || Boolean(activeJob)}
+                          onClick={() => void runDelete(g)}
+                        >
+                          {isDeletingThis ? "Excluindo…" : "Excluir"}
+                        </button>
                       )}
                       {jobDisplay && <span className="small muted mono">{jobDisplay}</span>}
                     </td>

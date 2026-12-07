@@ -1029,6 +1029,18 @@ export function repairMod(workshopId: string): Promise<ModRepairResult> {
   return api<ModRepairResult>(`/v1/mods/${encodeURIComponent(workshopId)}/repair`, { method: "POST" });
 }
 
+export interface ModDeleteResult {
+  workshop_id: string;
+  name?: string;
+  source?: string;
+  versions_removed: number;
+  freed_bytes: number;
+}
+
+export function deleteDepotMod(workshopId: string): Promise<ModDeleteResult> {
+  return api<ModDeleteResult>(`/v1/mods/${encodeURIComponent(workshopId)}`, { method: "DELETE" });
+}
+
 export interface LocalModImportRequest {
   slug: string;
   path: string;

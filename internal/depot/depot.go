@@ -304,6 +304,119 @@ func withinDir(base, target string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func withinDirFold(base, target string) bool {
+	return withinDir(strings.ToLower(filepath.Clean(base)), strings.ToLower(filepath.Clean(target)))
+}
+
+func sameOrWithinDirFold(base, target string) bool {
+	b := strings.ToLower(filepath.Clean(base))
+	t := strings.ToLower(filepath.Clean(target))
+	return b == t || withinDir(b, t)
+}
+
+func isSymlinkOrJunction(path string) bool {
+	if IsJunction(path) {
+		return true
+	}
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode()&os.ModeSymlink != 0
+}
+
+// FindModJunction verifica se serverDir possui alguma junction gerenciada (@*) apontando para
+// o diretorio do mod no deposito (<depot>/mods/<workshopID>) ou qualquer versao dentro dele.
+// Devolve o nome da pasta (@...) e true quando ha junction em uso.
+func FindModJunction(serverDir, depotDir, workshopID string) (string, bool, error) {
+	if !validateSegment(workshopID) {
+		return "", false, fmt.Errorf("depot: identificador invalido %q", workshopID)
+	}
+	absServer, err := filepath.Abs(serverDir)
+	if err != nil {
+		return "", false, fmt.Errorf("depot: caminho server invalido: %w", err)
+	}
+	absDepot, err := filepath.Abs(depotDir)
+	if err != nil {
+		return "", false, fmt.Errorf("depot: caminho depot invalido: %w", err)
+	}
+	modDir := filepath.Join(absDepot, "mods", workshopID)
+	realModDir := evalOrClean(modDir)
+
+	entries, err := os.ReadDir(absServer)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("depot: lendo %s: %w", absServer, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "@") {
+			continue
+		}
+		link := filepath.Join(absServer, name)
+		if !IsJunction(link) {
+			continue
+		}
+		target, err := ReadJunction(link)
+		if err != nil {
+			if errors.Is(err, ErrNotJunction) {
+				continue
+			}
+			return "", false, err
+		}
+		cleanTarget := filepath.Clean(target)
+		if sameOrWithinDirFold(modDir, cleanTarget) || sameOrWithinDirFold(realModDir, evalOrClean(cleanTarget)) {
+			return name, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// RemoveModDir remove com seguranca os diretorios de versoes e a pasta do mod dentro de
+// <depot>/mods/<workshopID>. Recusa qualquer caminho fora do deposito ou que seja junction/symlink.
+func RemoveModDir(depotDir, workshopID string, versionPaths []string) error {
+	if !validateSegment(workshopID) {
+		return fmt.Errorf("depot: identificador invalido %q", workshopID)
+	}
+	absDepot, err := filepath.Abs(depotDir)
+	if err != nil {
+		return fmt.Errorf("depot: caminho depot invalido: %w", err)
+	}
+	modsRoot := filepath.Join(absDepot, "mods")
+	modDir := filepath.Join(modsRoot, workshopID)
+	if !withinDirFold(modsRoot, modDir) {
+		return fmt.Errorf("depot: pasta do mod %s esta fora de %s; nada removido", workshopID, modsRoot)
+	}
+	if isSymlinkOrJunction(modDir) {
+		return fmt.Errorf("depot: pasta do mod %s e um link/junction e nao sera removida", modDir)
+	}
+	for _, vp := range versionPaths {
+		if strings.TrimSpace(vp) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(vp)
+		if err != nil || !withinDirFold(modsRoot, abs) {
+			return fmt.Errorf("depot: versao %s esta fora de %s; nada removido", vp, modsRoot)
+		}
+		if isSymlinkOrJunction(abs) {
+			return fmt.Errorf("depot: versao %s e um link/junction e nao sera removida", abs)
+		}
+		if err := os.RemoveAll(abs); err != nil {
+			return fmt.Errorf("depot: removendo versao %s: %w", abs, err)
+		}
+	}
+	if _, err := os.Lstat(modDir); err == nil {
+		if isSymlinkOrJunction(modDir) {
+			return fmt.Errorf("depot: pasta do mod %s e um link/junction e nao sera removida", modDir)
+		}
+		if err := os.RemoveAll(modDir); err != nil {
+			return fmt.Errorf("depot: removendo pasta do mod %s: %w", modDir, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("depot: inspecionando %s: %w", modDir, err)
+	}
+	return nil
+}
+
 func evalOrClean(p string) string {
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(r)
