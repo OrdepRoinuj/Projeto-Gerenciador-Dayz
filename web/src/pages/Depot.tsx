@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -10,9 +10,11 @@ import {
   updateMod,
   updatePendingMods,
   type DepotVersion,
+  type Job,
   type ModUpdateResult,
 } from "../api";
 import { useAuth } from "../auth";
+import { workshopItemUrl } from "../format";
 import { atLeast } from "../roles";
 import { useDialogs } from "../components/Dialogs";
 
@@ -81,7 +83,7 @@ export function Depot() {
   const [filter, setFilter] = useState("");
   const [banner, setBanner] = useState<{ text: string; showQueue?: boolean } | null>(null);
   const [uiErr, setUiErr] = useState<UiError | null>(null);
-  const [rowJobs, setRowJobs] = useState<Record<string, { job_id: string; label: string }>>({});
+  const [rowJobs, setRowJobs] = useState<Record<string, { job_id: string; label: string; repair: boolean }>>({});
   const [localModalOpen, setLocalModalOpen] = useState(false);
   const [localSlug, setLocalSlug] = useState("");
   const [localPath, setLocalPath] = useState("");
@@ -89,7 +91,47 @@ export function Depot() {
   const [localModalErr, setLocalModalErr] = useState<UiError | null>(null);
 
   const q = useQuery({ queryKey: ["depot"], queryFn: () => api<DepotVersion[]>("/v1/depot"), refetchInterval: 30_000 });
+  const jobsQ = useQuery({
+    queryKey: ["jobs", "steamcmd"],
+    queryFn: () => api<Job[]>("/v1/jobs?queue=steamcmd&limit=50"),
+    refetchInterval: 15_000,
+  });
   const canAdmin = atLeast(me?.global_role, "admin");
+
+  const { activeJobByMod, terminalJobIds } = useMemo(() => {
+    const active = new Map<string, Job>();
+    const terminal = new Set<string>();
+    for (const j of jobsQ.data ?? []) {
+      const isActive = j.status === "running" || j.status === "queued";
+      if (!isActive) {
+        terminal.add(j.id);
+        continue;
+      }
+      if (j.type !== "download_mod" || !j.workshop_id) continue;
+      const cur = active.get(j.workshop_id);
+      if (!cur || (cur.status !== "running" && j.status === "running")) {
+        active.set(j.workshop_id, j);
+      }
+    }
+    return { activeJobByMod: active, terminalJobIds: terminal };
+  }, [jobsQ.data]);
+
+  // Limpa indicadores locais otimistas assim que o job correspondente atinge estado terminal.
+  useEffect(() => {
+    if (terminalJobIds.size === 0) return;
+    setRowJobs((prev) => {
+      let changed = false;
+      const next: Record<string, { job_id: string; label: string; repair: boolean }> = {};
+      for (const [wid, info] of Object.entries(prev)) {
+        if (terminalJobIds.has(info.job_id)) {
+          changed = true;
+          continue;
+        }
+        next[wid] = info;
+      }
+      return changed ? next : prev;
+    });
+  }, [terminalJobIds]);
 
   const importLocalMut = useMutation({
     mutationFn: () =>
@@ -186,6 +228,7 @@ export function Depot() {
         [res.workshop_id]: {
           job_id: res.job_id,
           label: res.deduplicated ? `já na fila (${res.job_id})` : `job ${res.job_id}`,
+          repair: false,
         },
       }));
       setBanner({
@@ -214,7 +257,7 @@ export function Depot() {
           : `reparo (${res.job_id})`;
       setRowJobs((prev) => ({
         ...prev,
-        [res.workshop_id]: { job_id: res.job_id, label: rowLabel },
+        [res.workshop_id]: { job_id: res.job_id, label: rowLabel, repair: true },
       }));
       setBanner({
         text: res.promoted
@@ -237,11 +280,12 @@ export function Depot() {
     mutationFn: () => updatePendingMods(),
     onSuccess: (res) => {
       setUiErr(null);
-      const next: Record<string, { job_id: string; label: string }> = {};
+      const next: Record<string, { job_id: string; label: string; repair: boolean }> = {};
       for (const item of [...res.enqueued, ...res.deduplicated] as ModUpdateResult[]) {
         next[item.workshop_id] = {
           job_id: item.job_id,
           label: item.deduplicated ? `já na fila (${item.job_id})` : `job ${item.job_id}`,
+          repair: false,
         };
       }
       if (Object.keys(next).length > 0) {
@@ -396,19 +440,42 @@ export function Depot() {
           </thead>
           <tbody>
             {groups.map((g) => {
-              const queued = rowJobs[g.id];
+              const activeJob = activeJobByMod.get(g.id);
+              const optimistic = rowJobs[g.id];
+              const queued = optimistic && !terminalJobIds.has(optimistic.job_id) ? optimistic : undefined;
               const isUpdatingThis = updateOneMut.isPending && updateOneMut.variables === g.id;
               const isRepairingThis = repairMut.isPending && repairMut.variables === g.id;
               const steamUnavailable = g.remoteStatus === "removed" || g.remoteStatus === "private";
+              const wsUrl = workshopItemUrl(g.id, g.source);
+              const activeLabel = activeJob
+                ? activeJob.repair
+                  ? activeJob.status === "running"
+                    ? `Reparando…${activeJob.progress_pct != null ? ` ${activeJob.progress_pct}%` : ""}`
+                    : "Reparando… (na fila)"
+                  : activeJob.status === "running"
+                    ? `Atualizando…${activeJob.progress_pct != null ? ` ${activeJob.progress_pct}%` : ""}`
+                    : "Atualizando… (na fila)"
+                : null;
+              const jobDisplay = activeJob ? `job ${activeJob.id}` : queued?.label;
               return (
                 <tr key={g.id}>
                   <td>
-                    <strong>{g.name || g.id}</strong>
+                    {wsUrl ? (
+                      <strong>
+                        <a href={wsUrl} target="_blank" rel="noopener noreferrer" className="strong-link" title="Abrir no Steam Workshop">
+                          {g.name || g.id}
+                        </a>
+                      </strong>
+                    ) : (
+                      <strong>{g.name || g.id}</strong>
+                    )}
                     <div className="mono small muted">@{g.id}</div>
                   </td>
                   <td>{g.source}</td>
                   <td>
-                    {g.source === "local" ? (
+                    {activeLabel ? (
+                      <span className="badge warn">{activeLabel}</span>
+                    ) : g.source === "local" ? (
                       <span className="badge idle">Local</span>
                     ) : g.remoteStatus !== "ok" ? (
                       <span className="badge bad">Workshop: {g.remoteStatus}</span>
@@ -437,7 +504,7 @@ export function Depot() {
                           <button
                             type="button"
                             className="btn"
-                            disabled={isUpdatingThis || isRepairingThis || steamUnavailable}
+                            disabled={isUpdatingThis || isRepairingThis || steamUnavailable || Boolean(activeJob)}
                             onClick={() => updateOneMut.mutate(g.id)}
                           >
                             {isUpdatingThis ? "Enfileirando…" : "Atualizar"}
@@ -445,14 +512,14 @@ export function Depot() {
                           <button
                             type="button"
                             className="btn"
-                            disabled={isRepairingThis || isUpdatingThis || steamUnavailable}
+                            disabled={isRepairingThis || isUpdatingThis || steamUnavailable || Boolean(activeJob?.repair)}
                             onClick={() => void runRepair(g)}
                           >
                             {isRepairingThis ? "Reparando…" : "Reparar"}
                           </button>
                         </>
                       )}
-                      {queued && <span className="small muted mono">{queued.label}</span>}
+                      {jobDisplay && <span className="small muted mono">{jobDisplay}</span>}
                     </td>
                   )}
                 </tr>

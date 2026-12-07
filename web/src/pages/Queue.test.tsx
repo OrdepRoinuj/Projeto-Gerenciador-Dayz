@@ -405,4 +405,52 @@ describe("Queue e SteamCmdConsole", () => {
     expect(await screen.findByText(/Serviço indisponível \(503\)/)).toBeTruthy();
     expect(screen.queryByText(/Acesso restrito: sua conta não possui permissão/)).toBeNull();
   });
+
+  it("exibe rotulo reparar mod e workshop_id para jobs download_mod com repair=true", async () => {
+    mockAuthFetch("admin", (url) => {
+      if (url.includes("/v1/jobs")) {
+        return jsonResp([
+          {
+            id: "01REPAIRRUN",
+            queue: "steamcmd",
+            instance_id: null,
+            type: "download_mod",
+            status: "running",
+            progress_pct: 60,
+            workshop_id: "1559212036",
+            repair: true,
+            error: null,
+            requested_by: "admin_pedro",
+            created_at: 1_764_700_000_000,
+            started_at: 1_764_700_001_000,
+            finished_at: null,
+          },
+          {
+            id: "01REPAIRDONE",
+            queue: "steamcmd",
+            instance_id: null,
+            type: "download_mod",
+            status: "completed",
+            progress_pct: 100,
+            workshop_id: "1564026768",
+            repair: true,
+            error: null,
+            requested_by: "admin_pedro",
+            created_at: 1_764_699_000_000,
+            started_at: 1_764_699_001_000,
+            finished_at: 1_764_699_010_000,
+          },
+        ] satisfies Job[]);
+      }
+      if (url.includes("/v1/updates/schedule")) {
+        return jsonResp(makeSchedule());
+      }
+      return null;
+    });
+
+    renderQueue();
+    expect(await screen.findAllByText("reparar mod")).toHaveLength(2);
+    expect(screen.getByText("@1559212036")).toBeTruthy();
+    expect(screen.getByText("depósito · @1564026768")).toBeTruthy();
+  });
 });

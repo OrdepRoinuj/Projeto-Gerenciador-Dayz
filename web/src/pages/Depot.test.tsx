@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "../auth";
 import { DialogsProvider } from "../components/Dialogs";
 import { Depot } from "./Depot";
-import type { DepotVersion, RoleName } from "../api";
+import type { DepotVersion, Job, RoleName } from "../api";
 
 function jsonResp(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
@@ -59,6 +59,7 @@ function makeVersions(): DepotVersion[] {
 interface RenderOpts {
   globalRole?: RoleName;
   versions?: DepotVersion[];
+  jobs?: Job[] | (() => Job[]);
   onCheck?: () => Promise<Response>;
   onUpdateOne?: (id: string) => Promise<Response>;
   onUpdatePending?: () => Promise<Response>;
@@ -83,6 +84,10 @@ function renderDepot(opts: RenderOpts = {}) {
     }
     if (url.endsWith("/v1/depot") && (!init?.method || init.method === "GET")) {
       return jsonResp(opts.versions ?? makeVersions());
+    }
+    if (url.includes("/v1/jobs") && (!init?.method || init.method === "GET")) {
+      const list = typeof opts.jobs === "function" ? opts.jobs() : (opts.jobs ?? []);
+      return jsonResp(list);
     }
     if (url.endsWith("/v1/mods/check") && init?.method === "POST") {
       return opts.onCheck
@@ -122,7 +127,7 @@ function renderDepot(opts: RenderOpts = {}) {
   });
 
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const view = render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/ops/depot"]}>
         <AuthProvider>
@@ -136,6 +141,7 @@ function renderDepot(opts: RenderOpts = {}) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...view, qc };
 }
 
 describe("Depot — Atualizar Mod (individual e em lote)", () => {
@@ -313,5 +319,79 @@ describe("Depot — Atualizar Mod (individual e em lote)", () => {
     expect(status.textContent).toContain("local_server_tweaks");
     expect(status.textContent).toContain("sha256-1234567890abcdef");
     expect(screen.queryByRole("dialog", { name: "Incluir mod local" })).toBeNull();
+  });
+
+  it("exibe link externo do Steam Workshop apenas para mods nao locais", async () => {
+    renderDepot({ globalRole: "viewer" });
+    const cfLink = (await screen.findByRole("link", { name: "CF" })) as HTMLAnchorElement;
+    expect(cfLink.href).toBe("https://steamcommunity.com/sharedfiles/filedetails/?id=1559212036");
+    expect(cfLink.target).toBe("_blank");
+    expect(cfLink.rel).toContain("noopener");
+    expect(cfLink.rel).toContain("noreferrer");
+
+    // Mod local nao possui link para o Steam Workshop.
+    expect(screen.getByText("Custom Local")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Custom Local" })).toBeNull();
+  });
+
+  it("exibe status dinamico Atualizando/Reparando na linha e limpa o job ao concluir", async () => {
+    let currentJobs: Job[] = [
+      {
+        id: "job_run_cf",
+        queue: "steamcmd",
+        instance_id: null,
+        type: "download_mod",
+        status: "running",
+        progress_pct: 45,
+        workshop_id: "1559212036",
+        repair: false,
+        error: null,
+        requested_by: "admin",
+        created_at: Date.now(),
+        started_at: Date.now(),
+        finished_at: null,
+      },
+      {
+        id: "job_rep_cot",
+        queue: "steamcmd",
+        instance_id: null,
+        type: "download_mod",
+        status: "running",
+        progress_pct: 70,
+        workshop_id: "1564026768",
+        repair: true,
+        error: null,
+        requested_by: "admin",
+        created_at: Date.now(),
+        started_at: Date.now(),
+        finished_at: null,
+      },
+    ];
+
+    const { qc } = renderDepot({
+      globalRole: "admin",
+      jobs: () => currentJobs,
+    });
+
+    const cfRow = (await screen.findByRole("link", { name: "CF" })).closest("tr")!;
+    const cotRow = screen.getByRole("link", { name: "Community-Online-Tools" }).closest("tr")!;
+
+    expect(await within(cfRow).findByText("Atualizando… 45%")).toBeTruthy();
+    expect(within(cfRow).getByText("job job_run_cf")).toBeTruthy();
+    expect((within(cfRow).getByRole("button", { name: "Atualizar" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(cfRow).getByRole("button", { name: "Reparar" }) as HTMLButtonElement).disabled).toBe(false);
+
+    expect(within(cotRow).getByText("Reparando… 70%")).toBeTruthy();
+    expect(within(cotRow).getByText("job job_rep_cot")).toBeTruthy();
+    expect((within(cotRow).getByRole("button", { name: "Reparar" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Simula conclusao dos jobs (como ocorre via /api/events -> invalidateQueries): display e badge voltam ao normal.
+    currentJobs = currentJobs.map((j) => ({ ...j, status: "completed", progress_pct: 100, finished_at: Date.now() }));
+    await qc.invalidateQueries({ queryKey: ["jobs"] });
+
+    expect(await within(cfRow).findByText("Atualização disponível")).toBeTruthy();
+    expect(within(cfRow).queryByText("job job_run_cf")).toBeNull();
+    expect(within(cotRow).getByText("Atualizado")).toBeTruthy();
+    expect(within(cotRow).queryByText("job job_rep_cot")).toBeNull();
   });
 });

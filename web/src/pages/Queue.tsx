@@ -26,6 +26,11 @@ const jobLabel: Record<string, string> = {
   download_mod: "baixar mod",
 };
 
+function jobTypeText(j: Job): string {
+  if (j.type === "download_mod" && j.repair) return "reparar mod";
+  return jobLabel[j.type] ?? j.type;
+}
+
 const statusText: Record<string, string> = {
   queued: "na fila",
   running: "em execução",
@@ -414,8 +419,18 @@ export function Queue() {
           {active.map((j) => (
             <li key={j.id} className={j.status === "running" ? "job running" : "job"}>
               <div className="job-row">
-                <span className="chip type">{jobLabel[j.type] ?? j.type}</span>
-                <span className="job-target">{j.instance_id ? <Link to={`/ops/instances/${j.instance_id}`}>{j.instance_id}</Link> : "depósito"}</span>
+                <span className="chip type">{jobTypeText(j)}</span>
+                <span className="job-target">
+                  {j.instance_id ? (
+                    <Link to={`/ops/instances/${j.instance_id}`}>{j.instance_id}</Link>
+                  ) : j.workshop_id ? (
+                    <>
+                      depósito · <span className="mono">@{j.workshop_id}</span>
+                    </>
+                  ) : (
+                    "depósito"
+                  )}
+                </span>
                 <span className="muted small">
                   {j.status === "running" ? `${j.progress_pct ?? 0}% · há ${duration(now - (j.started_at ?? now))}` : "aguardando"}
                 </span>
@@ -459,8 +474,8 @@ export function Queue() {
               .map((j) => (
                 <tr key={j.id}>
                   <td className="mono small">{hhmm(j.created_at)}</td>
-                  <td>{jobLabel[j.type] ?? j.type}</td>
-                  <td>{j.instance_id ?? "depósito"}</td>
+                  <td>{jobTypeText(j)}</td>
+                  <td>{j.instance_id ?? (j.workshop_id ? `depósito · @${j.workshop_id}` : "depósito")}</td>
                   <td>
                     <span className={`badge ${tone(j.status)}`}>{statusText[j.status] ?? j.status}</span>
                   </td>

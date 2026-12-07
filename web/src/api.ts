@@ -98,6 +98,8 @@ export interface Job {
   type: string;
   status: string;
   progress_pct: number | null;
+  workshop_id?: string;
+  repair?: boolean;
   error: string | null;
   requested_by: string;
   created_at: number;
