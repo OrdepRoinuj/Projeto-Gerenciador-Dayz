@@ -132,3 +132,170 @@ func TestCancelOnlyQueued(t *testing.T) {
 	err = q.Cancel(ctx, "NAOEXISTE")
 	assert.Equal(t, cli.ExitUsage, cli.Code(err))
 }
+
+func TestBatchGroupingPriorityOrderAndMaxBatch(t *testing.T) {
+	st, q := setup(t)
+	q.SetPaused(true)
+
+	var mu sync.Mutex
+	var trace []string
+
+	q.Register("download_mod", func(_ context.Context, j dbq.Job, progress func(int)) error {
+		mu.Lock()
+		trace = append(trace, "one:"+j.PayloadJson)
+		mu.Unlock()
+		progress(100)
+		return nil
+	})
+	q.RegisterBatch("download_mod", 2, func(_ context.Context, batch []jobs.BatchJob) error {
+		ids := make([]string, 0, len(batch))
+		for _, item := range batch {
+			ids = append(ids, item.Job.PayloadJson)
+			item.Progress(100)
+			item.Finish(nil)
+		}
+		mu.Lock()
+		trace = append(trace, "batch:"+joinCSV(ids))
+		mu.Unlock()
+		return nil
+	})
+	q.Register("deploy", func(_ context.Context, j dbq.Job, _ func(int)) error {
+		mu.Lock()
+		trace = append(trace, "deploy:"+j.PayloadJson)
+		mu.Unlock()
+		return nil
+	})
+
+	ctx := context.Background()
+	a, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "1"}, RequestedBy: "system"})
+	b, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "2"}, RequestedBy: "system"})
+	c, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "3"}, RequestedBy: "system"})
+	d, _ := q.Add(ctx, jobs.Enqueue{JobType: "deploy", Payload: "srv", RequestedBy: "system"})
+	e, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "4"}, RequestedBy: "system"})
+	f, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "5"}, RequestedBy: "system"})
+	u1, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Urgent: true, Payload: map[string]string{"workshop_id": "10"}, RequestedBy: "system"})
+	u2, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Urgent: true, Payload: map[string]string{"workshop_id": "11"}, RequestedBy: "system"})
+
+	runQueue(t, q)
+	q.SetPaused(false)
+
+	for _, id := range []string{a, b, c, d, e, f, u1, u2} {
+		j := waitTerminal(t, st, id)
+		assert.Equal(t, jobs.StatusCompleted, j.Status)
+	}
+
+	assert.Equal(t, []string{
+		`batch:{"workshop_id":"10"},{"workshop_id":"11"}`,
+		`batch:{"workshop_id":"1"},{"workshop_id":"2"}`,
+		`one:{"workshop_id":"3"}`,
+		`deploy:"srv"`,
+		`batch:{"workshop_id":"4"},{"workshop_id":"5"}`,
+	}, trace, "agrupa por prioridade e tipo sem furar fila nem atravessar deploy")
+}
+
+func TestBatchDeduplicatesWorkshopIDAndReadsPromotedPayload(t *testing.T) {
+	st, q := setup(t)
+	q.SetPaused(true)
+
+	var mu sync.Mutex
+	var batches [][]string
+	q.Register("download_mod", func(_ context.Context, j dbq.Job, _ func(int)) error {
+		mu.Lock()
+		batches = append(batches, []string{"one:" + j.PayloadJson})
+		mu.Unlock()
+		return nil
+	})
+	q.RegisterBatch("download_mod", 10, func(_ context.Context, batch []jobs.BatchJob) error {
+		cur := make([]string, 0, len(batch))
+		for _, it := range batch {
+			cur = append(cur, it.Job.PayloadJson)
+			it.Finish(nil)
+		}
+		mu.Lock()
+		batches = append(batches, cur)
+		mu.Unlock()
+		return nil
+	})
+
+	ctx := context.Background()
+	j1, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]any{"workshop_id": "100"}, RequestedBy: "system"})
+	j2, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]any{"workshop_id": "100"}, RequestedBy: "system"})
+	j3, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]any{"workshop_id": "200"}, RequestedBy: "system"})
+	j4, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]any{"workshop_id": "300"}, RequestedBy: "system"})
+
+	// Cancela j4 e promove j3 para repair antes de despausar.
+	require.NoError(t, q.Cancel(ctx, j4))
+	n, err := st.W.PromoteModDownloadToRepair(ctx, dbq.PromoteModDownloadToRepairParams{
+		PayloadJson: `{"workshop_id":"200","repair":true}`,
+		ID:          j3,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+
+	runQueue(t, q)
+	q.SetPaused(false)
+
+	for _, id := range []string{j1, j2, j3} {
+		assert.Equal(t, jobs.StatusCompleted, waitTerminal(t, st, id).Status)
+	}
+	j4row, err := st.R.GetJob(ctx, j4)
+	require.NoError(t, err)
+	assert.Equal(t, jobs.StatusCancelled, j4row.Status)
+
+	// j1 nao pode entrar no mesmo lote que j2 (mesmo workshop_id), entao j1 roda unitario
+	// e j2 + j3 rodam juntos com o payload promovido de j3.
+	require.Len(t, batches, 2)
+	assert.Equal(t, []string{`one:{"workshop_id":"100"}`}, batches[0])
+	assert.Equal(t, []string{`{"workshop_id":"100"}`, `{"workshop_id":"200","repair":true}`}, batches[1])
+}
+
+func TestBatchEarlyFinishAndShutdownLeavesPendingRunning(t *testing.T) {
+	st, q := setup(t)
+	q.SetPaused(true)
+
+	firstDone := make(chan struct{})
+	q.RegisterBatch("download_mod", 10, func(ctx context.Context, batch []jobs.BatchJob) error {
+		require.Len(t, batch, 2)
+		batch[0].Progress(100)
+		batch[0].Finish(nil)
+		close(firstDone)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	ctx := context.Background()
+	j1, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "1"}, RequestedBy: "system"})
+	j2, _ := q.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: map[string]string{"workshop_id": "2"}, RequestedBy: "system"})
+
+	qctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { q.Run(qctx); close(done) }()
+	q.SetPaused(false)
+
+	<-firstDone
+	// Primeiro item ja esta completed enquanto o segundo ainda esta running.
+	row1, err := st.R.GetJob(ctx, j1)
+	require.NoError(t, err)
+	assert.Equal(t, jobs.StatusCompleted, row1.Status)
+	row2, err := st.R.GetJob(ctx, j2)
+	require.NoError(t, err)
+	assert.Equal(t, jobs.StatusRunning, row2.Status)
+
+	// Shutdown do daemon: j2 permanece running para reconciliacao posterior.
+	cancel()
+	<-done
+	row2, err = st.R.GetJob(ctx, j2)
+	require.NoError(t, err)
+	assert.Equal(t, jobs.StatusRunning, row2.Status)
+}
+
+func joinCSV(ss []string) string {
+	out := ""
+	for i, s := range ss {
+		if i > 0 {
+			out += ","
+		}
+		out += s
+	}
+	return out
+}

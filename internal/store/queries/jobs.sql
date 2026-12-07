@@ -10,6 +10,13 @@ WHERE queue = ? AND status = 'queued'
 ORDER BY priority DESC, seq ASC
 LIMIT 1;
 
+-- name: ListQueuedJobs :many
+-- Le os proximos jobs enfileirados em ordem de prioridade e FIFO para formacao de lote.
+SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at FROM jobs
+WHERE queue = ? AND status = 'queued'
+ORDER BY priority DESC, seq ASC
+LIMIT ?;
+
 -- name: StartJob :execrows
 UPDATE jobs SET status = 'running', attempt = attempt + 1, started_at = ?
 WHERE id = ? AND status = 'queued';

@@ -672,17 +672,149 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 		return err
 	}
 
+	items, err := readAppWorkshopACF(cache)
+	if err != nil {
+		return fmt.Errorf("download de %s concluido, mas %w", pl.WorkshopID, err)
+	}
+	return m.publishDownloadedMod(ctx, cache, pl, items, progress)
+}
+
+// DownloadBatch executa multiplos jobs download_mod em uma unica chamada/autenticacao do SteamCMD,
+// publica imediatamente os itens integros e faz fallback individual apenas para itens que falharem
+// (exceto em falhas fatais de sessao/espaco em disco ou cancelamento do contexto).
+func (m *Manager) DownloadBatch(ctx context.Context, batch []jobs.BatchJob) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if m.Cfg.SteamUser == "" {
+		for _, item := range batch {
+			item.Finish(ErrNoSteamUser)
+		}
+		return ErrNoSteamUser
+	}
+	cache := filepath.Join(m.Cfg.DepotDir, "cache")
+	if err := os.MkdirAll(cache, 0o750); err != nil {
+		for _, item := range batch {
+			item.Finish(err)
+		}
+		return err
+	}
+
+	type batchEntry struct {
+		item jobs.BatchJob
+		pl   downloadPayload
+	}
+	valid := make([]*batchEntry, 0, len(batch))
+	workshopIDs := make([]string, 0, len(batch))
+	jobIDByWorkshop := make(map[string]string, len(batch))
+	entryByWorkshop := make(map[string]*batchEntry, len(batch))
+
+	for _, item := range batch {
+		var pl downloadPayload
+		if err := json.Unmarshal([]byte(item.Job.PayloadJson), &pl); err != nil || pl.WorkshopID == "" {
+			item.Finish(fmt.Errorf("payload de download invalido: %s", item.Job.PayloadJson))
+			continue
+		}
+		if pl.Repair {
+			src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
+			_ = os.RemoveAll(src)
+		}
+		e := &batchEntry{item: item, pl: pl}
+		valid = append(valid, e)
+		workshopIDs = append(workshopIDs, pl.WorkshopID)
+		jobIDByWorkshop[pl.WorkshopID] = item.Job.ID
+		entryByWorkshop[pl.WorkshopID] = e
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if len(valid) == 1 {
+		err := m.Download(ctx, valid[0].item.Job, valid[0].item.Progress)
+		valid[0].item.Finish(err)
+		return nil
+	}
+
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{
+		JobID:     valid[0].item.Job.ID,
+		Operation: "download_mod_batch",
+	})
+	batchRes, runErr := m.Runner.RunWorkshopBatch(
+		runCtx,
+		steamcmd.WorkshopDownloadBatchArgs(cache, m.Cfg.SteamUser, workshopIDs),
+		jobIDByWorkshop,
+		func(workshopID string, pct float64) {
+			if e, ok := entryByWorkshop[workshopID]; ok {
+				e.item.Progress(int(pct * 0.9))
+			}
+		},
+	)
+	if ctx.Err() != nil {
+		for _, e := range valid {
+			e.item.Finish(ctx.Err())
+		}
+		return ctx.Err()
+	}
+	if batchRes.Fatal != nil && !batchRes.Fatal.Transient {
+		for _, e := range valid {
+			e.item.Finish(batchRes.Fatal)
+		}
+		return nil
+	}
+	if runErr != nil && batchRes.Fatal == nil {
+		// Falha ao iniciar o processo do SteamCMD (ex.: binario ausente); sem sentido tentar N vezes.
+		var se *steamcmd.Error
+		if !errors.As(runErr, &se) {
+			for _, e := range valid {
+				e.item.Finish(runErr)
+			}
+			return nil
+		}
+	}
+
+	acfItems, acfErr := readAppWorkshopACF(cache)
+	var fallback []*batchEntry
+	for _, e := range valid {
+		if acfErr == nil && batchRes.Succeeded[e.pl.WorkshopID] {
+			if err := m.publishDownloadedMod(ctx, cache, e.pl, acfItems, e.item.Progress); err == nil {
+				e.item.Finish(nil)
+				continue
+			} else {
+				m.log().Warn("publicacao pos-lote falhou; tentando fallback individual",
+					"job", e.item.Job.ID, "workshop_id", e.pl.WorkshopID, "err", err)
+			}
+		}
+		fallback = append(fallback, e)
+	}
+
+	for _, e := range fallback {
+		if ctx.Err() != nil {
+			e.item.Finish(ctx.Err())
+			continue
+		}
+		m.log().Info("executando fallback individual de download_mod",
+			"job", e.item.Job.ID, "workshop_id", e.pl.WorkshopID, "repair", e.pl.Repair)
+		err := m.Download(ctx, e.item.Job, e.item.Progress)
+		e.item.Finish(err)
+	}
+	return nil
+}
+
+func readAppWorkshopACF(cache string) (map[string]steamcmd.WorkshopItem, error) {
 	// §4.3 passo 2: a versao e o timeupdated GRAVADO pelo SteamCMD, nao o da Web API.
 	acf := filepath.Join(cache, "steamapps", "workshop", "appworkshop_221100.acf")
 	f, err := os.Open(acf)
 	if err != nil {
-		return fmt.Errorf("download de %s concluido, mas %s nao existe: %w", pl.WorkshopID, acf, err)
+		return nil, fmt.Errorf("%s nao existe: %w", acf, err)
 	}
 	items, err := steamcmd.ParseAppWorkshop(f)
 	_ = f.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return items, nil
+}
+
+func (m *Manager) publishDownloadedMod(ctx context.Context, cache string, pl downloadPayload, items map[string]steamcmd.WorkshopItem, progress func(int)) error {
 	it, ok := items[pl.WorkshopID]
 	if !ok || it.TimeUpdated == "" {
 		return fmt.Errorf("o .acf nao registra o item %s", pl.WorkshopID)
@@ -692,6 +824,7 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 		return fmt.Errorf("timeupdated invalido no .acf: %q", it.TimeUpdated)
 	}
 
+	src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
 	publishedVersion := it.TimeUpdated
 	var pub depot.Published
 	var linked []dbq.ListInstancesUsingModRow

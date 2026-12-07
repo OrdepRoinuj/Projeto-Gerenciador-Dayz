@@ -502,3 +502,76 @@ func TestImportLocalHardenedValidation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "conteudo-v1", string(got))
 }
+
+func TestDownloadBatchSingleInvocationPartialPublishAndFallback(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	e.m.Queue.SetPaused(true)
+	e.m.Queue.RegisterBatch("download_mod", jobs.DefaultMaxBatch, e.m.DownloadBatch)
+
+	invFile := filepath.Join(e.dir, "invocations.log")
+	t.Setenv("ORD_FAKE_WS_INVOCATIONS", invFile)
+	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(e.dir, "state"))
+	// O mod 1564026768 falha uma vez no lote e deve recuperar via fallback individual.
+	t.Setenv("ORD_FAKE_WS_FAIL_ONCE_IDS", "1564026768")
+
+	ctx := context.Background()
+	ids := []string{"1559212036", "1564026768", "1565871491"}
+	jobIDs := make([]string, 0, len(ids))
+	for _, wid := range ids {
+		res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: wid, Type: "mod", RequestedBy: "admin"})
+		require.NoError(t, err)
+		require.NotEmpty(t, res.JobID)
+		jobIDs = append(jobIDs, res.JobID)
+	}
+
+	e.m.Queue.SetPaused(false)
+	for _, jid := range jobIDs {
+		j := e.waitJob(t, jid)
+		assert.Equal(t, jobs.StatusCompleted, j.Status, "job %s err=%v", jid, j.ErrorMessage)
+		require.NotNil(t, j.ProgressPct)
+		assert.EqualValues(t, 100, *j.ProgressPct)
+	}
+
+	// Todos os 3 mods publicados no deposito.
+	for _, wid := range ids {
+		ver, err := e.st.R.LatestReadyVersion(ctx, wid)
+		require.NoError(t, err)
+		assert.Equal(t, "1731004800", ver)
+	}
+
+	// Confirma apenas 2 invocacoes do SteamCMD: 1 lote com os 3 + 1 fallback individual do item falho.
+	raw, err := os.ReadFile(invFile)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	require.Equal(t, []string{"1559212036,1564026768,1565871491", "1564026768"}, lines)
+}
+
+func TestDownloadBatchFatalSteamGuardSkipsFallback(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	e.m.Queue.SetPaused(true)
+	e.m.Queue.RegisterBatch("download_mod", jobs.DefaultMaxBatch, e.m.DownloadBatch)
+
+	invFile := filepath.Join(e.dir, "invocations_guard.log")
+	t.Setenv("ORD_FAKE_WS_INVOCATIONS", invFile)
+	t.Setenv("ORD_FAKE_STEAM_MODE", "guard")
+
+	ctx := context.Background()
+	r1, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+	r2, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1564026768", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+
+	e.m.Queue.SetPaused(false)
+	for _, jid := range []string{r1.JobID, r2.JobID} {
+		j := e.waitJob(t, jid)
+		assert.Equal(t, jobs.StatusFailed, j.Status)
+		require.NotNil(t, j.ErrorMessage)
+		assert.Equal(t, steamcmd.FailSteamGuard, *j.ErrorMessage)
+	}
+
+	// Falha fatal de sessao nao pode disparar fallback individual (evita lockout na Steam).
+	raw, err := os.ReadFile(invFile)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	require.Equal(t, []string{"1559212036,1564026768"}, lines)
+}

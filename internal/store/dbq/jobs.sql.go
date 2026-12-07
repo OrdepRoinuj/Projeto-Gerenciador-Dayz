@@ -210,6 +210,58 @@ func (q *Queries) ListFailedJobsSince(ctx context.Context, finishedAt *int64) ([
 	return items, nil
 }
 
+const listQueuedJobs = `-- name: ListQueuedJobs :many
+SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at FROM jobs
+WHERE queue = ? AND status = 'queued'
+ORDER BY priority DESC, seq ASC
+LIMIT ?
+`
+
+type ListQueuedJobsParams struct {
+	Queue string
+	Limit int64
+}
+
+// Le os proximos jobs enfileirados em ordem de prioridade e FIFO para formacao de lote.
+func (q *Queries) ListQueuedJobs(ctx context.Context, arg ListQueuedJobsParams) ([]Job, error) {
+	rows, err := q.db.QueryContext(ctx, listQueuedJobs, arg.Queue, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Job{}
+	for rows.Next() {
+		var i Job
+		if err := rows.Scan(
+			&i.Seq,
+			&i.ID,
+			&i.Queue,
+			&i.InstanceID,
+			&i.JobType,
+			&i.Status,
+			&i.Priority,
+			&i.Attempt,
+			&i.ProgressPct,
+			&i.PayloadJson,
+			&i.ErrorMessage,
+			&i.RequestedBy,
+			&i.CreatedAt,
+			&i.StartedAt,
+			&i.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecentJobs = `-- name: ListRecentJobs :many
 SELECT seq, id, queue, instance_id, job_type, status, priority, attempt, progress_pct, payload_json, error_message, requested_by, created_at, started_at, finished_at
 FROM jobs WHERE queue = ? ORDER BY seq DESC LIMIT ?
