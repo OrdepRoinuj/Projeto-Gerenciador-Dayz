@@ -62,6 +62,8 @@ interface RenderOpts {
   onCheck?: () => Promise<Response>;
   onUpdateOne?: (id: string) => Promise<Response>;
   onUpdatePending?: () => Promise<Response>;
+  onRepair?: (id: string) => Promise<Response>;
+  onImportLocal?: (body: { slug: string; path: string; name?: string }) => Promise<Response>;
 }
 
 function renderDepot(opts: RenderOpts = {}) {
@@ -104,6 +106,18 @@ function renderDepot(opts: RenderOpts = {}) {
             skipped: {},
           }, 202);
     }
+    const repOne = url.match(/\/v1\/mods\/([^/]+)\/repair$/);
+    if (repOne && init?.method === "POST") {
+      return opts.onRepair
+        ? opts.onRepair(repOne[1])
+        : jsonResp({ workshop_id: repOne[1], name: "CF", job_id: "job_rep_1", deduplicated: false, promoted: false }, 202);
+    }
+    if (url.endsWith("/v1/mods/local") && init?.method === "POST") {
+      const parsed = init.body ? (JSON.parse(String(init.body)) as { slug: string; path: string; name?: string }) : { slug: "", path: "" };
+      return opts.onImportLocal
+        ? opts.onImportLocal(parsed)
+        : jsonResp({ workshop_id: `local_${parsed.slug}`, version: "sha256-1234567890abcdef" }, 200);
+    }
     return jsonResp({ error: `unhandled ${url}` }, 404);
   });
 
@@ -134,8 +148,10 @@ describe("Depot — Atualizar Mod (individual e em lote)", () => {
     renderDepot({ globalRole: "moderator" });
     expect(await screen.findByText("CF")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Verificar Workshop" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Incluir mod local" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Atualizar pendentes/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Atualizar" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reparar" })).toBeNull();
   });
 
   it("permite verificar Workshop, atualizar mod individual (com deduplicacao) e atualizar pendentes em lote", async () => {
@@ -199,5 +215,103 @@ describe("Depot — Atualizar Mod (individual e em lote)", () => {
     const err503 = await screen.findByRole("alert");
     expect(err503.getAttribute("data-error-kind")).toBe("network");
     expect(err503.textContent).toMatch(/Serviço indisponível/);
+  });
+
+  it("permite Reparar mod Steam com confirmacao explicita e trata conflito 409 (ADR-08)", async () => {
+    const user = userEvent.setup();
+    let calls = 0;
+    renderDepot({
+      globalRole: "admin",
+      onRepair: async (id) => {
+        calls += 1;
+        if (calls === 1) {
+          return jsonResp({ workshop_id: id, name: "CF", job_id: "job_rep_1", deduplicated: false }, 202);
+        }
+        return jsonResp({ error: "ja existe um download em andamento para o mod 1559212036" }, 409);
+      },
+    });
+
+    const cfRow = (await screen.findByText("CF")).closest("tr")!;
+    await user.click(within(cfRow).getByRole("button", { name: "Reparar" }));
+
+    const dlg = await screen.findByRole("dialog", { name: "Reparar CF?" });
+    expect(dlg.textContent).toMatch(/DayZServer_x64\.exe em execução nunca são interrompidos/);
+    await user.click(within(dlg).getByRole("button", { name: "Reparar mod" }));
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/reparo enfileirado \(job job_rep_1\)/);
+
+    // Segunda tentativa retorna 409 Conflict
+    await user.click(within(cfRow).getByRole("button", { name: "Reparar" }));
+    const dlg2 = await screen.findByRole("dialog", { name: "Reparar CF?" });
+    await user.click(within(dlg2).getByRole("button", { name: "Reparar mod" }));
+    const err409 = await screen.findByRole("alert");
+    expect(err409.getAttribute("data-error-kind")).toBe("conflict");
+    expect(err409.textContent).toMatch(/Conflito/);
+  });
+
+  it("permite incluir mod local pelo modal, valida slug/caminho, exibe versao sha256 e trata erros ADR-08", async () => {
+    const user = userEvent.setup();
+    let calls = 0;
+    renderDepot({
+      globalRole: "admin",
+      onImportLocal: async (body) => {
+        calls += 1;
+        if (calls === 1) return jsonResp({ error: "permissao negada" }, 403);
+        if (calls === 2) return jsonResp({ error: "conflito ao publicar" }, 409);
+        if (calls === 3) return jsonResp({ error: "daemon indisponivel" }, 503);
+        return jsonResp({ workshop_id: `local_${body.slug}`, version: "sha256-1234567890abcdef" }, 200);
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Incluir mod local" }));
+    const dlg = await screen.findByRole("dialog", { name: "Incluir mod local" });
+
+    const slugInput = within(dlg).getByPlaceholderText("ex.: server_tweaks");
+    const pathInput = within(dlg).getByPlaceholderText("ex.: D:\\ModsLocais\\ServerTweaks");
+    const nameInput = within(dlg).getByPlaceholderText("ex.: Server Tweaks");
+    const submitBtn = within(dlg).getByRole("button", { name: "Importar para o depósito" });
+
+    // 1. Validacao client-side: slug invalido nao chama API.
+    await user.type(slugInput, "Slug-Invalido");
+    await user.type(pathInput, "D:\\ModsLocais\\Tweaks");
+    await user.click(submitBtn);
+    expect(within(dlg).getByRole("alert").getAttribute("data-error-kind")).toBe("validation");
+    expect(calls).toBe(0);
+
+    // 2. Validacao client-side: traversal '..' nao chama API.
+    await user.clear(slugInput);
+    await user.type(slugInput, "server_tweaks");
+    await user.clear(pathInput);
+    await user.type(pathInput, "D:\\ModsLocais\\..\\segredo");
+    await user.click(submitBtn);
+    expect(within(dlg).getByRole("alert").getAttribute("data-error-kind")).toBe("validation");
+    expect(calls).toBe(0);
+
+    // 3. Caminho valido -> testa 403, 409, 503 e sucesso 200 (ADR-08).
+    await user.clear(pathInput);
+    await user.type(pathInput, "D:\\ModsLocais\\ServerTweaks");
+    await user.type(nameInput, "Server Tweaks");
+
+    await user.click(submitBtn);
+    const e403 = await within(dlg).findByRole("alert");
+    expect(e403.getAttribute("data-error-kind")).toBe("auth");
+    expect(e403.textContent).toMatch(/Acesso restrito/);
+
+    await user.click(submitBtn);
+    const e409 = await within(dlg).findByRole("alert");
+    expect(e409.getAttribute("data-error-kind")).toBe("conflict");
+    expect(e409.textContent).toMatch(/Conflito/);
+
+    await user.click(submitBtn);
+    const e503 = await within(dlg).findByRole("alert");
+    expect(e503.getAttribute("data-error-kind")).toBe("network");
+    expect(e503.textContent).toMatch(/Serviço indisponível/);
+
+    await user.click(submitBtn);
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("local_server_tweaks");
+    expect(status.textContent).toContain("sha256-1234567890abcdef");
+    expect(screen.queryByRole("dialog", { name: "Incluir mod local" })).toBeNull();
   });
 });

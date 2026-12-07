@@ -24,6 +24,17 @@ INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, 
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (workshop_id, version) DO NOTHING;
 
+-- name: UpsertModVersion :exec
+INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at)
+VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)
+ON CONFLICT (workshop_id, version) DO UPDATE SET
+    path = excluded.path,
+    size_bytes = excluded.size_bytes,
+    content_hash = excluded.content_hash,
+    bikeys_json = excluded.bikeys_json,
+    status = 'ready',
+    installed_at = excluded.installed_at;
+
 -- name: GetModVersion :one
 SELECT workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at
 FROM mod_versions WHERE workshop_id = ? AND version = ?;
@@ -83,6 +94,25 @@ WHERE job_type = 'download_mod'
   AND json_extract(payload_json, '$.workshop_id') = CAST(sqlc.arg(workshop_id) AS TEXT)
 ORDER BY seq ASC
 LIMIT 1;
+
+-- name: PendingModDownloadJobByWorkshopID :one
+SELECT id, status, payload_json FROM jobs
+WHERE job_type = 'download_mod'
+  AND status IN ('queued', 'running')
+  AND json_extract(payload_json, '$.workshop_id') = CAST(sqlc.arg(workshop_id) AS TEXT)
+ORDER BY seq ASC
+LIMIT 1;
+
+-- name: PromoteModDownloadToRepair :execrows
+UPDATE jobs SET payload_json = ?
+WHERE id = ? AND status = 'queued' AND job_type = 'download_mod';
+
+-- name: ListInstancesUsingMod :many
+SELECT im.instance_id, i.status, im.active_version, im.pinned_version, im.auto_update, im.enabled
+FROM instance_mods im
+JOIN instances i ON i.id = im.instance_id
+WHERE im.workshop_id = ?
+ORDER BY im.instance_id;
 
 -- name: ListSteamMods :many
 SELECT workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at

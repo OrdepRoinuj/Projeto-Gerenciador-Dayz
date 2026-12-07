@@ -28,6 +28,7 @@ type ModControl interface {
 	Collection(ctx context.Context, ref string) ([]mods.CollectionItem, bool, error)
 	EnqueueUpdate(ctx context.Context, workshopID, requestedBy string) (mods.UpdateResult, error)
 	EnqueuePendingUpdates(ctx context.Context, requestedBy string) (mods.PendingUpdatesResult, error)
+	EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (mods.RepairResult, error)
 }
 
 // UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
@@ -102,6 +103,7 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/mods/check", s.modCheck)
 	mux.HandleFunc("POST /v1/mods/{mod}/update", s.updateMod)
 	mux.HandleFunc("POST /v1/mods/update-pending", s.updatePendingMods)
+	mux.HandleFunc("POST /v1/mods/{mod}/repair", s.repairMod)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/check", s.modCheck)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/sync", s.modSync)
 }
@@ -270,7 +272,7 @@ func (s *Server) importLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, v, err := s.Mods.ImportLocal(s.opCtx(), req.Slug, req.Path, req.Name)
-	s.record(r, "", "mod.import_local", err, map[string]any{"slug": req.Slug, "path": req.Path, "version": v})
+	s.record(r, "", "mod.import_local", err, map[string]any{"slug": req.Slug, "workshop_id": id, "path": req.Path, "version": v})
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -363,6 +365,25 @@ func (s *Server) updatePendingMods(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusAccepted
 	}
 	writeJSON(w, status, res)
+}
+
+func (s *Server) repairMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	modID := r.PathValue("mod")
+	res, err := s.Mods.EnqueueRepair(s.opCtx(), modID, actorOf(r))
+	s.record(r, "", "mod.repair", err, map[string]any{
+		"workshop_id":  modID,
+		"job_id":       res.JobID,
+		"deduplicated": res.Deduplicated,
+		"promoted":     res.Promoted,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
 }
 
 // CollectionResponse e a resposta de GET /v1/workshop/{ref}/collection.

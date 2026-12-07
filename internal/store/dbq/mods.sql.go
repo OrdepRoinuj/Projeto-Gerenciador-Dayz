@@ -275,6 +275,53 @@ func (q *Queries) ListAllModVersions(ctx context.Context) ([]ListAllModVersionsR
 	return items, nil
 }
 
+const listInstancesUsingMod = `-- name: ListInstancesUsingMod :many
+SELECT im.instance_id, i.status, im.active_version, im.pinned_version, im.auto_update, im.enabled
+FROM instance_mods im
+JOIN instances i ON i.id = im.instance_id
+WHERE im.workshop_id = ?
+ORDER BY im.instance_id
+`
+
+type ListInstancesUsingModRow struct {
+	InstanceID    string
+	Status        string
+	ActiveVersion *string
+	PinnedVersion *string
+	AutoUpdate    int64
+	Enabled       int64
+}
+
+func (q *Queries) ListInstancesUsingMod(ctx context.Context, workshopID string) ([]ListInstancesUsingModRow, error) {
+	rows, err := q.db.QueryContext(ctx, listInstancesUsingMod, workshopID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListInstancesUsingModRow{}
+	for rows.Next() {
+		var i ListInstancesUsingModRow
+		if err := rows.Scan(
+			&i.InstanceID,
+			&i.Status,
+			&i.ActiveVersion,
+			&i.PinnedVersion,
+			&i.AutoUpdate,
+			&i.Enabled,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLinkedSteamMods = `-- name: ListLinkedSteamMods :many
 SELECT DISTINCT m.workshop_id FROM mods m JOIN instance_mods im ON im.workshop_id = m.workshop_id
 WHERE m.source = 'steam' ORDER BY m.workshop_id
@@ -565,6 +612,46 @@ func (q *Queries) PendingModDownloadByWorkshopID(ctx context.Context, workshopID
 	return id, err
 }
 
+const pendingModDownloadJobByWorkshopID = `-- name: PendingModDownloadJobByWorkshopID :one
+SELECT id, status, payload_json FROM jobs
+WHERE job_type = 'download_mod'
+  AND status IN ('queued', 'running')
+  AND json_extract(payload_json, '$.workshop_id') = CAST(?1 AS TEXT)
+ORDER BY seq ASC
+LIMIT 1
+`
+
+type PendingModDownloadJobByWorkshopIDRow struct {
+	ID          string
+	Status      string
+	PayloadJson string
+}
+
+func (q *Queries) PendingModDownloadJobByWorkshopID(ctx context.Context, workshopID string) (PendingModDownloadJobByWorkshopIDRow, error) {
+	row := q.db.QueryRowContext(ctx, pendingModDownloadJobByWorkshopID, workshopID)
+	var i PendingModDownloadJobByWorkshopIDRow
+	err := row.Scan(&i.ID, &i.Status, &i.PayloadJson)
+	return i, err
+}
+
+const promoteModDownloadToRepair = `-- name: PromoteModDownloadToRepair :execrows
+UPDATE jobs SET payload_json = ?
+WHERE id = ? AND status = 'queued' AND job_type = 'download_mod'
+`
+
+type PromoteModDownloadToRepairParams struct {
+	PayloadJson string
+	ID          string
+}
+
+func (q *Queries) PromoteModDownloadToRepair(ctx context.Context, arg PromoteModDownloadToRepairParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, promoteModDownloadToRepair, arg.PayloadJson, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const setActiveVersion = `-- name: SetActiveVersion :exec
 UPDATE instance_mods SET active_version = ? WHERE instance_id = ? AND workshop_id = ?
 `
@@ -659,6 +746,41 @@ type UpsertLocalModParams struct {
 
 func (q *Queries) UpsertLocalMod(ctx context.Context, arg UpsertLocalModParams) error {
 	_, err := q.db.ExecContext(ctx, upsertLocalMod, arg.WorkshopID, arg.Name, arg.LocalSourcePath)
+	return err
+}
+
+const upsertModVersion = `-- name: UpsertModVersion :exec
+INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at)
+VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)
+ON CONFLICT (workshop_id, version) DO UPDATE SET
+    path = excluded.path,
+    size_bytes = excluded.size_bytes,
+    content_hash = excluded.content_hash,
+    bikeys_json = excluded.bikeys_json,
+    status = 'ready',
+    installed_at = excluded.installed_at
+`
+
+type UpsertModVersionParams struct {
+	WorkshopID  string
+	Version     string
+	Path        string
+	SizeBytes   int64
+	ContentHash string
+	BikeysJson  string
+	InstalledAt int64
+}
+
+func (q *Queries) UpsertModVersion(ctx context.Context, arg UpsertModVersionParams) error {
+	_, err := q.db.ExecContext(ctx, upsertModVersion,
+		arg.WorkshopID,
+		arg.Version,
+		arg.Path,
+		arg.SizeBytes,
+		arg.ContentHash,
+		arg.BikeysJson,
+		arg.InstalledAt,
+	)
 	return err
 }
 

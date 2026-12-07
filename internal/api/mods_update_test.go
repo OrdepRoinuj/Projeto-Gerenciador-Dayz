@@ -84,10 +84,12 @@ func TestModsUpdateEndpointsRBACAndAudit(t *testing.T) {
 	modTok, _ := h.login("moderador", "senha-mod-12345")
 	admTok, _ := h.login("admin_mods", "senha-adm-12345")
 
-	// Moderator nao pode disparar update individual nem em lote (403).
+	// Moderator nao pode disparar update individual, em lote nem repair (403).
 	resp, _ := h.do("POST", "/v1/mods/1559212036/update", modTok, nil, nil)
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 	resp, _ = h.do("POST", "/v1/mods/update-pending", modTok, nil, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, _ = h.do("POST", "/v1/mods/1559212036/repair", modTok, nil, nil)
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 
 	// Admin dispara update individual (202) e repeticao deduplica.
@@ -116,8 +118,17 @@ func TestModsUpdateEndpointsRBACAndAudit(t *testing.T) {
 	require.Len(t, batch.Deduplicated, 1)
 	assert.Equal(t, "1559212036", batch.Deduplicated[0].WorkshopID)
 
+	// Admin dispara repair para 1559212036: promove o job queued existente para repair.
+	resp, body = h.do("POST", "/v1/mods/1559212036/repair", admTok, nil, nil)
+	require.Equal(t, http.StatusAccepted, resp.StatusCode, string(body))
+	var rep mods.RepairResult
+	require.NoError(t, json.Unmarshal(body, &rep))
+	assert.Equal(t, first.JobID, rep.JobID)
+	assert.True(t, rep.Deduplicated)
+	assert.True(t, rep.Promoted)
+
 	// Cadeia de auditoria integra e eventos gravados.
 	n, err := audit.Verify(ctx, st)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, n, 3)
+	assert.GreaterOrEqual(t, n, 4)
 }

@@ -508,4 +508,128 @@ describe("InstanceDetail — Senha de entrada e Auto restart", () => {
     const alert403 = await screen.findByRole("alert");
     expect(alert403.textContent).toContain("Acesso negado (403)");
   });
+
+  it("permite vincular mod local do deposito e importar+vincular respeitando RBAC e ADR-08", async () => {
+    const user = userEvent.setup();
+
+    const renderModsLocal = (opts: {
+      globalRole?: RoleName;
+      instanceRole?: RoleName;
+      onAddMod?: (body: { ref: string; type: string }) => Promise<Response>;
+      onImportLocal?: (body: { slug: string; path: string; name?: string }) => Promise<Response>;
+    }) => {
+      const globalRole = opts.globalRole ?? "none";
+      const instanceRole = opts.instanceRole ?? "admin";
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+        if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+        if (url.includes("/api/auth/me")) {
+          return jsonResp({
+            kind: "user",
+            id: "u-test",
+            name: "operador",
+            has_totp: true,
+            global_role: globalRole,
+            max_role: globalRole !== "none" ? globalRole : instanceRole,
+            instance_roles: { chernarus_1: instanceRole },
+          });
+        }
+        if (url.endsWith("/v1/instances/chernarus_1")) {
+          return jsonResp(makeInstance(false));
+        }
+        if (url.endsWith("/v1/depot")) {
+          return jsonResp([
+            {
+              workshop_id: "local_meu_mod",
+              name: "Meu Mod Local",
+              source: "local",
+              version: "sha256-abcdef0123456789",
+              path: "C:\\ToxicLoopZ\\depot\\mods\\local_meu_mod\\sha256-abcdef0123456789",
+              size_bytes: 1024,
+              used_by: [],
+              collect: false,
+            },
+          ]);
+        }
+        if (url.endsWith("/v1/mods/local") && init?.method === "POST") {
+          const parsed = init.body ? (JSON.parse(String(init.body)) as { slug: string; path: string; name?: string }) : { slug: "", path: "" };
+          return opts.onImportLocal
+            ? opts.onImportLocal(parsed)
+            : jsonResp({ workshop_id: `local_${parsed.slug}`, version: "sha256-9999999999999999" });
+        }
+        if (url.endsWith("/v1/instances/chernarus_1/mods") && init?.method === "POST") {
+          const parsed = init.body ? (JSON.parse(String(init.body)) as { ref: string; type: string }) : { ref: "", type: "" };
+          return opts.onAddMod
+            ? opts.onAddMod(parsed)
+            : jsonResp({ workshop_id: parsed.ref, name: parsed.ref, active_version: "sha256-abcdef0123456789" });
+        }
+        return jsonResp({ error: `unhandled ${url}` }, 404);
+      });
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/ops/instances/chernarus_1?tab=mods"]}>
+            <AuthProvider>
+              <DialogsProvider>
+                <Routes>
+                  <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+                </Routes>
+              </DialogsProvider>
+            </AuthProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    };
+
+    // 1. Moderator: nao ve a secao Mod local.
+    renderModsLocal({ globalRole: "none", instanceRole: "moderator" });
+    expect(await screen.findByText("Mods (-mod)")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Mod local" })).toBeNull();
+    cleanup();
+
+    // 2. Admin apenas de instancia: pode vincular do deposito, mas nao ve formulario de importar novo mod local.
+    renderModsLocal({ globalRole: "none", instanceRole: "admin" });
+    const localHeading = await screen.findByRole("heading", { name: "Mod local" });
+    const card = localHeading.closest("section")!;
+    expect(within(card).queryByRole("button", { name: "Importar e vincular" })).toBeNull();
+    await waitFor(() => {
+      expect((within(card).getByLabelText("Mod local do depósito") as HTMLSelectElement).value).toBe("local_meu_mod");
+    });
+    await user.click(within(card).getByRole("button", { name: "Vincular mod local" }));
+    const attachedStatus = await within(card).findByRole("status");
+    expect(attachedStatus.textContent).toContain("local_meu_mod");
+    expect(attachedStatus.textContent).toContain("sha256-abcdef0123456789");
+    cleanup();
+
+    // 3. Admin global: importa novo mod local e vincula, alem de diferenciar 403/409/503 (ADR-08).
+    let attempt = 0;
+    renderModsLocal({
+      globalRole: "admin",
+      instanceRole: "admin",
+      onImportLocal: async (body) => {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "permissao negada" }, 403);
+        if (attempt === 2) return jsonResp({ error: "conflito de revisao" }, 409);
+        if (attempt === 3) return jsonResp({ error: "indisponivel" }, 503);
+        return jsonResp({ workshop_id: `local_${body.slug}`, version: "sha256-7777777777777777" });
+      },
+    });
+    const cardGlobal = (await screen.findByRole("heading", { name: "Mod local" })).closest("section")!;
+    await user.type(within(cardGlobal).getByLabelText("Slug do mod local"), "novo_tweaks");
+    await user.type(within(cardGlobal).getByLabelText("Caminho do mod local"), "D:\\ModsLocais\\NovoTweaks");
+    const importBtn = within(cardGlobal).getByRole("button", { name: "Importar e vincular" });
+
+    await user.click(importBtn);
+    expect((await within(cardGlobal).findByRole("alert")).getAttribute("data-error-kind")).toBe("auth");
+
+    await user.click(importBtn);
+    expect((await within(cardGlobal).findByRole("alert")).getAttribute("data-error-kind")).toBe("conflict");
+
+    await user.click(importBtn);
+    expect((await within(cardGlobal).findByRole("alert")).getAttribute("data-error-kind")).toBe("network");
+
+    await user.click(importBtn);
+    const okStatus = await within(cardGlobal).findByRole("status");
+    expect(okStatus.textContent).toContain("local_novo_tweaks");
+    expect(okStatus.textContent).toContain("sha256-7777777777777777");
+  });
 });

@@ -1,12 +1,14 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   ApiError,
   getInstanceMissions,
+  importLocalMod,
   relinkInstance,
   setInstanceMission,
+  type DepotVersion,
   type Instance,
   type ModFull,
   type RelinkResult,
@@ -39,10 +41,40 @@ function errText(e: unknown): string | null {
     if (e.status === 401) return `Não autenticado (401): ${e.message || "sessão expirada; faça login novamente"}`;
     if (e.status === 403) return `Acesso negado (403): ${e.message || "permissão insuficiente para esta ação"}`;
     if (e.status === 409 || e.status === 412) return `Conflito (${e.status}): ${e.message || "instância indisponível para esta operação"}`;
-    if (e.status >= 500) return `Erro do servidor (${e.status}): ${e.message || "falha interna"}`;
+    if (e.status === 0 || e.status >= 500) return `Serviço indisponível — Erro do servidor (${e.status || "rede"}): ${e.message || "falha interna"}`;
     return e.message;
   }
-  return "Falha de rede ao comunicar com o servidor.";
+  return "Serviço indisponível ou falha de rede ao comunicar com o servidor.";
+}
+
+type LocalUiErrorKind = "auth" | "conflict" | "network" | "validation";
+
+function errKind(e: unknown): LocalUiErrorKind {
+  if (e instanceof ApiError) {
+    if (e.status === 401 || e.status === 403) return "auth";
+    if (e.status === 409 || e.status === 412) return "conflict";
+    if (e.status === 0 || e.status >= 500) return "network";
+    return "validation";
+  }
+  return "network";
+}
+
+const LOCAL_SLUG_RE = /^[a-z0-9_]{2,40}$/;
+
+function validateLocalPathClient(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Informe o caminho absoluto da pasta do mod no host.";
+  if (/^(\\\\[.?]\\|\/\/[.?]\/|\\\\|\/\/)/.test(trimmed)) {
+    return "Caminhos de dispositivo ou rede UNC não são aceitos.";
+  }
+  const segs = trimmed.replaceAll("\\", "/").split("/").filter(Boolean);
+  if (segs.includes("..")) {
+    return "O caminho não pode conter '..'.";
+  }
+  if (!(/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("/"))) {
+    return "Informe um caminho absoluto (ex.: D:\\ModsLocais\\MeuMod).";
+  }
+  return null;
 }
 
 function formatRelinkResult(res: RelinkResult): string {
@@ -97,7 +129,7 @@ export function InstanceDetail() {
       </div>
       <div role="tabpanel">
         {tab === "resumo" && <Summary inst={inst} />}
-        {tab === "mods" && <ModsTab inst={inst} canEdit={atLeast(role, "admin")} />}
+        {tab === "mods" && <ModsTab inst={inst} canEdit={atLeast(role, "admin")} canImportLocal={atLeast(me?.global_role, "admin")} />}
         {tab === "config" && <ConfigTab id={inst.id} canEdit={atLeast(role, "admin")} />}
         {tab === "logs" && <ServerConsole instanceId={inst.id} canCommand={atLeast(role, "moderator")} running={inst.runtime.status === "running"} />}
       </div>
@@ -278,7 +310,7 @@ function Fact({ k, v, mono }: { k: string; v: ReactNode; mono?: boolean }) {
   );
 }
 
-function ModsTab({ inst, canEdit }: { inst: Instance; canEdit: boolean }) {
+function ModsTab({ inst, canEdit, canImportLocal }: { inst: Instance; canEdit: boolean; canImportLocal: boolean }) {
   const qc = useQueryClient();
   const mods = inst.mods as ModFull[];
   const stopped = ["stopped", "crashed", "crash_loop"].includes(inst.runtime.status);
@@ -286,9 +318,50 @@ function ModsTab({ inst, canEdit }: { inst: Instance; canEdit: boolean }) {
   const [kind, setKind] = useState<"mod" | "servermod">("mod");
   const [relinkRes, setRelinkRes] = useState<RelinkResult | null>(null);
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
+
+  // Mod local: vincular existente no deposito ou importar novo + vincular
+  const [selectedLocalId, setSelectedLocalId] = useState("");
+  const [localAttachKind, setLocalAttachKind] = useState<"mod" | "servermod">("servermod");
+  const [localSlug, setLocalSlug] = useState("");
+  const [localPath, setLocalPath] = useState("");
+  const [localName, setLocalName] = useState("");
+  const [localImportKind, setLocalImportKind] = useState<"mod" | "servermod">("servermod");
+  const [localBanner, setLocalBanner] = useState<string | null>(null);
+  const [localErr, setLocalErr] = useState<{ kind: LocalUiErrorKind; message: string } | null>(null);
+
+  const depotQ = useQuery({
+    queryKey: ["depot"],
+    queryFn: () => api<DepotVersion[]>("/v1/depot"),
+    enabled: canEdit,
+  });
+
+  const localDepotMods = useMemo(() => {
+    const attached = new Set(mods.map((m) => m.workshop_id));
+    const byId = new Map<string, { id: string; name: string; version: string; attached: boolean }>();
+    for (const v of depotQ.data ?? []) {
+      if (v.source !== "local") continue;
+      if (!byId.has(v.workshop_id)) {
+        byId.set(v.workshop_id, {
+          id: v.workshop_id,
+          name: v.name || v.workshop_id,
+          version: v.version,
+          attached: attached.has(v.workshop_id),
+        });
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [depotQ.data, mods]);
+
+  const availableLocalMods = useMemo(() => localDepotMods.filter((m) => !m.attached), [localDepotMods]);
+  const effectiveLocalId =
+    selectedLocalId && availableLocalMods.some((m) => m.id === selectedLocalId)
+      ? selectedLocalId
+      : (availableLocalMods[0]?.id ?? "");
+
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
     void qc.invalidateQueries({ queryKey: ["instances"] });
+    void qc.invalidateQueries({ queryKey: ["depot"] });
   };
   const relink = useMutation({
     mutationFn: () => relinkInstance(inst.id),
@@ -309,6 +382,76 @@ function ModsTab({ inst, canEdit }: { inst: Instance; canEdit: boolean }) {
       refresh();
     },
   });
+  const attachLocalMut = useMutation({
+    mutationFn: ({ modId, modType }: { modId: string; modType: "mod" | "servermod" }) =>
+      api<{ workshop_id: string; name: string; active_version: string | null }>(`/v1/instances/${inst.id}/mods`, {
+        method: "POST",
+        body: { ref: modId, type: modType },
+      }),
+    onMutate: () => {
+      setLocalErr(null);
+      setLocalBanner(null);
+    },
+    onSuccess: (res) => {
+      setSelectedLocalId("");
+      setLocalBanner(
+        `Mod local ${res.workshop_id} (${res.active_version ?? "sem versão"}) vinculado à instância. Entra em vigor no próximo boot (servidor ativo não foi interrompido).`,
+      );
+      refresh();
+    },
+    onError: (e) => {
+      const msg = errText(e);
+      if (msg) setLocalErr({ kind: errKind(e), message: msg });
+    },
+  });
+  const importAndAttachLocalMut = useMutation({
+    mutationFn: async () => {
+      const imported = await importLocalMod({
+        slug: localSlug.trim(),
+        path: localPath.trim(),
+        name: localName.trim() || undefined,
+      });
+      await api(`/v1/instances/${inst.id}/mods`, {
+        method: "POST",
+        body: { ref: imported.workshop_id, type: localImportKind },
+      });
+      return imported;
+    },
+    onMutate: () => {
+      setLocalErr(null);
+      setLocalBanner(null);
+    },
+    onSuccess: (imported) => {
+      setLocalSlug("");
+      setLocalPath("");
+      setLocalName("");
+      setLocalBanner(
+        `Mod local ${imported.workshop_id} importado (${imported.version}) e vinculado à instância. Entra em vigor no próximo boot (servidor ativo não foi interrompido).`,
+      );
+      refresh();
+    },
+    onError: (e) => {
+      const msg = errText(e);
+      if (msg) setLocalErr({ kind: errKind(e), message: msg });
+    },
+  });
+  const submitImportAndAttach = (e: FormEvent) => {
+    e.preventDefault();
+    const slug = localSlug.trim();
+    if (!LOCAL_SLUG_RE.test(slug)) {
+      setLocalErr({
+        kind: "validation",
+        message: "Slug inválido: use de 2 a 40 caracteres (apenas letras minúsculas, números e _).",
+      });
+      return;
+    }
+    const pathErr = validateLocalPathClient(localPath);
+    if (pathErr) {
+      setLocalErr({ kind: "validation", message: pathErr });
+      return;
+    }
+    importAndAttachLocalMut.mutate();
+  };
   const op = useMutation({
     mutationFn: ({ path, method, body }: { path: string; method: string; body?: unknown }) => api(`/v1/instances/${inst.id}/mods${path}`, { method, body }),
     onSuccess: refresh,
@@ -451,6 +594,114 @@ function ModsTab({ inst, canEdit }: { inst: Instance; canEdit: boolean }) {
           {errText(add.error) && <p className="form-error full">{errText(add.error)}</p>}
           {add.data?.job_id && <p className="ok small full">Download enfileirado (job {add.data.job_id}).</p>}
         </form>
+      )}
+      {canEdit && (
+        <section className="card stack" aria-labelledby="local-mods-card-title">
+          <div>
+            <h2 id="local-mods-card-title">Mod local</h2>
+            <p className="muted small">
+              Vincule um mod local já publicado no depósito (ou importe uma nova pasta local para o depósito imutável). Nunca interrompe nem reinicia <code className="mono">DayZServer_x64.exe</code> em execução.
+            </p>
+          </div>
+          <form
+            className="inline-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!effectiveLocalId) return;
+              attachLocalMut.mutate({ modId: effectiveLocalId, modType: localAttachKind });
+            }}
+          >
+            <select
+              aria-label="Mod local do depósito"
+              value={effectiveLocalId}
+              onChange={(e) => setSelectedLocalId(e.target.value)}
+              disabled={availableLocalMods.length === 0 || attachLocalMut.isPending}
+            >
+              {availableLocalMods.length === 0 ? (
+                <option value="">
+                  {localDepotMods.length > 0 ? "Todos os mods locais do depósito já estão vinculados" : "Nenhum mod local disponível no depósito"}
+                </option>
+              ) : (
+                availableLocalMods.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} (@{m.id} · {m.version})
+                  </option>
+                ))
+              )}
+            </select>
+            <select
+              aria-label="Tipo do mod local"
+              value={localAttachKind}
+              onChange={(e) => setLocalAttachKind(e.target.value as "mod" | "servermod")}
+              disabled={attachLocalMut.isPending}
+            >
+              <option value="mod">mod</option>
+              <option value="servermod">servermod</option>
+            </select>
+            <button
+              type="submit"
+              className="btn"
+              disabled={!effectiveLocalId || attachLocalMut.isPending}
+            >
+              {attachLocalMut.isPending ? "Vinculando…" : "Vincular mod local"}
+            </button>
+          </form>
+          {canImportLocal && (
+            <form className="inline-form" onSubmit={submitImportAndAttach}>
+              <h3 className="full" style={{ margin: "6px 0 0", fontSize: "0.95rem" }}>
+                Importar novo mod local e vincular
+              </h3>
+              <input
+                value={localSlug}
+                onChange={(e) => setLocalSlug(e.target.value)}
+                placeholder="Slug (ex.: server_tweaks)"
+                aria-label="Slug do mod local"
+                autoComplete="off"
+                disabled={importAndAttachLocalMut.isPending}
+                required
+              />
+              <input
+                value={localPath}
+                onChange={(e) => setLocalPath(e.target.value)}
+                placeholder="Caminho absoluto (ex.: D:\ModsLocais\Tweaks)"
+                aria-label="Caminho do mod local"
+                autoComplete="off"
+                disabled={importAndAttachLocalMut.isPending}
+                required
+              />
+              <input
+                value={localName}
+                onChange={(e) => setLocalName(e.target.value)}
+                placeholder="Nome (opcional)"
+                aria-label="Nome do mod local"
+                autoComplete="off"
+                disabled={importAndAttachLocalMut.isPending}
+              />
+              <select
+                aria-label="Tipo ao importar mod local"
+                value={localImportKind}
+                onChange={(e) => setLocalImportKind(e.target.value as "mod" | "servermod")}
+                disabled={importAndAttachLocalMut.isPending}
+              >
+                <option value="mod">mod</option>
+                <option value="servermod">servermod</option>
+              </select>
+              <button type="submit" className="btn primary-btn" disabled={importAndAttachLocalMut.isPending}>
+                {importAndAttachLocalMut.isPending ? "Importando…" : "Importar e vincular"}
+              </button>
+            </form>
+          )}
+          {localBanner && (
+            <p className="ok small" role="status">
+              {localBanner}
+            </p>
+          )}
+          {localErr && (
+            <p className="form-error" role="alert" data-error-kind={localErr.kind}>
+              {localErr.message}
+            </p>
+          )}
+        </section>
       )}
     </div>
   );

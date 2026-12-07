@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type Manager struct {
 	Queue    *jobs.Queue
 	Runner   *steamcmd.Runner
 	Workshop *workshop.Client
+	Relink   func(ctx context.Context, instanceID string) (depot.RelinkResult, error) // opcional: relink pos-reparo em instancias paradas
 	Log      *slog.Logger
 	Now      func() time.Time
 }
@@ -86,6 +88,7 @@ type AddResult struct {
 
 type downloadPayload struct {
 	WorkshopID string `json:"workshop_id"`
+	Repair     bool   `json:"repair,omitempty"`
 }
 
 // Add vincula o mod a instancia. Para mods Steam consulta a Web API (nome, existencia) e,
@@ -193,6 +196,15 @@ type PendingUpdatesResult struct {
 	Skipped      map[string]string `json:"skipped"`
 }
 
+// RepairResult descreve o enfileiramento de reparo (validate + republicacao segura) de um mod.
+type RepairResult struct {
+	WorkshopID   string `json:"workshop_id"`
+	Name         string `json:"name,omitempty"`
+	JobID        string `json:"job_id"`
+	Deduplicated bool   `json:"deduplicated"`
+	Promoted     bool   `json:"promoted,omitempty"`
+}
+
 // EnqueueDownload enfileira download_mod, reaproveitando um download ja pendente do mesmo item.
 func (m *Manager) EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error) {
 	id, _, err := m.enqueueDownload(ctx, workshopID, requestedBy)
@@ -274,6 +286,60 @@ func (m *Manager) EnqueuePendingUpdates(ctx context.Context, requestedBy string)
 		}
 	}
 	return res, nil
+}
+
+// EnqueueRepair enfileira um job download_mod com repair=true (revalidacao SteamCMD + republicacao segura
+// + relink apenas em instancias paradas). Se ja houver job queued para o mesmo mod, promove-o para repair.
+func (m *Manager) EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (RepairResult, error) {
+	workshopID = strings.TrimSpace(workshopID)
+	if workshopID == "" {
+		return RepairResult{}, usage("workshop_id obrigatorio")
+	}
+	mod, err := m.Store.R.GetMod(ctx, workshopID)
+	if err != nil {
+		if IsNotFound(err) {
+			return RepairResult{}, usage("mod %s nao esta cadastrado no deposito", workshopID)
+		}
+		return RepairResult{}, err
+	}
+	if mod.Source != "steam" {
+		return RepairResult{}, usage("mod %s e local e nao pode ser reparado via SteamCMD", workshopID)
+	}
+	if mod.RemoteStatus == "removed" || mod.RemoteStatus == "private" {
+		return RepairResult{}, cli.Codef(cli.ExitPrecondition, "mod %s indisponivel no Workshop (%s)", workshopID, mod.RemoteStatus)
+	}
+
+	if existing, err := m.Store.R.PendingModDownloadJobByWorkshopID(ctx, mod.WorkshopID); err == nil {
+		var pl downloadPayload
+		_ = json.Unmarshal([]byte(existing.PayloadJson), &pl)
+		if pl.Repair {
+			return RepairResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: existing.ID, Deduplicated: true}, nil
+		}
+		if existing.Status == jobs.StatusQueued {
+			promotedPayload, _ := json.Marshal(downloadPayload{WorkshopID: mod.WorkshopID, Repair: true})
+			n, perr := m.Store.W.PromoteModDownloadToRepair(ctx, dbq.PromoteModDownloadToRepairParams{
+				PayloadJson: string(promotedPayload),
+				ID:          existing.ID,
+			})
+			if perr != nil {
+				return RepairResult{}, perr
+			}
+			if n > 0 {
+				return RepairResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: existing.ID, Deduplicated: true, Promoted: true}, nil
+			}
+		}
+		return RepairResult{}, cli.Codef(cli.ExitConflict, "ja existe um download em andamento para o mod %s (job %s); aguarde concluir para reparar", mod.WorkshopID, existing.ID)
+	}
+
+	jobID, err := m.Queue.Add(ctx, jobs.Enqueue{
+		JobType:     "download_mod",
+		Payload:     downloadPayload{WorkshopID: mod.WorkshopID, Repair: true},
+		RequestedBy: requestedBy,
+	})
+	if err != nil {
+		return RepairResult{}, err
+	}
+	return RepairResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: jobID, Deduplicated: false}, nil
 }
 
 // Remove desvincula o mod. As versoes ficam no deposito ate o GC.
@@ -370,28 +436,34 @@ func (m *Manager) Versions(ctx context.Context, workshopID string) ([]dbq.ModVer
 // ImportLocal copia uma pasta para o deposito como local_<slug>/sha256-<hash> (spec §4.3).
 // Reimportar com conteudo novo cria outra versao; a origem nunca e vinculada a uma instancia.
 func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (string, string, error) {
+	slug = strings.TrimSpace(slug)
+	name = strings.TrimSpace(name)
 	if !localSlugRe.MatchString(slug) {
 		return "", "", usage("slug local %q invalido (use ^[a-z0-9_]{2,40}$)", slug)
 	}
-	if !filepath.IsAbs(path) {
-		return "", "", usage("--path precisa ser absoluto")
-	}
-	if st, err := os.Stat(path); err != nil || !st.IsDir() {
-		return "", "", usage("pasta %s nao existe", path)
-	}
-	id := LocalPrefix + slug
-	version, err := depot.LocalVersion(path)
+	cleanPath, err := m.validateLocalSourcePath(path)
 	if err != nil {
 		return "", "", err
 	}
-	pub, err := depot.Publish(m.Cfg.DepotDir, id, version, path)
+	id := LocalPrefix + slug
+	version, err := depot.LocalVersion(cleanPath)
 	if err != nil {
+		if errors.Is(err, depot.ErrInvalidModSource) {
+			return "", "", usage("%v", err)
+		}
+		return "", "", err
+	}
+	pub, err := depot.Publish(m.Cfg.DepotDir, id, version, cleanPath)
+	if err != nil {
+		if errors.Is(err, depot.ErrInvalidModSource) {
+			return "", "", usage("%v", err)
+		}
 		return "", "", err
 	}
 	if name == "" {
 		name = slug
 	}
-	if err := m.Store.W.UpsertLocalMod(ctx, dbq.UpsertLocalModParams{WorkshopID: id, Name: name, LocalSourcePath: &path}); err != nil {
+	if err := m.Store.W.UpsertLocalMod(ctx, dbq.UpsertLocalModParams{WorkshopID: id, Name: name, LocalSourcePath: &cleanPath}); err != nil {
 		return "", "", err
 	}
 	if err := m.recordVersion(ctx, id, version, pub); err != nil {
@@ -400,16 +472,177 @@ func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (str
 	return id, version, nil
 }
 
+func (m *Manager) validateLocalSourcePath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", usage("caminho da pasta local e obrigatorio")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7F {
+			return "", usage("caminho local contem caracteres invalidos")
+		}
+	}
+	if strings.HasPrefix(raw, `\\.\`) || strings.HasPrefix(raw, `\\?\`) ||
+		strings.HasPrefix(raw, "//./") || strings.HasPrefix(raw, "//?/") ||
+		strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, "//") {
+		return "", usage("caminhos de dispositivo ou UNC nao sao aceitos como origem de mod local")
+	}
+	// Bloqueia dois-pontos fora do prefixo de unidade Windows (ex.: ADS "C:\dir:stream" ou dispositivos).
+	colonIdx := strings.IndexRune(raw, ':')
+	if colonIdx != -1 {
+		validDrive := runtime.GOOS == "windows" && colonIdx == 1 &&
+			((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) &&
+			!strings.ContainsRune(raw[2:], ':')
+		if !validDrive {
+			return "", usage("caminho local invalido")
+		}
+	}
+	for _, seg := range splitPathSegments(raw) {
+		if seg == ".." {
+			return "", usage("caminho local nao pode conter segmentos '..'")
+		}
+		if isReservedWindowsDevice(seg) {
+			return "", usage("caminho local contem nome de dispositivo reservado (%s)", seg)
+		}
+	}
+	if !filepath.IsAbs(raw) {
+		return "", usage("--path precisa ser absoluto")
+	}
+	clean := filepath.Clean(raw)
+	if err := checkNoReparseInPath(clean); err != nil {
+		return "", err
+	}
+	if m.Cfg != nil {
+		for _, blocked := range []struct {
+			label string
+			dir   string
+		}{
+			{label: "DataDir", dir: m.Cfg.DataDir},
+			{label: "InstancesDir", dir: m.Cfg.InstancesDir},
+			{label: "DepotDir", dir: m.Cfg.DepotDir},
+		} {
+			if isSameOrWithinPath(blocked.dir, clean) {
+				return "", usage("pasta de origem nao pode estar dentro de %s (%s)", blocked.label, blocked.dir)
+			}
+		}
+	}
+	return clean, nil
+}
+
+func splitPathSegments(p string) []string {
+	norm := strings.ReplaceAll(p, `\`, "/")
+	parts := strings.Split(norm, "/")
+	out := make([]string, 0, len(parts))
+	for _, s := range parts {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isReservedWindowsDevice(seg string) bool {
+	base := strings.TrimRight(seg, ". ")
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkNoReparseInPath(clean string) error {
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	cur := vol + string(filepath.Separator)
+	parts := strings.Split(rest, string(filepath.Separator))
+	var lastInfo os.FileInfo
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return usage("pasta %s nao existe", clean)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || depot.IsJunction(cur) {
+			return usage("caminho local nao pode conter links simbolicos ou junctions: %s", cur)
+		}
+		lastInfo = fi
+	}
+	if lastInfo == nil {
+		fi, err := os.Lstat(clean)
+		if err != nil || !fi.IsDir() {
+			return usage("pasta %s nao existe", clean)
+		}
+		return nil
+	}
+	if !lastInfo.IsDir() {
+		return usage("pasta %s nao existe", clean)
+	}
+	return nil
+}
+
+func isSameOrWithinPath(base, target string) bool {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = resolved
+	}
+	absBase = filepath.Clean(absBase)
+	absTarget = filepath.Clean(absTarget)
+	if runtime.GOOS == "windows" {
+		absBase = strings.ToLower(absBase)
+		absTarget = strings.ToLower(absTarget)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 func (m *Manager) recordVersion(ctx context.Context, id, version string, pub depot.Published) error {
 	keys, _ := json.Marshal(pub.BiKeys)
 	return m.Store.W.InsertModVersion(ctx, dbq.InsertModVersionParams{WorkshopID: id, Version: version, Path: pub.Path,
 		SizeBytes: pub.SizeBytes, ContentHash: pub.ContentHash, BikeysJson: string(keys), InstalledAt: m.now().UnixMilli()})
 }
 
+func (m *Manager) upsertVersion(ctx context.Context, id, version string, pub depot.Published) error {
+	keys, _ := json.Marshal(pub.BiKeys)
+	return m.Store.W.UpsertModVersion(ctx, dbq.UpsertModVersionParams{WorkshopID: id, Version: version, Path: pub.Path,
+		SizeBytes: pub.SizeBytes, ContentHash: pub.ContentHash, BikeysJson: string(keys), InstalledAt: m.now().UnixMilli()})
+}
+
+func isStoppedStatus(status string) bool {
+	return status == "stopped" || status == "crashed" || status == "crash_loop"
+}
+
 // ErrNoSteamUser indica que ORD_STEAM_USER nao foi configurado.
 var ErrNoSteamUser = errors.New("ORD_STEAM_USER nao configurado: defina a conta Steam dona do DayZ e rode 'ord steam auth'")
 
 // Download e o handler de download_mod: SteamCMD no cache, versao lida do .acf, copia para o deposito.
+// Com repair=true, limpa o cache do item antes do validate, republica com seguranca sem tocar em
+// versoes usadas por instancias ativas (ADR-03) e recria links apenas em instancias paradas.
 func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int)) error {
 	var pl downloadPayload
 	if err := json.Unmarshal([]byte(job.PayloadJson), &pl); err != nil || pl.WorkshopID == "" {
@@ -422,7 +655,14 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 	if err := os.MkdirAll(cache, 0o750); err != nil {
 		return err
 	}
-	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{JobID: job.ID, Operation: "download_mod"})
+	src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
+	op := "download_mod"
+	if pl.Repair {
+		op = "repair_mod"
+		// Remove copia antiga do cache do item para forcar download/validacao limpa pelo SteamCMD.
+		_ = os.RemoveAll(src)
+	}
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{JobID: job.ID, Operation: op})
 	_, err := m.Runner.Run(runCtx, steamcmd.WorkshopDownloadArgs(cache, m.Cfg.SteamUser, pl.WorkshopID), func(l steamcmd.Line) {
 		if l.Progress >= 0 {
 			progress(int(l.Progress * 0.9))
@@ -452,22 +692,84 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 		return fmt.Errorf("timeupdated invalido no .acf: %q", it.TimeUpdated)
 	}
 
-	src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
-	pub, err := depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, it.TimeUpdated, src)
-	if err != nil {
-		return err
-	}
-	if err := m.recordVersion(ctx, pl.WorkshopID, it.TimeUpdated, pub); err != nil {
-		return err
+	publishedVersion := it.TimeUpdated
+	var pub depot.Published
+	var linked []dbq.ListInstancesUsingModRow
+	if pl.Repair {
+		linked, err = m.Store.R.ListInstancesUsingMod(ctx, pl.WorkshopID)
+		if err != nil {
+			return err
+		}
+		inUseByActive := false
+		for _, inst := range linked {
+			if !isStoppedStatus(inst.Status) && inst.ActiveVersion != nil && *inst.ActiveVersion == it.TimeUpdated {
+				inUseByActive = true
+				break
+			}
+		}
+		if inUseByActive {
+			// ADR-03: nunca substituir pasta em uso por DayZServer_x64.exe ativo; cria versao imutavel de reparo.
+			hash, herr := depot.TreeHash(src)
+			if herr != nil {
+				return herr
+			}
+			publishedVersion = fmt.Sprintf("%s-repair-%s", it.TimeUpdated, hash[:8])
+			pub, err = depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, publishedVersion, src)
+		} else {
+			pub, err = depot.PublishForce(m.Cfg.DepotDir, pl.WorkshopID, publishedVersion, src)
+		}
+		if err != nil {
+			return err
+		}
+		if err := m.upsertVersion(ctx, pl.WorkshopID, publishedVersion, pub); err != nil {
+			return err
+		}
+	} else {
+		pub, err = depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, publishedVersion, src)
+		if err != nil {
+			return err
+		}
+		if err := m.recordVersion(ctx, pl.WorkshopID, publishedVersion, pub); err != nil {
+			return err
+		}
 	}
 	if err := m.Store.W.BumpRemoteUpdated(ctx, dbq.BumpRemoteUpdatedParams{NewUpdatedAt: ts * 1000, WorkshopID: pl.WorkshopID}); err != nil {
 		return err
 	}
-	if err := m.Store.W.ActivateFirstVersion(ctx, dbq.ActivateFirstVersionParams{ActiveVersion: &it.TimeUpdated, WorkshopID: pl.WorkshopID}); err != nil {
+	if err := m.Store.W.ActivateFirstVersion(ctx, dbq.ActivateFirstVersionParams{ActiveVersion: &publishedVersion, WorkshopID: pl.WorkshopID}); err != nil {
 		return err
 	}
-	m.log().Info("versao publicada no deposito", "workshop_id", pl.WorkshopID, "version", it.TimeUpdated,
-		"existed", pub.Existed, "bikeys", len(pub.BiKeys))
+
+	if pl.Repair {
+		relinked, deferred := 0, 0
+		for _, inst := range linked {
+			if !isStoppedStatus(inst.Status) {
+				deferred++
+				continue
+			}
+			if publishedVersion != it.TimeUpdated && inst.PinnedVersion == nil && (inst.AutoUpdate == 1 || inst.ActiveVersion == nil) {
+				if serr := m.Store.W.SetActiveVersion(ctx, dbq.SetActiveVersionParams{
+					ActiveVersion: &publishedVersion,
+					InstanceID:    inst.InstanceID,
+					WorkshopID:    pl.WorkshopID,
+				}); serr != nil {
+					m.log().Warn("falha ao apontar versao reparada para instancia parada", "instance", inst.InstanceID, "workshop_id", pl.WorkshopID, "err", serr)
+				}
+			}
+			if m.Relink != nil && inst.Enabled == 1 {
+				if _, rerr := m.Relink(ctx, inst.InstanceID); rerr != nil {
+					m.log().Warn("relink pos-reparo falhou na instancia parada", "instance", inst.InstanceID, "workshop_id", pl.WorkshopID, "err", rerr)
+				} else {
+					relinked++
+				}
+			}
+		}
+		m.log().Info("reparo de mod concluido", "workshop_id", pl.WorkshopID, "version", publishedVersion,
+			"relinked_instances", relinked, "deferred_active_instances", deferred, "bikeys", len(pub.BiKeys))
+	} else {
+		m.log().Info("versao publicada no deposito", "workshop_id", pl.WorkshopID, "version", publishedVersion,
+			"existed", pub.Existed, "bikeys", len(pub.BiKeys))
+	}
 	progress(100)
 	return nil
 }

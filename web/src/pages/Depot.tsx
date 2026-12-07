@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   ApiError,
   checkAllMods,
+  importLocalMod,
+  repairMod,
   updateMod,
   updatePendingMods,
   type DepotVersion,
@@ -49,6 +51,24 @@ function classifyError(err: unknown): UiError {
   return { kind: "network", message: "Serviço indisponível ou falha de rede ao comunicar com o daemon." };
 }
 
+const LOCAL_SLUG_RE = /^[a-z0-9_]{2,40}$/;
+
+function validateLocalPathClient(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Informe o caminho absoluto da pasta do mod no host.";
+  if (/^(\\\\[.?]\\|\/\/[.?]\/|\\\\|\/\/)/.test(trimmed)) {
+    return "Caminhos de dispositivo ou rede UNC não são aceitos.";
+  }
+  const segs = trimmed.replaceAll("\\", "/").split("/").filter(Boolean);
+  if (segs.includes("..")) {
+    return "O caminho não pode conter '..'.";
+  }
+  if (!(/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("/"))) {
+    return "Informe um caminho absoluto (ex.: D:\\ModsLocais\\MeuMod).";
+  }
+  return null;
+}
+
 function formatCheckedAt(ms: number | null): string {
   if (!ms) return "nunca verificado";
   return new Date(ms).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -61,10 +81,69 @@ export function Depot() {
   const [filter, setFilter] = useState("");
   const [banner, setBanner] = useState<{ text: string; showQueue?: boolean } | null>(null);
   const [uiErr, setUiErr] = useState<UiError | null>(null);
-  const [rowJobs, setRowJobs] = useState<Record<string, ModUpdateResult>>({});
+  const [rowJobs, setRowJobs] = useState<Record<string, { job_id: string; label: string }>>({});
+  const [localModalOpen, setLocalModalOpen] = useState(false);
+  const [localSlug, setLocalSlug] = useState("");
+  const [localPath, setLocalPath] = useState("");
+  const [localName, setLocalName] = useState("");
+  const [localModalErr, setLocalModalErr] = useState<UiError | null>(null);
 
   const q = useQuery({ queryKey: ["depot"], queryFn: () => api<DepotVersion[]>("/v1/depot"), refetchInterval: 30_000 });
   const canAdmin = atLeast(me?.global_role, "admin");
+
+  const importLocalMut = useMutation({
+    mutationFn: () =>
+      importLocalMod({
+        slug: localSlug.trim(),
+        path: localPath.trim(),
+        name: localName.trim() || undefined,
+      }),
+    onSuccess: (res) => {
+      setLocalModalOpen(false);
+      setLocalSlug("");
+      setLocalPath("");
+      setLocalName("");
+      setLocalModalErr(null);
+      setUiErr(null);
+      setBanner({
+        text: `Mod local ${res.workshop_id} importado no depósito (versão ${res.version}).`,
+      });
+      void qc.invalidateQueries({ queryKey: ["depot"] });
+    },
+    onError: (err) => {
+      setLocalModalErr(classifyError(err));
+    },
+  });
+
+  const openLocalModal = () => {
+    setLocalModalErr(null);
+    setLocalModalOpen(true);
+  };
+
+  const closeLocalModal = () => {
+    if (importLocalMut.isPending) return;
+    setLocalModalOpen(false);
+    setLocalModalErr(null);
+  };
+
+  const submitLocalImport = (e: FormEvent) => {
+    e.preventDefault();
+    const slug = localSlug.trim();
+    if (!LOCAL_SLUG_RE.test(slug)) {
+      setLocalModalErr({
+        kind: "validation",
+        message: "Slug inválido: use de 2 a 40 caracteres (apenas letras minúsculas, números e _).",
+      });
+      return;
+    }
+    const pathErr = validateLocalPathClient(localPath);
+    if (pathErr) {
+      setLocalModalErr({ kind: "validation", message: pathErr });
+      return;
+    }
+    setLocalModalErr(null);
+    importLocalMut.mutate();
+  };
 
   const gc = useMutation({
     mutationFn: (dryRun: boolean) => api<DepotVersion[] | null>("/v1/depot/gc", { method: "POST", body: { dry_run: dryRun } }),
@@ -102,7 +181,13 @@ export function Depot() {
     mutationFn: (workshopId: string) => updateMod(workshopId),
     onSuccess: (res) => {
       setUiErr(null);
-      setRowJobs((prev) => ({ ...prev, [res.workshop_id]: res }));
+      setRowJobs((prev) => ({
+        ...prev,
+        [res.workshop_id]: {
+          job_id: res.job_id,
+          label: res.deduplicated ? `já na fila (${res.job_id})` : `job ${res.job_id}`,
+        },
+      }));
       setBanner({
         text: res.deduplicated
           ? `${res.name || res.workshop_id}: download já estava na fila (job ${res.job_id}).`
@@ -118,13 +203,46 @@ export function Depot() {
     },
   });
 
+  const repairMut = useMutation({
+    mutationFn: (workshopId: string) => repairMod(workshopId),
+    onSuccess: (res) => {
+      setUiErr(null);
+      const rowLabel = res.promoted
+        ? `reparo promovido (${res.job_id})`
+        : res.deduplicated
+          ? `reparo já na fila (${res.job_id})`
+          : `reparo (${res.job_id})`;
+      setRowJobs((prev) => ({
+        ...prev,
+        [res.workshop_id]: { job_id: res.job_id, label: rowLabel },
+      }));
+      setBanner({
+        text: res.promoted
+          ? `${res.name || res.workshop_id}: download na fila promovido para reparo com validate (job ${res.job_id}).`
+          : res.deduplicated
+            ? `${res.name || res.workshop_id}: reparo já estava na fila (job ${res.job_id}).`
+            : `${res.name || res.workshop_id}: reparo enfileirado (job ${res.job_id}). Instâncias paradas terão links recriados automaticamente; ativas não serão interrompidas.`,
+        showQueue: true,
+      });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
+      void qc.invalidateQueries({ queryKey: ["depot"] });
+    },
+    onError: (err) => {
+      setBanner(null);
+      setUiErr(classifyError(err));
+    },
+  });
+
   const updatePendingMut = useMutation({
     mutationFn: () => updatePendingMods(),
     onSuccess: (res) => {
       setUiErr(null);
-      const next: Record<string, ModUpdateResult> = {};
-      for (const item of [...res.enqueued, ...res.deduplicated]) {
-        next[item.workshop_id] = item;
+      const next: Record<string, { job_id: string; label: string }> = {};
+      for (const item of [...res.enqueued, ...res.deduplicated] as ModUpdateResult[]) {
+        next[item.workshop_id] = {
+          job_id: item.job_id,
+          label: item.deduplicated ? `já na fila (${item.job_id})` : `job ${item.job_id}`,
+        };
       }
       if (Object.keys(next).length > 0) {
         setRowJobs((prev) => ({ ...prev, ...next }));
@@ -194,6 +312,16 @@ export function Depot() {
     if (ok) gc.mutate(false);
   };
 
+  const runRepair = async (g: Group) => {
+    const ok = await confirm({
+      title: `Reparar ${g.name || g.id}?`,
+      message:
+        "Força a revalidação/re-download (validate) pelo SteamCMD mesmo que a versão já exista no depósito e reconstrói as junctions NTFS apenas nas instâncias paradas vinculadas. Processos DayZServer_x64.exe em execução nunca são interrompidos ou reiniciados (aplicam no próximo boot).",
+      confirmLabel: "Reparar mod",
+    });
+    if (ok) repairMut.mutate(g.id);
+  };
+
   const queryErr = q.isError ? classifyError(q.error) : null;
 
   return (
@@ -209,6 +337,9 @@ export function Depot() {
           <input type="search" placeholder="Buscar mod" aria-label="Buscar mod" value={filter} onChange={(e) => setFilter(e.target.value)} />
           {canAdmin && (
             <>
+              <button type="button" className="btn" onClick={openLocalModal}>
+                Incluir mod local
+              </button>
               <button type="button" className="btn" disabled={checkMut.isPending} onClick={() => checkMut.mutate()}>
                 {checkMut.isPending ? "Verificando…" : "Verificar Workshop"}
               </button>
@@ -267,6 +398,8 @@ export function Depot() {
             {groups.map((g) => {
               const queued = rowJobs[g.id];
               const isUpdatingThis = updateOneMut.isPending && updateOneMut.variables === g.id;
+              const isRepairingThis = repairMut.isPending && repairMut.variables === g.id;
+              const steamUnavailable = g.remoteStatus === "removed" || g.remoteStatus === "private";
               return (
                 <tr key={g.id}>
                   <td>
@@ -300,20 +433,26 @@ export function Depot() {
                   {canAdmin && (
                     <td className="row-actions">
                       {g.source === "steam" && (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={isUpdatingThis || g.remoteStatus === "removed" || g.remoteStatus === "private"}
-                          onClick={() => updateOneMut.mutate(g.id)}
-                        >
-                          {isUpdatingThis ? "Enfileirando…" : "Atualizar"}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={isUpdatingThis || isRepairingThis || steamUnavailable}
+                            onClick={() => updateOneMut.mutate(g.id)}
+                          >
+                            {isUpdatingThis ? "Enfileirando…" : "Atualizar"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={isRepairingThis || isUpdatingThis || steamUnavailable}
+                            onClick={() => void runRepair(g)}
+                          >
+                            {isRepairingThis ? "Reparando…" : "Reparar"}
+                          </button>
+                        </>
                       )}
-                      {queued && (
-                        <span className="small muted mono">
-                          {queued.deduplicated ? `já na fila (${queued.job_id})` : `job ${queued.job_id}`}
-                        </span>
-                      )}
+                      {queued && <span className="small muted mono">{queued.label}</span>}
                     </td>
                   )}
                 </tr>
@@ -329,6 +468,68 @@ export function Depot() {
           </tbody>
         </table>
       </div>
+      {localModalOpen && (
+        <div className="menu-backdrop" onMouseDown={(e) => e.target === e.currentTarget && closeLocalModal()}>
+          <form
+            className="dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Incluir mod local"
+            onSubmit={submitLocalImport}
+            onKeyDown={(e) => e.key === "Escape" && closeLocalModal()}
+          >
+            <h2>Incluir mod local</h2>
+            <p className="muted small">
+              Copia uma pasta local do host para uma versão imutável <code className="mono">sha256-…</code> no depósito (nunca vincula a pasta de origem diretamente e não reinicia instâncias ativas).
+            </p>
+            <label>
+              Slug (<code className="mono">local_&lt;slug&gt;</code>)
+              <input
+                value={localSlug}
+                onChange={(e) => setLocalSlug(e.target.value)}
+                placeholder="ex.: server_tweaks"
+                autoComplete="off"
+                disabled={importLocalMut.isPending}
+                required
+              />
+            </label>
+            <label>
+              Caminho absoluto no host
+              <input
+                value={localPath}
+                onChange={(e) => setLocalPath(e.target.value)}
+                placeholder="ex.: D:\ModsLocais\ServerTweaks"
+                autoComplete="off"
+                disabled={importLocalMut.isPending}
+                required
+              />
+            </label>
+            <label>
+              Nome de exibição (opcional)
+              <input
+                value={localName}
+                onChange={(e) => setLocalName(e.target.value)}
+                placeholder="ex.: Server Tweaks"
+                autoComplete="off"
+                disabled={importLocalMut.isPending}
+              />
+            </label>
+            {localModalErr && (
+              <p className="dialog-error" role="alert" data-error-kind={localModalErr.kind}>
+                {localModalErr.message}
+              </p>
+            )}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={closeLocalModal} disabled={importLocalMut.isPending}>
+                Cancelar
+              </button>
+              <button type="submit" className="btn primary-btn" disabled={importLocalMut.isPending}>
+                {importLocalMut.isPending ? "Importando…" : "Importar para o depósito"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </>
   );
 }

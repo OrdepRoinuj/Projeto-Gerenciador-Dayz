@@ -1011,8 +1011,35 @@ export function updateMod(workshopId: string): Promise<ModUpdateResult> {
   return api<ModUpdateResult>(`/v1/mods/${encodeURIComponent(workshopId)}/update`, { method: "POST" });
 }
 
+export interface ModRepairResult {
+  workshop_id: string;
+  name?: string;
+  job_id: string;
+  deduplicated: boolean;
+  promoted?: boolean;
+}
+
 export function updatePendingMods(): Promise<PendingModUpdatesResult> {
   return api<PendingModUpdatesResult>("/v1/mods/update-pending", { method: "POST" });
+}
+
+export function repairMod(workshopId: string): Promise<ModRepairResult> {
+  return api<ModRepairResult>(`/v1/mods/${encodeURIComponent(workshopId)}/repair`, { method: "POST" });
+}
+
+export interface LocalModImportRequest {
+  slug: string;
+  path: string;
+  name?: string;
+}
+
+export interface LocalModImported {
+  workshop_id: string;
+  version: string;
+}
+
+export function importLocalMod(req: LocalModImportRequest): Promise<LocalModImported> {
+  return api<LocalModImported>("/v1/mods/local", { method: "POST", body: req });
 }
 
 export type UpdateCheckScope = "all" | "mods" | "server";
