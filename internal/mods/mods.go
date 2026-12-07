@@ -356,6 +356,271 @@ func (m *Manager) Remove(ctx context.Context, instance, workshopID string) error
 	})
 }
 
+// InstanceModInput descreve o estado desejado de um mod na instancia em PUT /v1/instances/{id}/mods.
+type InstanceModInput struct {
+	Ref           string  `json:"ref"`                      // workshop_id, URL do Workshop ou local_<slug>
+	Type          string  `json:"type"`                     // "mod" | "servermod"
+	Enabled       *bool   `json:"enabled,omitempty"`        // nil = true
+	Keys          *bool   `json:"keys,omitempty"`           // nil = padrao (mod: true, servermod: false) para novos mods
+	PinnedVersion *string `json:"pinned_version,omitempty"` // nil ou "" = sem pin
+}
+
+// ApplyInstanceModsRequest e o corpo de PUT /v1/instances/{id}/mods.
+type ApplyInstanceModsRequest struct {
+	Instance    string             `json:"-"`
+	Mods        []InstanceModInput `json:"mods"`
+	RequestedBy string             `json:"-"`
+}
+
+// ApplyInstanceModsDownload descreve um download enfileirado apos aplicar mudancas de mods.
+type ApplyInstanceModsDownload struct {
+	WorkshopID   string `json:"workshop_id"`
+	JobID        string `json:"job_id"`
+	Deduplicated bool   `json:"deduplicated"`
+}
+
+// ApplyInstanceModsResult resume a aplicacao atomica da lista de mods da instancia.
+type ApplyInstanceModsResult struct {
+	Added                int                         `json:"added"`
+	Removed              int                         `json:"removed"`
+	Updated              int                         `json:"updated"`
+	Downloads            []ApplyInstanceModsDownload `json:"downloads"`
+	ConfigPendingRestart bool                        `json:"config_pending_restart"`
+}
+
+// ApplyInstanceMods aplica atomicamente a lista completa de mods de uma instancia (adicoes,
+// remocoes, ordem de carga por tipo em 2 fases, enabled e pinned_version). Consulta a Steam Web API
+// fora da transacao SQLite e enfileira downloads apenas para novos mods sem versao no deposito,
+// sem encerrar nem reiniciar processos DayZServer_x64.exe ativos (ADR-03).
+func (m *Manager) ApplyInstanceMods(ctx context.Context, req ApplyInstanceModsRequest) (ApplyInstanceModsResult, error) {
+	res := ApplyInstanceModsResult{Downloads: []ApplyInstanceModsDownload{}}
+	inst, err := m.Store.R.GetInstance(ctx, req.Instance)
+	if err != nil {
+		return res, usage("instancia %s nao existe", req.Instance)
+	}
+	existingRows, err := m.Store.R.ListInstanceMods(ctx, req.Instance)
+	if err != nil {
+		return res, err
+	}
+	existingByID := make(map[string]dbq.ListInstanceModsRow, len(existingRows))
+	for _, r := range existingRows {
+		existingByID[r.WorkshopID] = r
+	}
+
+	type resolvedItem struct {
+		workshopID    string
+		modType       string
+		loadOrder     int64
+		enabled       int64
+		copyKeys      int64
+		pinnedVersion *string
+		isNew         bool
+	}
+	desired := make([]resolvedItem, 0, len(req.Mods))
+	desiredByID := make(map[string]bool, len(req.Mods))
+	toResolveSteam := make([]string, 0)
+	orderByType := map[string]int64{"mod": 0, "servermod": 0}
+
+	for _, item := range req.Mods {
+		if err := checkType(item.Type); err != nil {
+			return res, err
+		}
+		ref := strings.TrimSpace(item.Ref)
+		if ref == "" {
+			return res, usage("ref do mod e obrigatorio")
+		}
+		var wid string
+		if strings.HasPrefix(ref, LocalPrefix) {
+			if _, err := m.Store.R.GetMod(ctx, ref); err != nil {
+				return res, cli.Codef(cli.ExitPrecondition, "mod local %s nao foi importado (ord mod import-local)", ref)
+			}
+			wid = ref
+		} else {
+			parsed, err := workshop.ParseID(ref)
+			if err != nil {
+				return res, usage("%v", err)
+			}
+			wid = parsed
+			if _, ok := existingByID[wid]; !ok {
+				if _, err := m.Store.R.GetMod(ctx, wid); err != nil {
+					toResolveSteam = append(toResolveSteam, wid)
+				}
+			}
+		}
+		if desiredByID[wid] {
+			return res, usage("mod %s repetido na lista", wid)
+		}
+		desiredByID[wid] = true
+
+		enabled := int64(1)
+		if item.Enabled != nil && !*item.Enabled {
+			enabled = 0
+		}
+		copyKeys := int64(0)
+		if item.Type == "mod" {
+			copyKeys = 1
+		}
+		if item.Keys != nil {
+			copyKeys = 0
+			if *item.Keys {
+				copyKeys = 1
+			}
+		}
+		var pinned *string
+		if item.PinnedVersion != nil {
+			v := strings.TrimSpace(*item.PinnedVersion)
+			if v != "" {
+				if _, err := m.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: wid, Version: v}); err != nil {
+					return res, cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", v, wid)
+				}
+				pinned = &v
+			}
+		}
+
+		orderByType[item.Type]++
+		_, existed := existingByID[wid]
+		desired = append(desired, resolvedItem{
+			workshopID:    wid,
+			modType:       item.Type,
+			loadOrder:     orderByType[item.Type],
+			enabled:       enabled,
+			copyKeys:      copyKeys,
+			pinnedVersion: pinned,
+			isNew:         !existed,
+		})
+	}
+
+	// Resolve metadados na Steam Web API FORA da transacao SQLite.
+	var steamResolved map[string]workshop.Item
+	if len(toResolveSteam) > 0 {
+		items, err := m.Workshop.Details(ctx, toResolveSteam)
+		if err != nil {
+			return res, cli.WithCode(cli.ExitSteamCMD, err)
+		}
+		for _, wid := range toResolveSteam {
+			it, ok := items[wid]
+			if !ok || it.RemoteStatus() != "ok" {
+				return res, usage("item %s do Workshop indisponivel (%s)", wid, it.RemoteStatus())
+			}
+			if it.AppID != 0 && it.AppID != workshop.AppDayZ {
+				return res, usage("item %s nao e do DayZ (app %d)", wid, it.AppID)
+			}
+		}
+		steamResolved = items
+	}
+
+	// Calcula contagens de mudancas reais antes da transacao.
+	toRemove := make([]string, 0)
+	for wid := range existingByID {
+		if !desiredByID[wid] {
+			toRemove = append(toRemove, wid)
+		}
+	}
+	res.Removed = len(toRemove)
+	for _, d := range desired {
+		if d.isNew {
+			res.Added++
+			continue
+		}
+		cur := existingByID[d.workshopID]
+		if cur.ModType != d.modType || cur.LoadOrder != d.loadOrder || cur.Enabled != d.enabled || !sameOptString(cur.PinnedVersion, d.pinnedVersion) {
+			res.Updated++
+		}
+	}
+
+	changed := res.Added > 0 || res.Removed > 0 || res.Updated > 0
+	var needDownload []string
+	if changed {
+		now := m.now().UnixMilli()
+		err = m.Store.InTx(ctx, func(q *dbq.Queries) error {
+			for _, wid := range toResolveSteam {
+				it := steamResolved[wid]
+				if err := q.UpsertSteamMod(ctx, dbq.UpsertSteamModParams{
+					WorkshopID:      wid,
+					Name:            it.Title,
+					RemoteUpdatedAt: it.TimeUpdated * 1000,
+					RemoteStatus:    "ok",
+					LastCheckedAt:   &now,
+				}); err != nil {
+					return err
+				}
+			}
+			for _, wid := range toRemove {
+				if _, err := q.DeleteInstanceMod(ctx, dbq.DeleteInstanceModParams{InstanceID: req.Instance, WorkshopID: wid}); err != nil {
+					return err
+				}
+			}
+			// Duas fases para satisfazer UNIQUE(instance_id, mod_type, load_order) no SQLite.
+			if err := q.NegateAllInstanceLoadOrders(ctx, req.Instance); err != nil {
+				return err
+			}
+			for _, d := range desired {
+				if !d.isNew {
+					if _, err := q.UpdateInstanceModState(ctx, dbq.UpdateInstanceModStateParams{
+						ModType:       d.modType,
+						LoadOrder:     d.loadOrder,
+						Enabled:       d.enabled,
+						PinnedVersion: d.pinnedVersion,
+						InstanceID:    req.Instance,
+						WorkshopID:    d.workshopID,
+					}); err != nil {
+						return err
+					}
+					continue
+				}
+				var active *string
+				if v, verr := q.LatestReadyVersion(ctx, d.workshopID); verr == nil {
+					active = &v
+				}
+				if err := q.InsertInstanceModFull(ctx, dbq.InsertInstanceModFullParams{
+					InstanceID:    req.Instance,
+					WorkshopID:    d.workshopID,
+					ModType:       d.modType,
+					LoadOrder:     d.loadOrder,
+					Enabled:       d.enabled,
+					CopyKeys:      d.copyKeys,
+					ActiveVersion: active,
+					PinnedVersion: d.pinnedVersion,
+				}); err != nil {
+					return err
+				}
+				if active == nil && !strings.HasPrefix(d.workshopID, LocalPrefix) {
+					needDownload = append(needDownload, d.workshopID)
+				}
+			}
+			return q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: now, ID: req.Instance})
+		})
+		if err != nil {
+			return res, err
+		}
+	}
+
+	// Enfileira downloads FORA da transacao (respeitando deduplicacao).
+	for _, wid := range needDownload {
+		jobID, dedup, err := m.enqueueDownload(ctx, wid, req.RequestedBy)
+		if err != nil {
+			return res, err
+		}
+		res.Downloads = append(res.Downloads, ApplyInstanceModsDownload{
+			WorkshopID:   wid,
+			JobID:        jobID,
+			Deduplicated: dedup,
+		})
+	}
+	res.ConfigPendingRestart = !isStoppedStatus(inst.Status) && (changed || inst.ConfigPendingRestart == 1)
+	return res, nil
+}
+
+func sameOptString(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 // Reorder define a ordem completa de um tipo. Em duas fases, porque o SQLite verifica UNIQUE linha
 // a linha e nao tem constraints adiaveis (spec §4.5, T-14).
 func (m *Manager) Reorder(ctx context.Context, instance, modType string, ids []string) error {

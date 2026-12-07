@@ -57,14 +57,26 @@ FROM instance_mods WHERE instance_id = ? AND mod_type = ?;
 INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version)
 VALUES (?, ?, ?, ?, ?, ?);
 
+-- name: InsertInstanceModFull :exec
+INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version, pinned_version)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
 -- name: DeleteInstanceMod :execrows
 DELETE FROM instance_mods WHERE instance_id = ? AND workshop_id = ?;
 
 -- name: NegateLoadOrders :exec
 UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ? AND mod_type = ?;
 
+-- name: NegateAllInstanceLoadOrders :exec
+UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ?;
+
 -- name: SetLoadOrder :execrows
 UPDATE instance_mods SET load_order = ? WHERE instance_id = ? AND workshop_id = ? AND mod_type = ?;
+
+-- name: UpdateInstanceModState :execrows
+UPDATE instance_mods
+SET mod_type = ?, load_order = ?, enabled = ?, pinned_version = ?
+WHERE instance_id = ? AND workshop_id = ?;
 
 -- name: ModsOfType :many
 SELECT workshop_id FROM instance_mods WHERE instance_id = ? AND mod_type = ? ORDER BY load_order;

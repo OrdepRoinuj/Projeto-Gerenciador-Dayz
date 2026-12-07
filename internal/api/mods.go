@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -29,6 +30,7 @@ type ModControl interface {
 	EnqueueUpdate(ctx context.Context, workshopID, requestedBy string) (mods.UpdateResult, error)
 	EnqueuePendingUpdates(ctx context.Context, requestedBy string) (mods.PendingUpdatesResult, error)
 	EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (mods.RepairResult, error)
+	ApplyInstanceMods(ctx context.Context, req mods.ApplyInstanceModsRequest) (mods.ApplyInstanceModsResult, error)
 }
 
 // UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
@@ -90,6 +92,7 @@ type SteamAuth struct {
 
 func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/mods", s.addMod)
+	mux.HandleFunc("PUT /v1/instances/{id}/mods", s.applyInstanceMods)
 	mux.HandleFunc("DELETE /v1/instances/{id}/mods/{mod}", s.removeMod)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/reorder", s.reorderMods)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/{mod}/pin", s.pinMod)
@@ -182,6 +185,29 @@ func (s *Server) addMod(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusAccepted
 	}
 	writeJSON(w, status, res)
+}
+
+func (s *Server) applyInstanceMods(w http.ResponseWriter, r *http.Request) {
+	var req mods.ApplyInstanceModsRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	req.Instance, req.RequestedBy = r.PathValue("id"), actorOf(r)
+	res, err := s.Mods.ApplyInstanceMods(s.opCtx(), req)
+	s.record(r, req.Instance, "mod.apply", err, map[string]any{
+		"added":     res.Added,
+		"removed":   res.Removed,
+		"updated":   res.Updated,
+		"downloads": len(res.Downloads),
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if res.Added+res.Removed+res.Updated > 0 {
+		s.revision(r, req.Instance, fmt.Sprintf("mods apply (+%d -%d ~%d)", res.Added, res.Removed, res.Updated))
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) removeMod(w http.ResponseWriter, r *http.Request) {

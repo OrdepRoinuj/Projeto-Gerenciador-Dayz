@@ -575,3 +575,81 @@ func TestDownloadBatchFatalSteamGuardSkipsFallback(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	require.Equal(t, []string{"1559212036,1564026768"}, lines)
 }
+
+func TestApplyInstanceModsAtomicOrderEnabledPinAndDownload(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	e.m.Queue.SetPaused(true)
+	ctx := context.Background()
+
+	// Simula instancia em execucao (ADR-03: aplicacao marca config_pending_restart sem tocar no processo).
+	_, err := e.st.Write.Exec(`UPDATE instances SET status = 'running' WHERE id = 'chernarus_1'`)
+	require.NoError(t, err)
+
+	// Pre-cadastra 1559212036 com versao pronta no deposito e 1564026768 tambem pronta.
+	_, err = e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source, remote_updated_at, remote_status)
+		VALUES ('1559212036', 'CF', 'steam', 1731004800000, 'ok'),
+		       ('1564026768', 'COT', 'steam', 1731004800000, 'ok')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at)
+		VALUES ('1559212036', '1731004800', 'C:\depot\mods\1559212036\1731004800', 100, 'h1', 1),
+		       ('1564026768', '1731004800', 'C:\depot\mods\1564026768\1731004800', 100, 'h2', 1)`)
+	require.NoError(t, err)
+
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1564026768", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+
+	disabled := false
+	enabled := true
+	pinVer := "1731004800"
+	// Rejeita duplicata (ExitUsage) e pin inexistente (ExitPrecondition) sem alterar o banco.
+	_, err = e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance:    "chernarus_1",
+		RequestedBy: "admin",
+		Mods: []mods.InstanceModInput{
+			{Ref: "1559212036", Type: "mod"},
+			{Ref: "1559212036", Type: "servermod"},
+		},
+	})
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	badPin := "9999999"
+	_, err = e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance:    "chernarus_1",
+		RequestedBy: "admin",
+		Mods:        []mods.InstanceModInput{{Ref: "1559212036", Type: "mod", PinnedVersion: &badPin}},
+	})
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+
+	// Aplicacao valida: adiciona novo mod 1565871491 (sem versao -> enfileira download),
+	// desabilita e fixa 1559212036, e remove 1564026768.
+	res, err := e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance:    "chernarus_1",
+		RequestedBy: "admin",
+		Mods: []mods.InstanceModInput{
+			{Ref: "1565871491", Type: "mod", Enabled: &enabled},
+			{Ref: "1559212036", Type: "mod", Enabled: &disabled, PinnedVersion: &pinVer},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Added)
+	assert.Equal(t, 1, res.Removed)
+	assert.Equal(t, 1, res.Updated)
+	assert.True(t, res.ConfigPendingRestart)
+	require.Len(t, res.Downloads, 1)
+	assert.Equal(t, "1565871491", res.Downloads[0].WorkshopID)
+	assert.NotEmpty(t, res.Downloads[0].JobID)
+
+	rows, err := e.st.R.ListInstanceMods(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "1565871491", rows[0].WorkshopID)
+	assert.EqualValues(t, 1, rows[0].LoadOrder)
+	assert.EqualValues(t, 1, rows[0].Enabled)
+	assert.Equal(t, "1559212036", rows[1].WorkshopID)
+	assert.EqualValues(t, 2, rows[1].LoadOrder)
+	assert.EqualValues(t, 0, rows[1].Enabled)
+	require.NotNil(t, rows[1].PinnedVersion)
+	assert.Equal(t, "1731004800", *rows[1].PinnedVersion)
+}

@@ -34,6 +34,8 @@ type Job struct {
 	Priority    int64   `json:"priority"`
 	Attempt     int64   `json:"attempt"`
 	ProgressPct *int64  `json:"progress_pct"`
+	WorkshopID  string  `json:"workshop_id,omitempty"`
+	Repair      bool    `json:"repair,omitempty"`
 	Error       *string `json:"error"`
 	RequestedBy string  `json:"requested_by"`
 	CreatedAt   int64   `json:"created_at"`
@@ -48,9 +50,21 @@ type JobRef struct {
 }
 
 func toJob(j dbq.Job) Job {
-	return Job{ID: j.ID, Queue: j.Queue, InstanceID: j.InstanceID, Type: j.JobType, Status: j.Status, Priority: j.Priority,
+	out := Job{ID: j.ID, Queue: j.Queue, InstanceID: j.InstanceID, Type: j.JobType, Status: j.Status, Priority: j.Priority,
 		Attempt: j.Attempt, ProgressPct: j.ProgressPct, Error: j.ErrorMessage, RequestedBy: j.RequestedBy,
 		CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt}
+	if j.JobType == "download_mod" && j.PayloadJson != "" {
+		// Extrai apenas campos nao sensiveis de download_mod (ADR-05).
+		var pl struct {
+			WorkshopID string `json:"workshop_id"`
+			Repair     bool   `json:"repair"`
+		}
+		if err := json.Unmarshal([]byte(j.PayloadJson), &pl); err == nil {
+			out.WorkshopID = pl.WorkshopID
+			out.Repair = pl.Repair
+		}
+	}
+	return out
 }
 
 func (s *Server) routesJobs(mux *http.ServeMux) {

@@ -55,6 +55,7 @@ var policies = map[string]policy{
 	"GET /v1/jobs/{id}":                             anyRole,
 	"POST /v1/jobs/{id}/cancel":                     global(auth.RoleAdmin),
 	"POST /v1/instances/{id}/mods":                  inst(auth.RoleAdmin),
+	"PUT /v1/instances/{id}/mods":                   inst(auth.RoleAdmin),
 	"DELETE /v1/instances/{id}/mods/{mod}":          inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/mods/reorder":          inst(auth.RoleAdmin),
 	"POST /v1/mods/check":                           global(auth.RoleAdmin), // consulta o Workshop sem baixar

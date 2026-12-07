@@ -176,6 +176,36 @@ func (q *Queries) InsertInstanceMod(ctx context.Context, arg InsertInstanceModPa
 	return err
 }
 
+const insertInstanceModFull = `-- name: InsertInstanceModFull :exec
+INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version, pinned_version)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertInstanceModFullParams struct {
+	InstanceID    string
+	WorkshopID    string
+	ModType       string
+	LoadOrder     int64
+	Enabled       int64
+	CopyKeys      int64
+	ActiveVersion *string
+	PinnedVersion *string
+}
+
+func (q *Queries) InsertInstanceModFull(ctx context.Context, arg InsertInstanceModFullParams) error {
+	_, err := q.db.ExecContext(ctx, insertInstanceModFull,
+		arg.InstanceID,
+		arg.WorkshopID,
+		arg.ModType,
+		arg.LoadOrder,
+		arg.Enabled,
+		arg.CopyKeys,
+		arg.ActiveVersion,
+		arg.PinnedVersion,
+	)
+	return err
+}
+
 const insertModVersion = `-- name: InsertModVersion :exec
 INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, bikeys_json, installed_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -552,6 +582,15 @@ func (q *Queries) ModsOfType(ctx context.Context, arg ModsOfTypeParams) ([]strin
 	return items, nil
 }
 
+const negateAllInstanceLoadOrders = `-- name: NegateAllInstanceLoadOrders :exec
+UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ?
+`
+
+func (q *Queries) NegateAllInstanceLoadOrders(ctx context.Context, instanceID string) error {
+	_, err := q.db.ExecContext(ctx, negateAllInstanceLoadOrders, instanceID)
+	return err
+}
+
 const negateLoadOrders = `-- name: NegateLoadOrders :exec
 UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ? AND mod_type = ?
 `
@@ -703,6 +742,36 @@ type SetPinnedVersionParams struct {
 
 func (q *Queries) SetPinnedVersion(ctx context.Context, arg SetPinnedVersionParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setPinnedVersion, arg.PinnedVersion, arg.InstanceID, arg.WorkshopID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateInstanceModState = `-- name: UpdateInstanceModState :execrows
+UPDATE instance_mods
+SET mod_type = ?, load_order = ?, enabled = ?, pinned_version = ?
+WHERE instance_id = ? AND workshop_id = ?
+`
+
+type UpdateInstanceModStateParams struct {
+	ModType       string
+	LoadOrder     int64
+	Enabled       int64
+	PinnedVersion *string
+	InstanceID    string
+	WorkshopID    string
+}
+
+func (q *Queries) UpdateInstanceModState(ctx context.Context, arg UpdateInstanceModStateParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateInstanceModState,
+		arg.ModType,
+		arg.LoadOrder,
+		arg.Enabled,
+		arg.PinnedVersion,
+		arg.InstanceID,
+		arg.WorkshopID,
+	)
 	if err != nil {
 		return 0, err
 	}
