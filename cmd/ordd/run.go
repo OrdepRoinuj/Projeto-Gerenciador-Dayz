@@ -179,6 +179,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Lock: sup, Log: log}
 	q.Register("deploy", prov.Deploy)
 	mm := &mods.Manager{Cfg: cfg, Store: st, Policies: policies, Queue: q, Runner: runner, Workshop: workshop.New(), Log: log}
+	prov.Mods = mm
 	q.Register("download_mod", mm.Download)
 	upd := &updates.Service{Cfg: cfg, Store: st, Policies: policies, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Audit: aud, Log: log}
 	d := &daemon{cfg: cfg, log: log, st: st, policies: policies, sup: sup, q: q, steamStream: steamStream, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}

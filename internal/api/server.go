@@ -90,6 +90,7 @@ func (s *Server) mux() *http.ServeMux {
 	mux.HandleFunc("GET /v1/audit/verify", s.verifyAudit)
 	mux.HandleFunc("GET /v1/audit", s.listAudit)
 	s.routesJobs(mux)
+	s.routesOmega(mux)
 	s.routesMods(mux)
 	s.routesUpdates(mux)
 	s.routesBackups(mux)

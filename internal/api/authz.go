@@ -47,6 +47,8 @@ var policies = map[string]policy{
 	"GET /v1/audit":                                 global(auth.RoleAdmin),
 	"GET /v1/audit/verify":                          global(auth.RoleAdmin),
 	"POST /v1/instances":                            global(auth.RoleOwner),
+	"POST /v1/instances/migrate/omega/preview":      global(auth.RoleAdmin), // somente leitura da origem
+	"POST /v1/instances/migrate/omega":              global(auth.RoleAdmin).withMFA(),
 	"POST /v1/instances/{id}/deploy":                inst(auth.RoleAdmin),
 	"DELETE /v1/instances/{id}":                     global(auth.RoleOwner).withMFA(),
 	"GET /v1/jobs":                                  anyRole,

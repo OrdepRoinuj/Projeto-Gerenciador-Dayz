@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/acl"
@@ -49,9 +50,12 @@ type Provisioner struct {
 	Box    *secrets.Box
 	Queue  *jobs.Queue
 	Runner *steamcmd.Runner
-	Lock   Locker // necessario para Delete
+	Lock   Locker   // necessario para Delete
+	Mods   ModDepot // opcional: mods locais e downloads da migracao do Omega Manager
 	Log    *slog.Logger
 	Now    func() time.Time
+
+	importMu sync.Mutex // serializa importacoes (Omega Manager)
 }
 
 func (p *Provisioner) now() time.Time {
@@ -306,11 +310,23 @@ func (p *Provisioner) Deploy(ctx context.Context, job dbq.Job, progress func(int
 
 	// §4.4: clona a missao uma unica vez; depois disso ela pertence a instancia e nunca e sobrescrita.
 	tpl := filepath.Join(server, "mpmissions", inst.MissionTemplate)
+	dst := filepath.Join(server, "mpmissions", inst.MissionFolder)
 	hash, err := TreeHash(tpl)
 	if err != nil {
+		// Instancia migrada (Omega Manager): a missao ja foi copiada para a pasta da instancia e o
+		// template (ex.: empty.deerisle) pode nao existir no servidor vanilla. Nada a clonar.
+		if _, statErr := os.Stat(dst); statErr == nil && errors.Is(err, fs.ErrNotExist) {
+			p.log().Warn("template de missao ausente no servidor; mantendo a missao ja existente da instancia",
+				"instance", id, "template", inst.MissionTemplate, "mission", inst.MissionFolder)
+			if err := p.Store.W.FinishDeploy(ctx, dbq.FinishDeployParams{Status: "stopped", ServerBuildID: buildID,
+				MissionTemplateHash: inst.MissionTemplateHash, UpdatedAt: p.now().UnixMilli(), ID: id}); err != nil {
+				return err
+			}
+			progress(100)
+			return nil
+		}
 		return fail(fmt.Errorf("template de missao %s ausente ou ilegivel: %w", inst.MissionTemplate, err))
 	}
-	dst := filepath.Join(server, "mpmissions", inst.MissionFolder)
 	if _, err := os.Stat(dst); errors.Is(err, fs.ErrNotExist) {
 		if err := os.CopyFS(dst, os.DirFS(tpl)); err != nil {
 			return fail(fmt.Errorf("clonando a missao: %w", err))

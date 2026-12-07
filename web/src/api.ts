@@ -1092,6 +1092,108 @@ export function steamcmdConsoleWsUrl(): string {
   return `${proto}://${location.host}/api/steamcmd/console/ws`;
 }
 
+export interface OmegaPortSet {
+  game: number;
+  query: number;
+  rcon: number;
+}
+
+export interface OmegaPortConflict {
+  port: number;
+  role: "game" | "query" | "rcon" | string;
+  instance: string;
+}
+
+export interface OmegaPart {
+  found: boolean;
+  dir?: string;
+  files: number;
+  bytes: number;
+  others?: string[];
+}
+
+export interface OmegaMod {
+  directory: string;
+  workshop_id: string;
+  kind: "steam" | "local";
+  type: "mod" | "servermod";
+  enabled: boolean;
+  auto_update: boolean;
+  dir_found: boolean;
+  in_depot: boolean;
+  version?: string;
+  action: "link" | "download" | "import_local" | "skip";
+  note?: string;
+}
+
+export interface OmegaPreview {
+  source_path: string;
+  layout: "server" | "manager_root";
+  needs_selection: boolean;
+  candidates?: string[];
+  suggested_slug: string;
+  slug: string;
+  slug_ok: boolean;
+  slug_error?: string;
+  name: string;
+  map: string;
+  mission_template: string;
+  mission_folder: string;
+  mission_found: boolean;
+  mission_files: number;
+  mission_bytes: number;
+  ports: {
+    detected: OmegaPortSet;
+    suggested: OmegaPortSet;
+    conflicts: OmegaPortConflict[];
+  };
+  storage: OmegaPart;
+  profiles: OmegaPart;
+  max_players: number;
+  instance_id: number;
+  has_join_password: boolean;
+  has_admin_password: boolean;
+  extra_keys: number;
+  extra_flags: string[];
+  auto_restart: boolean;
+  mods: OmegaMod[];
+  warnings: string[];
+}
+
+export interface OmegaPreviewRequest {
+  source_path: string;
+  slug?: string;
+}
+
+export interface OmegaImportRequest {
+  source_path: string;
+  slug: string;
+  name?: string;
+  ports?: OmegaPortSet;
+  include_storage?: boolean;
+  include_profiles?: boolean;
+}
+
+export interface OmegaImported {
+  id: string;
+  job_id: string;
+  ports: OmegaPortSet;
+  mods_linked: number;
+  local_imported: number;
+  download_jobs: string[];
+  storage_copied: boolean;
+  profiles_copied: boolean;
+  warnings: string[];
+}
+
+export function previewOmegaMigration(req: OmegaPreviewRequest): Promise<OmegaPreview> {
+  return api<OmegaPreview>("/v1/instances/migrate/omega/preview", { method: "POST", body: req });
+}
+
+export function importOmegaMigration(req: OmegaImportRequest, otp?: string): Promise<OmegaImported> {
+  return api<OmegaImported>("/v1/instances/migrate/omega", { method: "POST", body: req, otp });
+}
+
 export async function login(username: string, password: string): Promise<Session> {
   const resp = await fetch("/api/auth/login", {
     method: "POST",
