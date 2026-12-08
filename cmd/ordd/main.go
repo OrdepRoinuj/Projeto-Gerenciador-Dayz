@@ -21,9 +21,9 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 )
 
-// Preenchidos via -ldflags pelo GoReleaser.
+// Preenchidos via -ldflags pelo GoReleaser ou build local (-X main.version=...).
 var (
-	version = "dev"
+	version = "v1.0.0-alpha"
 	commit  = "none"
 )
 

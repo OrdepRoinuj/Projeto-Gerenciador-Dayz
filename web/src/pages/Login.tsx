@@ -1,8 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router";
 import { useAuth } from "../auth";
-import { ApiError } from "../api";
+import { ApiError, fetchHealthVersionOptional } from "../api";
 import { BrandLogo } from "../components/BrandLogo";
+import { BRAND_SIGNATURE, getBuildVersion, resolveDisplayVersion } from "../version";
 
 function formatLoginError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -25,6 +26,17 @@ export function Login({ from }: { from: string }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [version, setVersion] = useState<string>(() => getBuildVersion());
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void fetchHealthVersionOptional(ac.signal).then((v) => {
+      if (!ac.signal.aborted && v) {
+        setVersion(resolveDisplayVersion(v));
+      }
+    });
+    return () => ac.abort();
+  }, []);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -65,6 +77,10 @@ export function Login({ from }: { from: string }) {
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Entrando…" : "Entrar"}
         </button>
+        <footer className="login-footer" aria-label="Informações do sistema">
+          <span className="login-version mono">{version}</span>
+          <span className="login-signature">{BRAND_SIGNATURE}</span>
+        </footer>
       </form>
     </div>
   );

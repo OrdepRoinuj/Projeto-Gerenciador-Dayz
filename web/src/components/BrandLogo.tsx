@@ -1,17 +1,12 @@
 import { memo } from "react";
 import logo from "../assets/logo-die.jpg";
+import { formatVersion } from "../version";
 
 export interface BrandLogoProps {
   /** Versao do daemon/painel exibida na 4a linha (ex.: "0.1.0" -> "v0.1.0"). */
   version?: string | null;
   /** Variante compacta horizontal para barra mobile ou cards de reconexao. */
   compact?: boolean;
-}
-
-function formatVersion(version?: string | null): string | null {
-  const trimmed = version?.trim();
-  if (!trimmed) return null;
-  return /^\d/.test(trimmed) ? `v${trimmed}` : trimmed;
 }
 
 /**

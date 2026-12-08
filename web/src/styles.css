@@ -125,6 +125,15 @@ code, .mono { font-family: var(--mono); }
 .restricted-banner p { margin: 4px 0 0; }
 .paused-banner { margin-bottom: 16px; }
 .user-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.side-brand-signature {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.82;
+  text-align: center;
+  letter-spacing: 0.02em;
+}
 .link-btn { display: inline-flex; gap: 6px; align-items: center; background: none; border: 0; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; }
 .link-btn:hover { color: var(--text); }
 
@@ -243,6 +252,13 @@ input:focus { border-color: var(--red); outline: none; }
   border: 1px solid rgba(242, 169, 59, 0.45); background: rgba(242, 169, 59, 0.08);
   color: var(--warn); font-size: 13px; text-align: left;
 }
+.login-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--line);
+  font-size: 11px; color: var(--muted);
+}
+.login-version { color: var(--text-2); white-space: nowrap; }
+.login-signature { text-align: right; white-space: nowrap; margin-left: auto; opacity: 0.85; }
 
 /* ---------- responsivo (spec §12.4) ---------- */
 @media (max-width: 1100px) {
@@ -268,6 +284,9 @@ input:focus { border-color: var(--red); outline: none; }
   .side-nav a { flex: none; min-height: 36px; padding: 0 12px; font-size: 13px; }
   .side-footer {
     margin-top: 0; padding: 8px 10px; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .side-brand-signature {
+    flex-basis: 100%; padding-top: 6px; text-align: right; font-size: 10px;
   }
   .area-switcher { margin-left: auto; width: auto; }
   .area-btn { width: auto; min-height: 44px; }

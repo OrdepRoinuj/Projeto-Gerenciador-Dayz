@@ -233,4 +233,47 @@ describe("CR-004 — Sessão não persistente, Login e Logout", () => {
     expect(errNet.textContent).toContain("falha de rede");
     expect(errNet.textContent).not.toContain(secretPw);
   });
+
+  it("exibe rodapé abaixo do botão Entrar com versão à esquerda e assinatura Powered by Gemi & Gravi à direita", async () => {
+    vi.stubGlobal("WebSocket", class {
+      send() {}
+      close() {}
+    });
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ error: "auth: sem sessao", exit_code: 5 }, 401);
+      if (url.includes("/v1/health")) return jsonResp({ version: "v1.0.0-alpha" });
+      return jsonResp({ error: "auth: nao autenticado", exit_code: 5 }, 401);
+    }));
+
+    const { container } = renderApp(["/login"]);
+
+    const submitBtn = await screen.findByRole("button", { name: "Entrar" });
+    const footer = container.querySelector(".login-footer");
+    expect(footer).toBeTruthy();
+    expect(submitBtn.compareDocumentPosition(footer!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+    const versionEl = footer?.querySelector(".login-version");
+    const signatureEl = footer?.querySelector(".login-signature");
+    expect(versionEl?.textContent).toBe("v1.0.0-alpha");
+    expect(signatureEl?.textContent).toBe("Powered by Gemi & Gravi");
+    expect(versionEl!.compareDocumentPosition(signatureEl!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("usa versão de build embutida no Login quando /v1/health retorna 401 sem exibir erro", async () => {
+    vi.stubGlobal("WebSocket", class {
+      send() {}
+      close() {}
+    });
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ error: "auth: sem sessao", exit_code: 5 }, 401);
+      return jsonResp({ error: "auth: nao autenticado", exit_code: 5 }, 401);
+    }));
+
+    const { container } = renderApp(["/login"]);
+
+    expect(await screen.findByRole("button", { name: "Entrar" })).toBeTruthy();
+    expect(container.querySelector(".login-version")?.textContent).toBe("v1.0.0-alpha");
+    expect(container.querySelector(".login-signature")?.textContent).toBe("Powered by Gemi & Gravi");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

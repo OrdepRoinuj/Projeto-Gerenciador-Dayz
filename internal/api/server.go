@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,11 +76,22 @@ type Server struct {
 // Handler e a API do pipe local: toda chamada e do Owner local (spec §3.4).
 func (s *Server) Handler() http.Handler { return s.mux() }
 
+// DefaultVersion e o fallback limpo de versao quando o binario nao recebe -ldflags.
+const DefaultVersion = "v1.0.0-alpha"
+
+func (s *Server) effectiveVersion() string {
+	v := strings.TrimSpace(s.Version)
+	if v == "" || strings.EqualFold(v, "dev") {
+		return DefaultVersion
+	}
+	return v
+}
+
 // mux monta as rotas /v1, compartilhadas pelo pipe e pela API HTTP.
 func (s *Server) mux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, Health{Version: s.Version})
+		writeJSON(w, http.StatusOK, Health{Version: s.effectiveVersion()})
 	})
 	mux.HandleFunc("GET /v1/instances", s.listInstances)
 	mux.HandleFunc("GET /v1/instances/{id}", s.getInstance)

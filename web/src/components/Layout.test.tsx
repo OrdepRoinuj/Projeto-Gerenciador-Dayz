@@ -131,4 +131,35 @@ describe("Layout (tratamento de status de /v1/health)", () => {
     expect(screen.getByText("ordd · sem resposta")).toBeTruthy();
     expect(screen.queryByText("Acesso restrito")).toBeNull();
   });
+
+  it("exibe versão do sistema abaixo do logo (substituindo Dev) e assinatura Powered by Gemi & Gravi abaixo de Sair", async () => {
+    const { container } = renderLayout(
+      { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
+      () => jsonResp({ version: "v1.0.0-alpha" }),
+    );
+
+    expect(await screen.findByText("ordd · online")).toBeTruthy();
+
+    const brandVersion = container.querySelector(".sidebar .brand-version");
+    expect(brandVersion?.textContent).toBe("v1.0.0-alpha");
+    expect(screen.queryByText(/^dev$/i)).toBeNull();
+
+    const logoutBtn = screen.getByRole("button", { name: /Sair/i });
+    const signature = container.querySelector(".sidebar .side-brand-signature");
+    expect(signature?.textContent).toBe("Powered by Gemi & Gravi");
+    expect(logoutBtn.compareDocumentPosition(signature!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it("substitui 'Dev' retornado por /v1/health pela versão de build embutida sem flicker", async () => {
+    const { container } = renderLayout(
+      { id: "u-viewer", name: "leitor", global_role: "viewer", max_role: "viewer" },
+      () => jsonResp({ version: "Dev" }),
+    );
+
+    expect(await screen.findByText("ordd · online")).toBeTruthy();
+
+    const brandVersion = container.querySelector(".sidebar .brand-version");
+    expect(brandVersion?.textContent).toBe("v1.0.0-alpha");
+    expect(screen.queryByText(/^dev$/i)).toBeNull();
+  });
 });
