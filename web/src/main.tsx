@@ -13,6 +13,9 @@ import { AuthProvider } from "./auth";
 import { DialogsProvider } from "./components/Dialogs";
 import { App } from "./App";
 import { ApiError } from "./api";
+import { registerServiceWorker } from "./pwa";
+
+registerServiceWorker();
 
 const queryClient = new QueryClient({
   defaultOptions: {
