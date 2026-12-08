@@ -5,8 +5,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "../auth";
 import { DialogsProvider } from "../components/Dialogs";
-import { InstanceDetail } from "./InstanceDetail";
-import type { Instance, InstanceMissionsResponse, RoleName, Settings } from "../api";
+import { deriveLocalSlug, InstanceDetail } from "./InstanceDetail";
+import type { Instance, InstanceMissionsResponse, InstanceModInput, ModFull, RoleName, Settings } from "../api";
 
 function jsonResp(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
@@ -427,5 +427,359 @@ describe("InstanceDetail — Senha de entrada e Auto restart", () => {
     await user.click(toggle500);
     const alert500 = await screen.findByRole("alert");
     expect(alert500.textContent).toContain("Erro do servidor (500)");
+  });
+
+  it("expoe Recriar Links no cabecalho e aba Mods, bloqueia quando rodando e mostra resumo + pendentes quando parada", async () => {
+    const user = userEvent.setup();
+    const renderMods = (status: string, role: RoleName = "admin", onRelink?: () => Promise<Response>) => {
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+        if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+        if (url.includes("/api/auth/me")) {
+          return jsonResp({
+            kind: "user",
+            id: `u-${role}`,
+            name: role,
+            has_totp: true,
+            global_role: "none",
+            max_role: role,
+            instance_roles: { chernarus_1: role },
+          });
+        }
+        if (url.endsWith("/v1/instances/chernarus_1")) {
+          const inst = makeInstance(false);
+          inst.runtime.status = status;
+          inst.runtime.desired_state = status;
+          return jsonResp(inst);
+        }
+        if (url.endsWith("/v1/instances/chernarus_1/relink") && init?.method === "POST") {
+          return onRelink
+            ? onRelink()
+            : jsonResp({
+                changes: [
+                  { link: "C:\\x\\server\\@100", action: "created", target: "C:\\depot\\mods\\100\\1" },
+                  { link: "C:\\x\\server\\@200", action: "retargeted", target: "C:\\depot\\mods\\200\\2" },
+                ],
+                pending: [{ workshop_id: "300", reason: "not_downloaded" }],
+                summary: { created: 1, retargeted: 1, removed: 0, kept: 0, pending: 1 },
+              });
+        }
+        return jsonResp({ message: `unhandled ${url}` }, 404);
+      });
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/ops/instances/chernarus_1?tab=mods"]}>
+            <AuthProvider>
+              <DialogsProvider>
+                <Routes>
+                  <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+                </Routes>
+              </DialogsProvider>
+            </AuthProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    };
+
+    // Instancia rodando: botoes visiveis para admin mas desabilitados
+    renderMods("running", "admin");
+    const runningBtns = (await screen.findAllByRole("button", { name: "Recriar Links" })) as HTMLButtonElement[];
+    expect(runningBtns).toHaveLength(2);
+    expect(runningBtns.every((b) => b.disabled)).toBe(true);
+    cleanup();
+
+    // Instancia parada: aciona relink na aba Mods e mostra resumo + pendentes
+    renderMods("stopped", "admin");
+    const stoppedBtns = (await screen.findAllByRole("button", { name: "Recriar Links" })) as HTMLButtonElement[];
+    expect(stoppedBtns.every((b) => !b.disabled)).toBe(true);
+    await user.click(stoppedBtns[1]);
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/1 criado\(s\)/);
+    expect(status.textContent).toMatch(/1 reconstruído\(s\)/);
+    expect(status.textContent).toMatch(/1 pendente\(s\) no depósito/);
+    expect(status.textContent).toMatch(/@300/);
+    cleanup();
+
+    // Erro 412 / 403 tratados conforme ADR-08
+    renderMods("stopped", "admin", () => jsonResp({ error: "permissao insuficiente", exit_code: 5 }, 403));
+    const btns403 = await screen.findAllByRole("button", { name: "Recriar Links" });
+    await user.click(btns403[0]);
+    const alert403 = await screen.findByRole("alert");
+    expect(alert403.textContent).toContain("Acesso negado (403)");
+  });
+
+  it("permite vincular mod local do deposito e importar com auto-slug sem campo manual, respeitando RBAC e ADR-08", async () => {
+    const user = userEvent.setup();
+    const appliedPayloads: InstanceModInput[][] = [];
+
+    const renderModsLocal = (opts: {
+      globalRole?: RoleName;
+      instanceRole?: RoleName;
+      onImportLocal?: (body: { slug: string; path: string; name?: string }) => Promise<Response>;
+      onApplyMods?: (body: { mods: InstanceModInput[] }) => Promise<Response>;
+    }) => {
+      const globalRole = opts.globalRole ?? "none";
+      const instanceRole = opts.instanceRole ?? "admin";
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+        if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+        if (url.includes("/api/auth/me")) {
+          return jsonResp({
+            kind: "user",
+            id: "u-test",
+            name: "operador",
+            has_totp: true,
+            global_role: globalRole,
+            max_role: globalRole !== "none" ? globalRole : instanceRole,
+            instance_roles: { chernarus_1: instanceRole },
+          });
+        }
+        if (url.endsWith("/v1/instances/chernarus_1")) {
+          return jsonResp(makeInstance(false));
+        }
+        if (url.endsWith("/v1/depot")) {
+          return jsonResp([
+            {
+              workshop_id: "local_meu_mod",
+              name: "Meu Mod Local",
+              source: "local",
+              version: "sha256-abcdef0123456789",
+              path: "C:\\ToxicLoopZ\\depot\\mods\\local_meu_mod\\sha256-abcdef0123456789",
+              size_bytes: 1024,
+              used_by: [],
+              collect: false,
+            },
+          ]);
+        }
+        if (url.endsWith("/v1/mods/local") && init?.method === "POST") {
+          const parsed = init.body ? (JSON.parse(String(init.body)) as { slug: string; path: string; name?: string }) : { slug: "", path: "" };
+          return opts.onImportLocal
+            ? opts.onImportLocal(parsed)
+            : jsonResp({ workshop_id: `local_${parsed.slug}`, version: "sha256-9999999999999999" });
+        }
+        if (url.endsWith("/v1/instances/chernarus_1/mods") && init?.method === "PUT") {
+          const parsed = init.body ? (JSON.parse(String(init.body)) as { mods: InstanceModInput[] }) : { mods: [] };
+          appliedPayloads.push(parsed.mods);
+          return opts.onApplyMods
+            ? opts.onApplyMods(parsed)
+            : jsonResp({ added: parsed.mods.length, removed: 0, updated: 0, downloads: [], config_pending_restart: true });
+        }
+        return jsonResp({ error: `unhandled ${url}` }, 404);
+      });
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/ops/instances/chernarus_1?tab=mods"]}>
+            <AuthProvider>
+              <DialogsProvider>
+                <Routes>
+                  <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+                </Routes>
+              </DialogsProvider>
+            </AuthProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    };
+
+    // 1. Moderator: nao ve a secao Mod local.
+    renderModsLocal({ globalRole: "none", instanceRole: "moderator" });
+    expect(await screen.findByText("Mods (-mod)")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Mod local" })).toBeNull();
+    cleanup();
+
+    // 2. Admin apenas de instancia: adiciona do deposito ao rascunho e aplica via PUT.
+    renderModsLocal({ globalRole: "none", instanceRole: "admin" });
+    const localHeading = await screen.findByRole("heading", { name: "Mod local" });
+    const card = localHeading.closest("section")!;
+    expect(within(card).queryByRole("button", { name: "Importar e vincular" })).toBeNull();
+    await waitFor(() => {
+      expect((within(card).getByLabelText("Mod local do depósito") as HTMLSelectElement).value).toBe("local_meu_mod");
+    });
+    await user.click(within(card).getByRole("button", { name: "Vincular mod local" }));
+    const pendingBar = await screen.findByRole("region", { name: "Alterações pendentes de mods" });
+    expect(pendingBar.textContent).toContain("1 alteração(ões) pendente(s)");
+    await user.click(within(pendingBar).getByRole("button", { name: "Aplicar" }));
+    await waitFor(() => expect(appliedPayloads).toHaveLength(1));
+    expect(appliedPayloads[0]).toEqual([{ ref: "local_meu_mod", type: "servermod", enabled: true, pinned_version: null }]);
+    cleanup();
+
+    // 3. Admin global: nao existe campo manual de slug; deriva automaticamente e trata 403/409/503 (ADR-08).
+    let attempt = 0;
+    const receivedSlugs: string[] = [];
+    renderModsLocal({
+      globalRole: "admin",
+      instanceRole: "admin",
+      onImportLocal: async (body) => {
+        attempt += 1;
+        receivedSlugs.push(body.slug);
+        if (attempt === 1) return jsonResp({ error: "permissao negada" }, 403);
+        if (attempt === 2) return jsonResp({ error: "conflito de revisao" }, 409);
+        if (attempt === 3) return jsonResp({ error: "indisponivel" }, 503);
+        return jsonResp({ workshop_id: `local_${body.slug}`, version: "sha256-7777777777777777" });
+      },
+    });
+    const cardGlobal = (await screen.findByRole("heading", { name: "Mod local" })).closest("section")!;
+    expect(within(cardGlobal).queryByLabelText("Slug do mod local")).toBeNull();
+    await user.type(within(cardGlobal).getByLabelText("Caminho do mod local"), "D:\\ModsLocais\\Novo Tweaks");
+    expect(cardGlobal.textContent).toContain("local_novo_tweaks");
+    const importBtn = within(cardGlobal).getByRole("button", { name: "Importar e vincular" });
+
+    await user.click(importBtn);
+    expect((await within(cardGlobal).findByRole("alert")).getAttribute("data-error-kind")).toBe("auth");
+
+    await user.click(importBtn);
+    expect((await within(cardGlobal).findByRole("alert")).getAttribute("data-error-kind")).toBe("conflict");
+
+    await user.click(importBtn);
+    expect((await within(cardGlobal).findByRole("alert")).getAttribute("data-error-kind")).toBe("network");
+
+    await user.click(importBtn);
+    const okStatus = await within(cardGlobal).findByRole("status");
+    expect(okStatus.textContent).toContain("local_novo_tweaks");
+    expect(okStatus.textContent).toContain("sha256-7777777777777777");
+    expect(receivedSlugs.every((s) => s === "novo_tweaks")).toBe(true);
+    // Mod recem-importado entra no rascunho pendente para confirmar no Aplicar.
+    expect(await screen.findByRole("region", { name: "Alterações pendentes de mods" })).toBeTruthy();
+  });
+
+  it("acumula alteracoes no rascunho (reordenar, enabled, remover, adicionar), bloqueia Recriar Links, suporta Descartar, links Workshop e preserva rascunho em erro ADR-08", async () => {
+    const user = userEvent.setup();
+    const initialMods: ModFull[] = [
+      {
+        workshop_id: "1559212036",
+        name: "CF",
+        source: "steam",
+        type: "mod",
+        load_order: 1,
+        enabled: true,
+        copy_keys: true,
+        auto_update: true,
+        active_version: "1700000000",
+        latest_version: "1700000000",
+        pinned_version: null,
+        sync_status: "sincronizado",
+      },
+      {
+        workshop_id: "local_custom",
+        name: "Custom Local",
+        source: "local",
+        type: "mod",
+        load_order: 2,
+        enabled: true,
+        copy_keys: true,
+        auto_update: false,
+        active_version: "sha256-1111111111111111",
+        latest_version: "sha256-1111111111111111",
+        pinned_version: null,
+        sync_status: "local",
+      },
+    ];
+
+    let applyAttempt = 0;
+    let lastApplied: InstanceModInput[] | null = null;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-admin",
+          name: "admin",
+          has_totp: true,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: { chernarus_1: "admin" },
+        });
+      }
+      if (url.endsWith("/v1/instances/chernarus_1")) {
+        const inst = makeInstance(false);
+        inst.runtime.status = "stopped";
+        inst.runtime.desired_state = "stopped";
+        inst.mods = initialMods;
+        return jsonResp(inst);
+      }
+      if (url.endsWith("/v1/depot")) {
+        return jsonResp([]);
+      }
+      if (url.endsWith("/v1/instances/chernarus_1/mods") && init?.method === "PUT") {
+        applyAttempt += 1;
+        const parsed = init.body ? (JSON.parse(String(init.body)) as { mods: InstanceModInput[] }) : { mods: [] };
+        if (applyAttempt === 1) return jsonResp({ error: "permissao negada" }, 403);
+        if (applyAttempt === 2) return jsonResp({ error: "conflito" }, 409);
+        if (applyAttempt === 3) return jsonResp({ error: "indisponivel" }, 503);
+        lastApplied = parsed.mods;
+        return jsonResp({ added: 1, removed: 0, updated: 2, downloads: [{ workshop_id: "1564026768", job_id: "J1", deduplicated: false }], config_pending_restart: false });
+      }
+      return jsonResp({ error: `unhandled ${url}` }, 404);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/ops/instances/chernarus_1?tab=mods"]}>
+          <AuthProvider>
+            <DialogsProvider>
+              <Routes>
+                <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+              </Routes>
+            </DialogsProvider>
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Link Workshop apenas para mod Steam; mod local sem link.
+    const cfLink = (await screen.findByRole("link", { name: "CF" })) as HTMLAnchorElement;
+    expect(cfLink.href).toBe("https://steamcommunity.com/sharedfiles/filedetails/?id=1559212036");
+    expect(cfLink.target).toBe("_blank");
+    expect(cfLink.rel).toContain("noopener");
+    expect(screen.getByText("Custom Local")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Custom Local" })).toBeNull();
+
+    // Desabilita CF -> abre barra de pendencias e bloqueia Recriar Links na aba Mods.
+    await user.click(screen.getByLabelText("Habilitar CF"));
+    const pending = await screen.findByRole("region", { name: "Alterações pendentes de mods" });
+    const relinkBtns = screen.getAllByRole("button", { name: "Recriar Links" }) as HTMLButtonElement[];
+    expect(relinkBtns[1].disabled).toBe(true);
+
+    // Descartar restaura o estado original sem chamar API.
+    await user.click(within(pending).getByRole("button", { name: "Descartar" }));
+    expect(screen.queryByRole("region", { name: "Alterações pendentes de mods" })).toBeNull();
+    expect((screen.getByLabelText("Habilitar CF") as HTMLInputElement).checked).toBe(true);
+    expect(applyAttempt).toBe(0);
+
+    // Nova edicao: desabilita CF, sobe Custom Local, adiciona 1564026768.
+    await user.click(screen.getByLabelText("Habilitar CF"));
+    await user.click(screen.getByLabelText("Subir Custom Local"));
+    await user.type(screen.getByLabelText("ID ou link do Workshop"), "https://steamcommunity.com/sharedfiles/filedetails/?id=1564026768");
+    await user.click(screen.getByRole("button", { name: "Adicionar à lista" }));
+
+    const pending2 = await screen.findByRole("region", { name: "Alterações pendentes de mods" });
+    const applyBtn = within(pending2).getByRole("button", { name: "Aplicar" });
+
+    // 403, 409 e 503 preservam o rascunho (ADR-08).
+    await user.click(applyBtn);
+    expect((await within(pending2).findByRole("alert")).getAttribute("data-error-kind")).toBe("auth");
+    await user.click(applyBtn);
+    expect((await within(pending2).findByRole("alert")).getAttribute("data-error-kind")).toBe("conflict");
+    await user.click(applyBtn);
+    expect((await within(pending2).findByRole("alert")).getAttribute("data-error-kind")).toBe("network");
+
+    // 4a tentativa: sucesso 200.
+    await user.click(applyBtn);
+    await waitFor(() => expect(lastApplied).not.toBeNull());
+    expect(lastApplied).toEqual([
+      { ref: "local_custom", type: "mod", enabled: true, pinned_version: null },
+      { ref: "1559212036", type: "mod", enabled: false, pinned_version: null },
+      { ref: "https://steamcommunity.com/sharedfiles/filedetails/?id=1564026768", type: "mod", enabled: true, pinned_version: null },
+    ]);
+  });
+
+  it("deriveLocalSlug normaliza acentos, cai para caminho e desambigua colisoes dentro de 40 chars", () => {
+    const existing = new Set(["local_server_tweaks", "local_server_tweaks_2"]);
+    expect(deriveLocalSlug("Server Tweaks", "D:\\Mods\\Outro", existing)).toBe("server_tweaks_3");
+    expect(deriveLocalSlug("", "D:\\Mods\\@Ação Especial!", new Set())).toBe("acao_especial");
+    expect(deriveLocalSlug("x", "", new Set())).toBe("x_mod");
+    expect(deriveLocalSlug("a".repeat(50), "", new Set()).length).toBeLessThanOrEqual(40);
   });
 });

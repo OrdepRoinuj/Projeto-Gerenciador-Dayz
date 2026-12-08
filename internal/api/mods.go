@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -26,6 +27,11 @@ type ModControl interface {
 	DepotStatus(ctx context.Context) ([]mods.VersionInfo, error)
 	GC(ctx context.Context, dryRun bool) ([]mods.VersionInfo, error)
 	Collection(ctx context.Context, ref string) ([]mods.CollectionItem, bool, error)
+	EnqueueUpdate(ctx context.Context, workshopID, requestedBy string) (mods.UpdateResult, error)
+	EnqueuePendingUpdates(ctx context.Context, requestedBy string) (mods.PendingUpdatesResult, error)
+	EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (mods.RepairResult, error)
+	ApplyInstanceMods(ctx context.Context, req mods.ApplyInstanceModsRequest) (mods.ApplyInstanceModsResult, error)
+	DeleteMod(ctx context.Context, workshopID string) (mods.DeleteResult, error)
 }
 
 // UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
@@ -87,6 +93,7 @@ type SteamAuth struct {
 
 func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/mods", s.addMod)
+	mux.HandleFunc("PUT /v1/instances/{id}/mods", s.applyInstanceMods)
 	mux.HandleFunc("DELETE /v1/instances/{id}/mods/{mod}", s.removeMod)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/reorder", s.reorderMods)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/{mod}/pin", s.pinMod)
@@ -98,6 +105,10 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/workshop/{ref}/collection", s.collection)
 	mux.HandleFunc("POST /v1/depot/gc", s.depotGC)
 	mux.HandleFunc("POST /v1/mods/check", s.modCheck)
+	mux.HandleFunc("POST /v1/mods/{mod}/update", s.updateMod)
+	mux.HandleFunc("POST /v1/mods/update-pending", s.updatePendingMods)
+	mux.HandleFunc("POST /v1/mods/{mod}/repair", s.repairMod)
+	mux.HandleFunc("DELETE /v1/mods/{mod}", s.deleteDepotMod)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/check", s.modCheck)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/sync", s.modSync)
 }
@@ -176,6 +187,29 @@ func (s *Server) addMod(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusAccepted
 	}
 	writeJSON(w, status, res)
+}
+
+func (s *Server) applyInstanceMods(w http.ResponseWriter, r *http.Request) {
+	var req mods.ApplyInstanceModsRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	req.Instance, req.RequestedBy = r.PathValue("id"), actorOf(r)
+	res, err := s.Mods.ApplyInstanceMods(s.opCtx(), req)
+	s.record(r, req.Instance, "mod.apply", err, map[string]any{
+		"added":     res.Added,
+		"removed":   res.Removed,
+		"updated":   res.Updated,
+		"downloads": len(res.Downloads),
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if res.Added+res.Removed+res.Updated > 0 {
+		s.revision(r, req.Instance, fmt.Sprintf("mods apply (+%d -%d ~%d)", res.Added, res.Removed, res.Updated))
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) removeMod(w http.ResponseWriter, r *http.Request) {
@@ -266,7 +300,7 @@ func (s *Server) importLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, v, err := s.Mods.ImportLocal(s.opCtx(), req.Slug, req.Path, req.Name)
-	s.record(r, "", "mod.import_local", err, map[string]any{"slug": req.Slug, "path": req.Path, "version": v})
+	s.record(r, "", "mod.import_local", err, map[string]any{"slug": req.Slug, "workshop_id": id, "path": req.Path, "version": v})
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -320,6 +354,84 @@ func (s *Server) depotGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, removed)
+}
+
+func (s *Server) updateMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	modID := r.PathValue("mod")
+	res, err := s.Mods.EnqueueUpdate(s.opCtx(), modID, actorOf(r))
+	s.record(r, "", "mod.update", err, map[string]any{
+		"workshop_id":  modID,
+		"job_id":       res.JobID,
+		"deduplicated": res.Deduplicated,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) updatePendingMods(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	res, err := s.Mods.EnqueuePendingUpdates(s.opCtx(), actorOf(r))
+	s.record(r, "", "mod.update_pending", err, map[string]any{
+		"enqueued":     len(res.Enqueued),
+		"deduplicated": len(res.Deduplicated),
+		"skipped":      len(res.Skipped),
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	status := http.StatusOK
+	if len(res.Enqueued)+len(res.Deduplicated) > 0 {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) repairMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	modID := r.PathValue("mod")
+	res, err := s.Mods.EnqueueRepair(s.opCtx(), modID, actorOf(r))
+	s.record(r, "", "mod.repair", err, map[string]any{
+		"workshop_id":  modID,
+		"job_id":       res.JobID,
+		"deduplicated": res.Deduplicated,
+		"promoted":     res.Promoted,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) deleteDepotMod(w http.ResponseWriter, r *http.Request) {
+	if !s.modsOrErr(w) {
+		return
+	}
+	modID := r.PathValue("mod")
+	res, err := s.Mods.DeleteMod(s.opCtx(), modID)
+	s.record(r, "", "mod.delete", err, map[string]any{
+		"workshop_id":      modID,
+		"name":             res.Name,
+		"source":           res.Source,
+		"versions_removed": res.VersionsRemoved,
+		"freed_bytes":      res.FreedBytes,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // CollectionResponse e a resposta de GET /v1/workshop/{ref}/collection.

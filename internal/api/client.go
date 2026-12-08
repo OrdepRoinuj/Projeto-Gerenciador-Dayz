@@ -16,6 +16,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/servicecontrol"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
@@ -173,8 +174,8 @@ func (c *Client) Stop(ctx context.Context, id string, force bool) (Instance, err
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", StopRequest{Force: force}, &out)
 }
 
-func (c *Client) Relink(ctx context.Context, id string) ([]LinkChange, error) {
-	var out []LinkChange
+func (c *Client) Relink(ctx context.Context, id string) (RelinkResult, error) {
+	var out RelinkResult
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/relink", nil, &out)
 }
 
@@ -328,6 +329,11 @@ func (c *Client) DepotStatus(ctx context.Context) ([]DepotVersion, error) {
 func (c *Client) DepotGC(ctx context.Context, dryRun bool) ([]DepotVersion, error) {
 	var out []DepotVersion
 	return out, c.do(ctx, http.MethodPost, "/v1/depot/gc", GCRequest{DryRun: dryRun}, &out)
+}
+
+func (c *Client) DeleteMod(ctx context.Context, workshopID string) (mods.DeleteResult, error) {
+	var out mods.DeleteResult
+	return out, c.do(ctx, http.MethodDelete, "/v1/mods/"+url.PathEscape(workshopID), nil, &out)
 }
 
 func (c *Client) Collection(ctx context.Context, ref string) (CollectionResponse, error) {

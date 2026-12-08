@@ -29,11 +29,15 @@ type Published struct {
 	Existed     bool // a versao ja estava publicada (idempotente)
 }
 
+// ErrInvalidModSource indica que a pasta de origem de um mod viola as regras de seguranca
+// (inexistente, nao-diretorio, symlink, junction ou arquivo especial).
+var ErrInvalidModSource = errors.New("depot: origem de mod invalida")
+
 // Publish copia src para <depot>/mods/<id>/<versao>/ por copia + rename atomico (spec §4.3).
 // Hardlinks sao proibidos (S-5): o SteamCMD pode reescrever arquivos do cache no lugar.
 // Versoes publicadas sao imutaveis: se o destino ja existe, nada e copiado.
 func Publish(depotDir, workshopID, version, src string) (Published, error) {
-	if strings.ContainsAny(workshopID, `\/:`) || strings.ContainsAny(version, `\/:`) || version == "" {
+	if !validateSegment(workshopID) || !validateSegment(version) {
 		return Published{}, fmt.Errorf("depot: identificador invalido %s/%s", workshopID, version)
 	}
 	dst := VersionDir(depotDir, workshopID, version)
@@ -42,8 +46,8 @@ func Publish(depotDir, workshopID, version, src string) (Published, error) {
 		p.Existed = true
 		return p, err
 	}
-	if st, err := os.Stat(src); err != nil || !st.IsDir() {
-		return Published{}, fmt.Errorf("depot: origem %s inexistente", src)
+	if err := validateSourceDir(src); err != nil {
+		return Published{}, err
 	}
 	tmp := dst + ".tmp"
 	_ = os.RemoveAll(tmp) // sobra de uma publicacao interrompida
@@ -57,6 +61,48 @@ func Publish(depotDir, workshopID, version, src string) (Published, error) {
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.RemoveAll(tmp)
 		return Published{}, fmt.Errorf("depot: publicando %s: %w", dst, err)
+	}
+	return Inspect(dst)
+}
+
+// PublishForce republica src em <depot>/mods/<id>/<versao>/ via staging temporario + troca segura.
+// So deve ser chamada quando nenhuma instancia ativa estiver usando dst (ADR-03).
+func PublishForce(depotDir, workshopID, version, src string) (Published, error) {
+	if !validateSegment(workshopID) || !validateSegment(version) {
+		return Published{}, fmt.Errorf("depot: identificador invalido %s/%s", workshopID, version)
+	}
+	if err := validateSourceDir(src); err != nil {
+		return Published{}, err
+	}
+	dst := VersionDir(depotDir, workshopID, version)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return Published{}, err
+	}
+	tmp := dst + ".repair.tmp"
+	old := dst + ".repair.old"
+	_ = os.RemoveAll(tmp)
+	_ = os.RemoveAll(old)
+	if err := copyTree(src, tmp); err != nil {
+		_ = os.RemoveAll(tmp)
+		return Published{}, fmt.Errorf("depot: copiando reparo de %s: %w", src, err)
+	}
+	_, statErr := os.Stat(dst)
+	if statErr == nil {
+		if err := os.Rename(dst, old); err != nil {
+			_ = os.RemoveAll(tmp)
+			return Published{}, fmt.Errorf("depot: movendo versao anterior %s: %w", dst, err)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Rename(old, dst)
+			_ = os.RemoveAll(tmp)
+			return Published{}, fmt.Errorf("depot: promovendo reparo %s: %w", dst, err)
+		}
+		_ = os.RemoveAll(old)
+	} else {
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.RemoveAll(tmp)
+			return Published{}, fmt.Errorf("depot: publicando reparo %s: %w", dst, err)
+		}
 	}
 	return Inspect(dst)
 }
@@ -80,16 +126,52 @@ func TreeHash(dir string) (string, error) {
 	return h, err
 }
 
+func validateSourceDir(src string) error {
+	if strings.TrimSpace(src) == "" {
+		return fmt.Errorf("%w: caminho vazio", ErrInvalidModSource)
+	}
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return fmt.Errorf("%w: origem %s inexistente", ErrInvalidModSource, src)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || IsJunction(src) {
+		return fmt.Errorf("%w: origem %s nao pode ser link simbolico ou junction", ErrInvalidModSource, src)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: origem %s nao e um diretorio", ErrInvalidModSource, src)
+	}
+	return nil
+}
+
 func treeHash(dir string) (string, int64, error) {
+	if err := validateSourceDir(dir); err != nil {
+		return "", 0, err
+	}
 	var files []string
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() {
-			rel, _ := filepath.Rel(dir, path)
-			files = append(files, filepath.ToSlash(rel))
+		if path == dir {
+			return nil
 		}
+		rel, rerr := filepath.Rel(dir, path)
+		if rerr != nil {
+			return rerr
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: links simbolicos nao sao aceitos em mods: %s", ErrInvalidModSource, filepath.ToSlash(rel))
+		}
+		if IsJunction(path) {
+			return fmt.Errorf("%w: junctions nao sao aceitas em mods: %s", ErrInvalidModSource, filepath.ToSlash(rel))
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%w: tipo de arquivo nao suportado em mods: %s", ErrInvalidModSource, filepath.ToSlash(rel))
+		}
+		files = append(files, filepath.ToSlash(rel))
 		return nil
 	})
 	if err != nil {
@@ -152,17 +234,43 @@ func indexBiKeys(dir string) ([]BiKey, error) {
 }
 
 func copyTree(src, dst string) error {
+	if err := validateSourceDir(src); err != nil {
+		return err
+	}
+	cleanDst := filepath.Clean(dst)
+	if err := os.MkdirAll(cleanDst, 0o750); err != nil {
+		return err
+	}
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(src, path)
-		target := filepath.Join(dst, rel)
+		if path == src {
+			return nil
+		}
+		rel, rerr := filepath.Rel(src, path)
+		if rerr != nil {
+			return rerr
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("%w: caminho relativo invalido: %s", ErrInvalidModSource, rel)
+		}
+		// Verifica symlink/junction ANTES de d.IsDir(): no Windows junctions reportam IsDir=true.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: links simbolicos nao sao aceitos em mods: %s", ErrInvalidModSource, filepath.ToSlash(rel))
+		}
+		if IsJunction(path) {
+			return fmt.Errorf("%w: junctions nao sao aceitas em mods: %s", ErrInvalidModSource, filepath.ToSlash(rel))
+		}
+		target := filepath.Join(cleanDst, rel)
+		if !withinDir(cleanDst, target) {
+			return fmt.Errorf("%w: destino escapa da arvore de publicacao: %s", ErrInvalidModSource, filepath.ToSlash(rel))
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o750)
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return errors.New("links simbolicos nao sao aceitos em mods: " + rel)
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%w: tipo de arquivo nao suportado em mods: %s", ErrInvalidModSource, filepath.ToSlash(rel))
 		}
 		return copyFile(path, target)
 	})

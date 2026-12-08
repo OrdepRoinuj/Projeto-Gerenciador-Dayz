@@ -98,6 +98,8 @@ export interface Job {
   type: string;
   status: string;
   progress_pct: number | null;
+  workshop_id?: string;
+  repair?: boolean;
   error: string | null;
   requested_by: string;
   created_at: number;
@@ -1053,6 +1055,83 @@ export interface DepotVersion {
   size_bytes: number;
   used_by: string[] | null;
   collect: boolean;
+  remote_updated_at?: number;
+  remote_status?: string;
+  last_checked_at?: number | null;
+  update_available?: boolean;
+}
+
+export interface ModCheck {
+  workshop_id: string;
+  name: string;
+  remote_status: string;
+  remote_updated: number;
+  latest_local?: string;
+  download: boolean;
+}
+
+export interface ModUpdateResult {
+  workshop_id: string;
+  name?: string;
+  job_id: string;
+  deduplicated: boolean;
+}
+
+export interface PendingModUpdatesResult {
+  enqueued: ModUpdateResult[];
+  deduplicated: ModUpdateResult[];
+  skipped: Record<string, string>;
+}
+
+export function checkAllMods(): Promise<ModCheck[]> {
+  return api<ModCheck[]>("/v1/mods/check", { method: "POST" });
+}
+
+export function updateMod(workshopId: string): Promise<ModUpdateResult> {
+  return api<ModUpdateResult>(`/v1/mods/${encodeURIComponent(workshopId)}/update`, { method: "POST" });
+}
+
+export interface ModRepairResult {
+  workshop_id: string;
+  name?: string;
+  job_id: string;
+  deduplicated: boolean;
+  promoted?: boolean;
+}
+
+export function updatePendingMods(): Promise<PendingModUpdatesResult> {
+  return api<PendingModUpdatesResult>("/v1/mods/update-pending", { method: "POST" });
+}
+
+export function repairMod(workshopId: string): Promise<ModRepairResult> {
+  return api<ModRepairResult>(`/v1/mods/${encodeURIComponent(workshopId)}/repair`, { method: "POST" });
+}
+
+export interface ModDeleteResult {
+  workshop_id: string;
+  name?: string;
+  source?: string;
+  versions_removed: number;
+  freed_bytes: number;
+}
+
+export function deleteDepotMod(workshopId: string): Promise<ModDeleteResult> {
+  return api<ModDeleteResult>(`/v1/mods/${encodeURIComponent(workshopId)}`, { method: "DELETE" });
+}
+
+export interface LocalModImportRequest {
+  slug: string;
+  path: string;
+  name?: string;
+}
+
+export interface LocalModImported {
+  workshop_id: string;
+  version: string;
+}
+
+export function importLocalMod(req: LocalModImportRequest): Promise<LocalModImported> {
+  return api<LocalModImported>("/v1/mods/local", { method: "POST", body: req });
 }
 
 export type UpdateCheckScope = "all" | "mods" | "server";
@@ -1262,6 +1341,85 @@ export interface OmegaImported {
   storage_copied: boolean;
   profiles_copied: boolean;
   warnings: string[];
+}
+
+export interface LinkChange {
+  link: string;
+  action: "created" | "retargeted" | "removed" | "kept" | string;
+  target: string;
+}
+
+export interface PendingLink {
+  workshop_id: string;
+  version?: string;
+  reason: "not_downloaded" | "missing_in_depot" | string;
+}
+
+export interface RelinkSummary {
+  created: number;
+  retargeted: number;
+  removed: number;
+  kept: number;
+  pending: number;
+}
+
+export interface RelinkResult {
+  changes: LinkChange[];
+  pending: PendingLink[];
+  summary: RelinkSummary;
+}
+
+export function relinkInstance(id: string): Promise<RelinkResult> {
+  return api<RelinkResult>(`/v1/instances/${encodeURIComponent(id)}/relink`, { method: "POST" });
+}
+
+export interface DeleteInstanceResult {
+  id: string;
+  root: string;
+  purged: boolean;
+  cancelled_jobs: number;
+}
+
+export interface DeleteInstanceOptions {
+  purgeFiles?: boolean;
+  otp?: string;
+}
+
+export function deleteInstance(id: string, opt: DeleteInstanceOptions = {}): Promise<DeleteInstanceResult> {
+  const qs = opt.purgeFiles ? "?purge_files=true" : "";
+  return api<DeleteInstanceResult>(`/v1/instances/${encodeURIComponent(id)}${qs}`, {
+    method: "DELETE",
+    otp: opt.otp,
+  });
+}
+
+export interface InstanceModInput {
+  ref: string;
+  type: "mod" | "servermod";
+  enabled?: boolean;
+  keys?: boolean;
+  pinned_version?: string | null;
+}
+
+export interface ApplyInstanceModsDownload {
+  workshop_id: string;
+  job_id: string;
+  deduplicated: boolean;
+}
+
+export interface ApplyInstanceModsResult {
+  added: number;
+  removed: number;
+  updated: number;
+  downloads: ApplyInstanceModsDownload[];
+  config_pending_restart: boolean;
+}
+
+export function applyInstanceMods(id: string, mods: InstanceModInput[]): Promise<ApplyInstanceModsResult> {
+  return api<ApplyInstanceModsResult>(`/v1/instances/${encodeURIComponent(id)}/mods`, {
+    method: "PUT",
+    body: { mods },
+  });
 }
 
 export function previewOmegaMigration(req: OmegaPreviewRequest): Promise<OmegaPreview> {

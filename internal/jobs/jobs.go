@@ -33,8 +33,28 @@ const (
 	StatusCancelled = "cancelled"
 )
 
+// DefaultMaxBatch e o limite padrao de jobs agrupados numa mesma execucao em lote.
+const DefaultMaxBatch = 20
+
 // Handler executa um job. progress recebe 0..100.
 type Handler func(ctx context.Context, job dbq.Job, progress func(pct int)) error
+
+// BatchJob representa um job ja iniciado ('running') dentro de um lote.
+// Progress atualiza progress_pct (0..100); Finish grava o fim do job imediatamente (idempotente).
+type BatchJob struct {
+	Job      dbq.Job
+	Progress func(pct int)
+	Finish   func(err error)
+}
+
+// BatchHandler executa um lote contiguo de jobs do mesmo tipo e prioridade.
+// Itens nao finalizados via item.Finish ao retornar recebem o erro retornado pelo handler.
+type BatchHandler func(ctx context.Context, batch []BatchJob) error
+
+type batchConfig struct {
+	maxBatch int
+	handler  BatchHandler
+}
 
 // Queue e o executor da fila do SteamCMD.
 type Queue struct {
@@ -44,6 +64,7 @@ type Queue struct {
 
 	mu       sync.Mutex
 	handlers map[string]Handler
+	batches  map[string]batchConfig
 	wake     chan struct{}
 	idle     time.Duration
 	paused   atomic.Bool
@@ -69,7 +90,7 @@ func New(st *store.Store, log *slog.Logger) *Queue {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Queue{st: st, log: log.With("component", "jobs"), now: time.Now,
-		handlers: map[string]Handler{}, wake: make(chan struct{}, 1), idle: 5 * time.Second}
+		handlers: map[string]Handler{}, batches: map[string]batchConfig{}, wake: make(chan struct{}, 1), idle: 5 * time.Second}
 }
 
 // Register associa um tipo de job (deploy, update_server, download_mod) a um handler.
@@ -77,6 +98,21 @@ func (q *Queue) Register(jobType string, h Handler) {
 	q.mu.Lock()
 	q.handlers[jobType] = h
 	q.mu.Unlock()
+}
+
+// RegisterBatch associa um tipo de job a um handler de lote com limite maximo por execucao.
+// Quando apenas 1 job elegivel esta na fila, o caminho unitario (Register) continua sendo usado.
+func (q *Queue) RegisterBatch(jobType string, maxBatch int, h BatchHandler) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if h == nil {
+		delete(q.batches, jobType)
+		return
+	}
+	if maxBatch < 1 {
+		maxBatch = DefaultMaxBatch
+	}
+	q.batches[jobType] = batchConfig{maxBatch: maxBatch, handler: h}
 }
 
 // Enqueue grava um job na fila do SteamCMD e acorda o executor.
@@ -155,7 +191,7 @@ func (q *Queue) Run(ctx context.Context) {
 			j, err := q.st.R.NextQueuedJob(ctx, QueueSteamCMD)
 			switch {
 			case err == nil:
-				q.runOne(ctx, j)
+				q.dispatch(ctx, j)
 				continue
 			case errors.Is(err, sql.ErrNoRows):
 			case ctx.Err() != nil:
@@ -176,35 +212,97 @@ func (q *Queue) Run(ctx context.Context) {
 	}
 }
 
-func (q *Queue) runOne(ctx context.Context, j dbq.Job) {
-	n, err := q.st.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(q.now().UnixMilli()), ID: j.ID})
-	if err != nil || n == 0 {
-		return // cancelado entre a leitura e o inicio
-	}
+func (q *Queue) dispatch(ctx context.Context, head dbq.Job) {
 	q.mu.Lock()
-	h := q.handlers[j.JobType]
+	bc, hasBatch := q.batches[head.JobType]
 	q.mu.Unlock()
+	if !hasBatch || bc.maxBatch <= 1 {
+		q.runOne(ctx, head)
+		return
+	}
+	rows, err := q.st.R.ListQueuedJobs(ctx, dbq.ListQueuedJobsParams{Queue: QueueSteamCMD, Limit: int64(bc.maxBatch)})
+	if err != nil {
+		if ctx.Err() == nil {
+			q.log.Error("lendo lote da fila", "err", err)
+		}
+		q.runOne(ctx, head)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	first := rows[0]
+	// Reconfirma que o novo head ainda pertence ao mesmo tipo com batch handler (um job urgente
+	// pode ter entrado entre NextQueuedJob e ListQueuedJobs).
+	if first.JobType != head.JobType {
+		q.runOne(ctx, first)
+		return
+	}
+	candidates := selectBatchCandidates(rows, bc.maxBatch)
+	if len(candidates) <= 1 {
+		q.runOne(ctx, first)
+		return
+	}
+	q.runBatch(ctx, candidates, bc.handler)
+}
+
+// selectBatchCandidates agrupa a partir de rows[0] apenas jobs contiguos com a mesma prioridade,
+// mesmo tipo e workshop_id distinto (nunca fura fila nem atravessa deploy/update_server anteriores).
+func selectBatchCandidates(rows []dbq.Job, maxBatch int) []dbq.Job {
+	if len(rows) == 0 {
+		return nil
+	}
+	head := rows[0]
+	out := make([]dbq.Job, 0, min(len(rows), maxBatch))
+	out = append(out, head)
+	seenWorkshop := map[string]bool{}
+	if wid := extractWorkshopID(head.PayloadJson); wid != "" {
+		seenWorkshop[wid] = true
+	}
+	for _, r := range rows[1:] {
+		if len(out) >= maxBatch {
+			break
+		}
+		if r.Priority != head.Priority || r.JobType != head.JobType {
+			break
+		}
+		if wid := extractWorkshopID(r.PayloadJson); wid != "" {
+			if seenWorkshop[wid] {
+				break
+			}
+			seenWorkshop[wid] = true
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func extractWorkshopID(payloadJSON string) string {
+	var pl struct {
+		WorkshopID string `json:"workshop_id"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &pl); err != nil {
+		return ""
+	}
+	return pl.WorkshopID
+}
+
+func (q *Queue) makeProgress(ctx context.Context, jobID string) func(int) {
+	var last atomic.Int64
+	last.Store(-1)
+	return func(pct int) {
+		p := int64(max(0, min(pct, 100)))
+		if last.Swap(p) == p {
+			return
+		}
+		_ = q.st.W.SetJobProgress(context.WithoutCancel(ctx), dbq.SetJobProgressParams{ProgressPct: &p, ID: jobID})
+	}
+}
+
+func (q *Queue) finishJob(ctx context.Context, j dbq.Job, runErr error) {
 	log := q.log.With("job", j.ID, "type", j.JobType)
 	if j.InstanceID != nil {
 		log = log.With("instance", *j.InstanceID)
-	}
-	log.Info("job iniciado")
-
-	last := int64(-1)
-	progress := func(pct int) {
-		p := int64(max(0, min(pct, 100)))
-		if p == last {
-			return
-		}
-		last = p
-		_ = q.st.W.SetJobProgress(context.WithoutCancel(ctx), dbq.SetJobProgressParams{ProgressPct: &p, ID: j.ID})
-	}
-
-	var runErr error
-	if h == nil {
-		runErr = fmt.Errorf("nenhum handler para o tipo %s", j.JobType)
-	} else {
-		runErr = safeRun(ctx, h, j, progress)
 	}
 	status, msg := StatusCompleted, (*string)(nil)
 	if runErr != nil {
@@ -228,6 +326,74 @@ func (q *Queue) runOne(ctx context.Context, j dbq.Job) {
 	}
 }
 
+func (q *Queue) runOne(ctx context.Context, j dbq.Job) {
+	n, err := q.st.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(q.now().UnixMilli()), ID: j.ID})
+	if err != nil || n == 0 {
+		return // cancelado entre a leitura e o inicio
+	}
+	// Re-le o job apos claim para capturar eventual promocao de payload (ex.: repair=true).
+	if fresh, gerr := q.st.R.GetJob(ctx, j.ID); gerr == nil {
+		j = fresh
+	}
+	q.mu.Lock()
+	h := q.handlers[j.JobType]
+	q.mu.Unlock()
+	log := q.log.With("job", j.ID, "type", j.JobType)
+	if j.InstanceID != nil {
+		log = log.With("instance", *j.InstanceID)
+	}
+	log.Info("job iniciado")
+
+	progress := q.makeProgress(ctx, j.ID)
+
+	var runErr error
+	if h == nil {
+		runErr = fmt.Errorf("nenhum handler para o tipo %s", j.JobType)
+	} else {
+		runErr = safeRun(ctx, h, j, progress)
+	}
+	q.finishJob(ctx, j, runErr)
+}
+
+func (q *Queue) runBatch(ctx context.Context, candidates []dbq.Job, h BatchHandler) {
+	claimed := make([]BatchJob, 0, len(candidates))
+	for _, c := range candidates {
+		n, err := q.st.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(q.now().UnixMilli()), ID: c.ID})
+		if err != nil || n == 0 {
+			continue // cancelado entre a leitura e o claim
+		}
+		// Re-le apos StartJob para capturar eventual promocao de payload (ex.: repair=true).
+		job := c
+		if fresh, gerr := q.st.R.GetJob(ctx, c.ID); gerr == nil {
+			job = fresh
+		}
+		log := q.log.With("job", job.ID, "type", job.JobType)
+		if job.InstanceID != nil {
+			log = log.With("instance", *job.InstanceID)
+		}
+		log.Info("job iniciado (lote)", "batch_candidates", len(candidates))
+
+		var once sync.Once
+		captured := job
+		claimed = append(claimed, BatchJob{
+			Job:      captured,
+			Progress: q.makeProgress(ctx, captured.ID),
+			Finish: func(runErr error) {
+				once.Do(func() {
+					q.finishJob(ctx, captured, runErr)
+				})
+			},
+		})
+	}
+	if len(claimed) == 0 {
+		return
+	}
+	batchErr := safeRunBatch(ctx, h, claimed)
+	for _, item := range claimed {
+		item.Finish(batchErr)
+	}
+}
+
 func safeRun(ctx context.Context, h Handler, j dbq.Job, progress func(int)) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -235,6 +401,15 @@ func safeRun(ctx context.Context, h Handler, j dbq.Job, progress func(int)) (err
 		}
 	}()
 	return h(ctx, j, progress)
+}
+
+func safeRunBatch(ctx context.Context, h BatchHandler, batch []BatchJob) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panico no lote de jobs: %v", p)
+		}
+	}()
+	return h(ctx, batch)
 }
 
 func ptr[T any](v T) *T { return &v }

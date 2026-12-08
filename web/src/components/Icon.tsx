@@ -15,6 +15,8 @@ const paths: Record<string, string> = {
   restart: "M4 12a8 8 0 1 0 2.3-5.7M4 4v4h4",
   stop: "M7 7h10v10H7z",
   play: "M8 5l11 7-11 7z",
+  link: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
+  trash: "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6",
   logout: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
 };
 

@@ -49,3 +49,11 @@ export function hhmm(ms: number): string {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
+
+/** Devolve a URL oficial do item no Steam Workshop apenas para mods nao locais com ID numerico. */
+export function workshopItemUrl(workshopId: string, source: string): string | null {
+  if (source === "local") return null;
+  const id = workshopId.trim();
+  if (!/^\d+$/.test(id)) return null;
+  return `https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`;
+}

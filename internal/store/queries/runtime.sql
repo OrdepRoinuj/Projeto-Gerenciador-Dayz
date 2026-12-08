@@ -8,9 +8,11 @@ INSERT INTO instance_server_cfg (instance_id, hostname, password_enc, admin_pass
 VALUES (?, ?, ?, ?, ?, ?);
 
 -- name: ListEnabledMods :many
-SELECT workshop_id, mod_type, active_version, copy_keys, auto_update, pinned_version FROM instance_mods
-WHERE instance_id = ? AND enabled = 1
-ORDER BY mod_type, load_order;
+SELECT im.workshop_id, m.name, im.mod_type, im.active_version, im.copy_keys, im.auto_update, im.pinned_version
+FROM instance_mods im
+JOIN mods m ON m.workshop_id = im.workshop_id
+WHERE im.instance_id = ? AND im.enabled = 1
+ORDER BY im.mod_type, im.load_order;
 
 -- name: SaveRuntime :exec
 -- Estado de execucao de uma instancia, gravado pelo supervisor de uma vez.

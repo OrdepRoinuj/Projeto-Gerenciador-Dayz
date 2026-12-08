@@ -77,7 +77,7 @@ func TestDoctor(t *testing.T) {
 	fs = doctor.Run(ctx, cfg, st, doctor.Options{Fix: true})
 	f, _ = find(fs, "junctions")
 	assert.Equal(t, doctor.Fixed, f.Level)
-	got, err := depot.ReadJunction(filepath.Join(server, "@111"))
+	got, err := depot.ReadJunction(filepath.Join(server, "@CF"))
 	require.NoError(t, err)
 	assert.Equal(t, depot.VersionDir(cfg.DepotDir, "111", "1"), got)
 	fs = doctor.Run(ctx, cfg, st, doctor.Options{})
@@ -124,5 +124,64 @@ func TestDoctorSubsystemsPaused(t *testing.T) {
 	})
 	f, ok = find(fs, "subsystems_paused")
 	require.True(t, ok)
+	assert.Equal(t, doctor.OK, f.Level)
+}
+
+func TestDoctorLegacyJunctionMigrationStoppedVsRunning(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	key, _ := secrets.GenerateKey()
+	cfg := &config.Config{DataDir: dir, DepotDir: filepath.Join(dir, "depot"), SteamCMDPath: filepath.Join(dir, "steamcmd.exe"),
+		MasterKey: hex.EncodeToString(key), Env: "development"}
+
+	root := filepath.Join(dir, "instances", "i1")
+	server := filepath.Join(root, "server")
+	require.NoError(t, os.MkdirAll(filepath.Join(server, "battleye"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(server, platform.ServerBinary), []byte("x"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(server, "battleye", platform.BattlEyeLib), []byte("x"), 0o640))
+	verDir := depot.VersionDir(cfg.DepotDir, "111", "1")
+	require.NoError(t, os.MkdirAll(verDir, 0o750))
+
+	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{ID: "i1", Name: "i1", RootPath: root,
+		MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus", PortSlot: 0, GamePort: 32302,
+		QueryPort: 32316, RconPort: 32310, RconPasswordEnc: "x", CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
+	_, _ = st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('111','Community Online Tools','steam')`)
+	_, _ = st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('111','1',?,1,'h',1)`, verDir)
+	_, _ = st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('i1','111','mod',1,1,'1')`)
+
+	// Junction legada @111 existente.
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@111"), verDir))
+
+	// Instancia rodando: apenas Warn mesmo com Fix=true (ADR-03: nao toca em instancia ativa).
+	_, _ = st.Write.Exec(`UPDATE instances SET status = 'running' WHERE id = 'i1'`)
+	fs := doctor.Run(ctx, cfg, st, doctor.Options{Fix: true, ListRules: func(context.Context) ([]firewall.AppRule, error) { return nil, nil }})
+	f, ok := find(fs, "junctions")
+	require.True(t, ok)
+	assert.Equal(t, doctor.Warn, f.Level)
+	assert.True(t, depot.IsJunction(filepath.Join(server, "@111")), "instancia rodando mantem @111 ate o proximo boot")
+	assert.False(t, depot.IsJunction(filepath.Join(server, "@Community_Online_Tools")))
+
+	// Instancia parada: Error sem --fix e migra com --fix.
+	_, _ = st.Write.Exec(`UPDATE instances SET status = 'stopped' WHERE id = 'i1'`)
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{ListRules: func(context.Context) ([]firewall.AppRule, error) { return nil, nil }})
+	f, _ = find(fs, "junctions")
+	assert.Equal(t, doctor.Error, f.Level)
+
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{Fix: true, ListRules: func(context.Context) ([]firewall.AppRule, error) { return nil, nil }})
+	f, _ = find(fs, "junctions")
+	assert.Equal(t, doctor.Fixed, f.Level)
+	assert.False(t, depot.IsJunction(filepath.Join(server, "@111")))
+	got, err := depot.ReadJunction(filepath.Join(server, "@Community_Online_Tools"))
+	require.NoError(t, err)
+	assert.Equal(t, verDir, got)
+
+	fs = doctor.Run(ctx, cfg, st, doctor.Options{ListRules: func(context.Context) ([]firewall.AppRule, error) { return nil, nil }})
+	f, _ = find(fs, "junctions")
 	assert.Equal(t, doctor.OK, f.Level)
 }

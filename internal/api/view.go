@@ -126,6 +126,29 @@ type LinkChange struct {
 	Target string `json:"target"`
 }
 
+// PendingLink indica um mod habilitado que ainda nao possui versao disponivel no deposito.
+type PendingLink struct {
+	WorkshopID string `json:"workshop_id"`
+	Version    string `json:"version,omitempty"`
+	Reason     string `json:"reason"`
+}
+
+// RelinkSummary resume a operacao de relink.
+type RelinkSummary struct {
+	Created    int `json:"created"`
+	Retargeted int `json:"retargeted"`
+	Removed    int `json:"removed"`
+	Kept       int `json:"kept"`
+	Pending    int `json:"pending"`
+}
+
+// RelinkResult e a resposta estruturada de POST /v1/instances/{id}/relink.
+type RelinkResult struct {
+	Changes []LinkChange  `json:"changes"`
+	Pending []PendingLink `json:"pending"`
+	Summary RelinkSummary `json:"summary"`
+}
+
 // StopRequest e o corpo de POST /v1/instances/{id}/stop.
 type StopRequest struct {
 	Force    bool   `json:"force"`

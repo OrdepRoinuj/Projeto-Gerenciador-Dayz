@@ -274,21 +274,21 @@ func (s *Supervisor) markStopped(inst *dbq.Instance, w *watcher) {
 }
 
 // Relink recria as junctions de mods a partir do banco (ord instance relink). Exige instancia parada.
-func (s *Supervisor) Relink(ctx context.Context, id string) ([]depot.Change, error) {
+func (s *Supervisor) Relink(ctx context.Context, id string) (depot.RelinkResult, error) {
 	unlock := s.lock(id)
 	defer unlock()
 	inst, err := s.load(ctx, id)
 	if err != nil {
-		return nil, err
+		return depot.RelinkResult{}, err
 	}
 	switch inst.Status {
 	case StatusStopped, StatusCrashed, StatusCrashLoop:
 	default:
-		return nil, precondition("instancia %s precisa estar parada para recriar as junctions (status %s)", id, inst.Status)
+		return depot.RelinkResult{}, precondition("instancia %s precisa estar parada para recriar as junctions (status %s)", id, inst.Status)
 	}
 	mods, err := s.st.R.ListEnabledMods(ctx, id)
 	if err != nil {
-		return nil, err
+		return depot.RelinkResult{}, err
 	}
 	links := make([]depot.ModLink, 0, len(mods))
 	for _, m := range mods {
@@ -296,13 +296,13 @@ func (s *Supervisor) Relink(ctx context.Context, id string) ([]depot.Change, err
 		if m.ActiveVersion != nil {
 			v = *m.ActiveVersion
 		}
-		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, ActiveVersion: v})
+		links = append(links, depot.ModLink{WorkshopID: m.WorkshopID, Name: m.Name, ActiveVersion: v})
 	}
-	ch, err := depot.Relink(filepath.Join(inst.RootPath, "server"), s.cfg.DepotDir, links)
+	res, err := depot.RelinkPartial(filepath.Join(inst.RootPath, "server"), s.cfg.DepotDir, links)
 	if err != nil {
-		return nil, precondition("%v", err)
+		return depot.RelinkResult{}, precondition("%v", err)
 	}
-	return ch, nil
+	return res, nil
 }
 
 // RCon envia um comando a instancia em execucao e devolve a resposta (ord rcon send).

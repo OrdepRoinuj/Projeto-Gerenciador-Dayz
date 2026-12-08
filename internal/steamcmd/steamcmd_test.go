@@ -200,3 +200,65 @@ func TestDynamicRetriesFuncAndRace(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestWorkshopDownloadBatchArgsAndPartialFailure(t *testing.T) {
+	args := steamcmd.WorkshopDownloadBatchArgs(`C:\depot\cache`, "dono_dayz", []string{"100", "200", "300"})
+	assert.Equal(t, []string{
+		"+force_install_dir", `C:\depot\cache`,
+		"+login", "dono_dayz",
+		"+workshop_download_item", "221100", "100", "validate",
+		"+workshop_download_item", "221100", "200", "validate",
+		"+workshop_download_item", "221100", "300", "validate",
+		"+quit",
+	}, args)
+
+	r := fakeRunner(t, "ok")
+	broker := steamcmd.NewStreamBroker()
+	r.SetStream(broker)
+	t.Setenv("ORD_FAKE_WS_FAIL_IDS", "200")
+
+	cache := filepath.Join(t.TempDir(), "cache")
+	jobByMod := map[string]string{"100": "J1", "200": "J2", "300": "J3"}
+	prog := map[string][]float64{}
+	runCtx := steamcmd.WithRunMeta(context.Background(), steamcmd.RunMeta{JobID: "J1", Operation: "download_mod_batch"})
+
+	res, err := r.RunWorkshopBatch(runCtx, steamcmd.WorkshopDownloadBatchArgs(cache, "dono_dayz", []string{"100", "200", "300"}), jobByMod, func(id string, pct float64) {
+		prog[id] = append(prog[id], pct)
+	})
+	require.NoError(t, err)
+	assert.Nil(t, res.Fatal)
+	assert.True(t, res.Succeeded["100"])
+	assert.False(t, res.Succeeded["200"])
+	assert.True(t, res.Succeeded["300"])
+	require.Contains(t, res.ItemErrors, "200")
+	assert.Equal(t, steamcmd.FailDownload, res.ItemErrors["200"].Code)
+	assert.NotEmpty(t, prog["100"])
+	assert.NotEmpty(t, prog["300"])
+
+	// Verifica roteamento de JobID e sanitizacao no StreamBroker.
+	evs := broker.Snapshot()
+	require.NotEmpty(t, evs)
+	assert.Equal(t, steamcmd.KindCmd, evs[0].Kind)
+	assert.Contains(t, evs[0].Text, "+workshop_download_item 221100 100 validate")
+	seenJobs := map[string]bool{}
+	for _, ev := range evs {
+		if ev.Kind == steamcmd.KindStdout && ev.JobID != "" {
+			seenJobs[ev.JobID] = true
+		}
+	}
+	assert.True(t, seenJobs["J1"])
+	assert.True(t, seenJobs["J2"])
+	assert.True(t, seenJobs["J3"])
+}
+
+func TestRunWorkshopBatchFatalSteamGuard(t *testing.T) {
+	r := fakeRunner(t, "guard")
+	cache := filepath.Join(t.TempDir(), "cache")
+	start := time.Now()
+	res, err := r.RunWorkshopBatch(context.Background(), steamcmd.WorkshopDownloadBatchArgs(cache, "dono_dayz", []string{"100", "200"}), map[string]string{"100": "J1", "200": "J2"}, nil)
+	require.Error(t, err)
+	require.NotNil(t, res.Fatal)
+	assert.Equal(t, steamcmd.FailSteamGuard, res.Fatal.Code)
+	assert.False(t, res.Fatal.Transient)
+	assert.Less(t, time.Since(start), 20*time.Second, "prompt de Steam Guard nao trava o lote")
+}

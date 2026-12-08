@@ -4,11 +4,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   ApiError,
+  deleteInstance,
   importOmegaMigration,
   previewOmegaMigration,
+  relinkInstance,
+  type DeleteInstanceResult,
   type Instance,
   type OmegaMod,
   type OmegaPreview,
+  type RelinkResult,
 } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
@@ -21,6 +25,7 @@ export function Instances() {
   const { me } = useAuth();
   const [creating, setCreating] = useState(false);
   const [migrating, setMigrating] = useState(false);
+  const [deleting, setDeleting] = useState<Instance | null>(null);
   const [filter, setFilter] = useState("");
   const q = useQuery({ queryKey: ["instances"], queryFn: () => api<Instance[]>("/v1/instances"), refetchInterval: 15_000 });
   const list = (q.data ?? []).filter((i) => {
@@ -28,6 +33,7 @@ export function Instances() {
     return !f || [i.id, i.name, i.server_cfg.hostname, String(i.network.game_port)].some((v) => v.toLowerCase().includes(f));
   });
   const canMigrateOmega = atLeast(me?.global_role, "admin");
+  const isOwner = atLeast(me?.global_role, "owner");
 
   return (
     <>
@@ -66,7 +72,14 @@ export function Instances() {
           </thead>
           <tbody>
             {list.map((i) => (
-              <Row key={i.id} inst={i} canOperate={atLeast(roleFor(me, i.id), "moderator")} />
+              <Row
+                key={i.id}
+                inst={i}
+                canOperate={atLeast(roleFor(me, i.id), "moderator")}
+                canAdmin={atLeast(roleFor(me, i.id), "admin")}
+                canDelete={isOwner}
+                onDelete={() => setDeleting(i)}
+              />
             ))}
             {q.isSuccess && list.length === 0 && (
               <tr>
@@ -80,14 +93,55 @@ export function Instances() {
       </div>
       {creating && <CreateInstance onClose={() => setCreating(false)} />}
       {migrating && <MigrateOmega onClose={() => setMigrating(false)} />}
+      {deleting && <DeleteInstanceDialog inst={deleting} onClose={() => setDeleting(null)} />}
     </>
   );
 }
 
-function Row({ inst, canOperate }: { inst: Instance; canOperate: boolean }) {
+function formatRelinkSummary(res: RelinkResult): string {
+  const s = res.summary;
+  const parts: string[] = [];
+  if (s.created > 0) parts.push(`${s.created} criado(s)`);
+  if (s.retargeted > 0) parts.push(`${s.retargeted} reconstruído(s)`);
+  if (s.removed > 0) parts.push(`${s.removed} removido(s)`);
+  if (s.kept > 0) parts.push(`${s.kept} mantido(s)`);
+  if (s.pending > 0) parts.push(`${s.pending} pendente(s) no depósito`);
+  return parts.length > 0 ? `Links: ${parts.join(", ")}.` : "Nenhum mod habilitado para vincular.";
+}
+
+function Row({
+  inst,
+  canOperate,
+  canAdmin,
+  canDelete,
+  onDelete,
+}: {
+  inst: Instance;
+  canOperate: boolean;
+  canAdmin: boolean;
+  canDelete: boolean;
+  onDelete: () => void;
+}) {
+  const qc = useQueryClient();
   const act = useLifecycle(inst);
   const rt = inst.runtime;
   const tone = statusTone(rt.status);
+  const stopped = ["stopped", "crashed", "crash_loop"].includes(rt.status);
+  const [relinkNote, setRelinkNote] = useState<string | null>(null);
+  const [relinkErr, setRelinkErr] = useState<UiError | null>(null);
+  const relink = useMutation({
+    mutationFn: () => relinkInstance(inst.id),
+    onSuccess: (res) => {
+      setRelinkErr(null);
+      setRelinkNote(formatRelinkSummary(res));
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+      void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
+    },
+    onError: (err) => {
+      setRelinkNote(null);
+      setRelinkErr(classifyError(err));
+    },
+  });
   return (
     <tr>
       <td>
@@ -113,12 +167,46 @@ function Row({ inst, canOperate }: { inst: Instance; canOperate: boolean }) {
             <Icon name="restart" />
           </button>
         )}
-        {canOperate && ["stopped", "crashed", "crash_loop"].includes(rt.status) && (
+        {canOperate && stopped && (
           <button type="button" className="btn icon" title="Iniciar" aria-label={`Iniciar ${inst.name}`} disabled={act.pending} onClick={() => void act.run("start")}>
             <Icon name="play" />
           </button>
         )}
+        {canAdmin && (
+          <button
+            type="button"
+            className="btn icon"
+            title={stopped ? "Recriar Links de mods" : "Pare a instância para recriar as junctions de mods"}
+            aria-label={`Recriar Links ${inst.name}`}
+            disabled={!stopped || relink.isPending}
+            onClick={() => relink.mutate()}
+          >
+            <Icon name="link" />
+          </button>
+        )}
+        {canDelete && (
+          <button
+            type="button"
+            className="btn icon danger"
+            title={stopped ? "Excluir instância" : "Pare a instância para excluí-la"}
+            aria-label={`Excluir ${inst.name}`}
+            disabled={!stopped}
+            onClick={onDelete}
+          >
+            <Icon name="trash" />
+          </button>
+        )}
         {act.error && <span className="bad small">{act.error}</span>}
+        {relinkNote && (
+          <span className="ok small" role="status">
+            {relinkNote}
+          </span>
+        )}
+        {relinkErr && (
+          <span className="bad small" role="alert" data-error-kind={relinkErr.kind}>
+            {relinkErr.message}
+          </span>
+        )}
       </td>
     </tr>
   );
@@ -232,7 +320,7 @@ function classifyError(err: unknown): UiError {
     if (err.status === 401 || err.status === 403) {
       return { kind: "auth", message: `Acesso restrito: ${err.message}` };
     }
-    if (err.status === 409) {
+    if (err.status === 409 || err.status === 412) {
       return { kind: "conflict", message: `Conflito: ${err.message}` };
     }
     if (err.status === 0 || err.status >= 500) {
@@ -568,6 +656,106 @@ function MigrateOmega({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+export function DeleteInstanceDialog({
+  inst,
+  onClose,
+  onDeleted,
+}: {
+  inst: Pick<Instance, "id" | "name">;
+  onClose: () => void;
+  onDeleted?: (res: DeleteInstanceResult) => void;
+}) {
+  const qc = useQueryClient();
+  const { withOTP } = useDialogs();
+  const [typed, setTyped] = useState("");
+  const [purgeFiles, setPurgeFiles] = useState(false);
+  const [uiErr, setUiErr] = useState<UiError | null>(null);
+
+  const delMut = useMutation({
+    mutationFn: () => withOTP((otp) => deleteInstance(inst.id, { purgeFiles, otp })),
+    onSuccess: (res) => {
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
+      onDeleted?.(res);
+      onClose();
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 0 && err.message === "cancelado") return;
+      setUiErr(classifyError(err));
+    },
+  });
+
+  const valid = typed === inst.id;
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!valid || delMut.isPending) return;
+    setUiErr(null);
+    delMut.mutate();
+  };
+
+  const cancel = () => {
+    if (!delMut.isPending) onClose();
+  };
+
+  return (
+    <div className="menu-backdrop" onMouseDown={(e) => e.target === e.currentTarget && cancel()}>
+      <form
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Excluir ${inst.id}?`}
+        onSubmit={submit}
+        onKeyDown={(e) => e.key === "Escape" && cancel()}
+      >
+        <h2>Excluir {inst.id}?</h2>
+        <p>Remove a instância do banco (configs, mods vinculados, backups e histórico). A auditoria é mantida.</p>
+        <label className="omega-check">
+          <input
+            type="checkbox"
+            checked={purgeFiles}
+            disabled={delMut.isPending}
+            onChange={(e) => setPurgeFiles(e.target.checked)}
+          />
+          <span>Apagar também os arquivos da instância no disco (mpmissions, persistência e logs; não afeta o depósito de mods)</span>
+        </label>
+        {purgeFiles ? (
+          <p className="warn small">
+            Atenção: a pasta desta instância será removida permanentemente do disco. O depósito de mods e outras instâncias não serão afetados.
+          </p>
+        ) : (
+          <p className="muted small">Os arquivos da instância permanecem no disco.</p>
+        )}
+        <label>
+          <span>
+            Digite <code>{inst.id}</code> para confirmar
+          </span>
+          <input
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+            autoComplete="off"
+            autoFocus
+            disabled={delMut.isPending}
+          />
+        </label>
+        {uiErr && (
+          <p className="dialog-error" role="alert" data-error-kind={uiErr.kind}>
+            {uiErr.message}
+          </p>
+        )}
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={cancel} disabled={delMut.isPending}>
+            Cancelar
+          </button>
+          <button type="submit" className="btn danger" disabled={!valid || delMut.isPending}>
+            {delMut.isPending ? "Excluindo…" : "Excluir instância"}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

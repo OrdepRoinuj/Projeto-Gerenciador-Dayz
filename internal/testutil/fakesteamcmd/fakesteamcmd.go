@@ -29,7 +29,8 @@ const BuildID = "16492811"
 // Main roda e encerra o processo.
 func Main() {
 	args := os.Args[1:]
-	var installDir, appID, workshopID string
+	var installDir, appID string
+	var workshopIDs []string
 	var login []string
 	info := ""
 	for i := 0; i < len(args); i++ {
@@ -41,7 +42,9 @@ func Main() {
 		case "+app_info_print":
 			info = args[i+1]
 		case "+workshop_download_item":
-			workshopID = args[i+2]
+			if i+2 < len(args) {
+				workshopIDs = append(workshopIDs, args[i+2])
+			}
 		case "+login":
 			for j := i + 1; j < len(args) && !strings.HasPrefix(args[j], "+"); j++ {
 				login = append(login, args[j])
@@ -57,8 +60,8 @@ func Main() {
 		fmt.Printf("ERROR! Failed to install app '%s' (No subscription)\n", appID)
 		os.Exit(8)
 	}
-	if workshopID != "" {
-		fakeWorkshop(installDir, workshopID)
+	if len(workshopIDs) > 0 {
+		fakeWorkshopBatch(installDir, workshopIDs)
 	}
 	fmt.Println("Redirecting stderr to 'logs\\stderr.txt'")
 	fmt.Println("Loading Steam API...OK")
@@ -159,28 +162,92 @@ func fakeLogin(l []string) {
 	fmt.Printf("Logging in user '%s' to Steam Public...OK\nWaiting for user info...OK\n", user)
 }
 
-// fakeWorkshop grava o item no cache e atualiza appworkshop_221100.acf como o SteamCMD.
-// ORD_FAKE_WS_TIME define o timeupdated (versao); padrao 1731004800.
-func fakeWorkshop(cache, id string) {
+// fakeWorkshopBatch grava um ou mais itens no cache e atualiza appworkshop_221100.acf como o SteamCMD.
+// Variaveis de ambiente suportadas em testes:
+//   - ORD_FAKE_WS_TIME: define o timeupdated (padrao 1731004800)
+//   - ORD_FAKE_WS_FAIL_IDS: lista separada por virgula de IDs que sempre falham com Timeout
+//   - ORD_FAKE_WS_FAIL_ONCE_IDS: lista separada por virgula de IDs que falham apenas na 1a tentativa (usa ORD_FAKE_STEAM_STATE)
+//   - ORD_FAKE_WS_INVOCATIONS: arquivo onde cada invocacao acrescenta uma linha com os IDs recebidos
+func fakeWorkshopBatch(cache string, ids []string) {
+	if logFile := os.Getenv("ORD_FAKE_WS_INVOCATIONS"); logFile != "" {
+		if f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_, _ = fmt.Fprintln(f, strings.Join(ids, ","))
+			_ = f.Close()
+		}
+	}
+	switch os.Getenv("ORD_FAKE_STEAM_MODE") {
+	case "guard":
+		fmt.Print("Steam Guard code:")
+		time.Sleep(time.Minute)
+		os.Exit(5)
+	case "nosub":
+		fmt.Println("ERROR! Failed to install app '221100' (No subscription)")
+		os.Exit(8)
+	case "disk":
+		fmt.Println("ERROR! Not enough disk space")
+		os.Exit(7)
+	}
+
 	ts := os.Getenv("ORD_FAKE_WS_TIME")
 	if ts == "" {
 		ts = "1731004800"
 	}
-	dir := filepath.Join(cache, "steamapps", "workshop", "content", "221100", id)
-	files := map[string]string{
-		filepath.Join("addons", "mod_"+id+".pbo"):                "pbo " + ts,
-		filepath.Join("addons", "mod_"+id+".pbo.k"+id+".bisign"): "sig",
-		filepath.Join("keys", "k"+id+".bikey"):                   "chave " + os.Getenv("ORD_FAKE_WS_KEY_"+id),
-		"mod.cpp":                                                "name = \"mod " + id + "\";",
-	}
-	for rel, content := range files {
-		p := filepath.Join(dir, rel)
-		_ = os.MkdirAll(filepath.Dir(p), 0o750)
-		_ = os.WriteFile(p, []byte(content), 0o640)
+	failAlways := csvSet(os.Getenv("ORD_FAKE_WS_FAIL_IDS"))
+	failOnce := csvSet(os.Getenv("ORD_FAKE_WS_FAIL_ONCE_IDS"))
+	stateDir := os.Getenv("ORD_FAKE_STEAM_STATE")
+
+	var acfItems strings.Builder
+	anyFailed := false
+	for _, id := range ids {
+		fmt.Printf(" Downloading item %s ...\n", id)
+		if failAlways[id] {
+			anyFailed = true
+			fmt.Printf("ERROR! Download item %s failed (Timeout).\n", id)
+			continue
+		}
+		if failOnce[id] && stateDir != "" {
+			marker := stateDir + ".ws." + id
+			if _, err := os.Stat(marker); err != nil {
+				_ = os.MkdirAll(filepath.Dir(marker), 0o750)
+				_ = os.WriteFile(marker, []byte("1"), 0o600)
+				anyFailed = true
+				fmt.Printf("ERROR! Download item %s failed (Timeout).\n", id)
+				continue
+			}
+		}
+		fmt.Printf(" Update state (0x61) downloading, progress: 50.00 (50 / 100)\r\n")
+		fmt.Printf(" Update state (0x61) downloading, progress: 100.00 (100 / 100)\r\n")
+
+		dir := filepath.Join(cache, "steamapps", "workshop", "content", "221100", id)
+		files := map[string]string{
+			filepath.Join("addons", "mod_"+id+".pbo"):                "pbo " + ts,
+			filepath.Join("addons", "mod_"+id+".pbo.k"+id+".bisign"): "sig",
+			filepath.Join("keys", "k"+id+".bikey"):                   "chave " + os.Getenv("ORD_FAKE_WS_KEY_"+id),
+			"mod.cpp":                                                "name = \"mod " + id + "\";",
+		}
+		for rel, content := range files {
+			p := filepath.Join(dir, rel)
+			_ = os.MkdirAll(filepath.Dir(p), 0o750)
+			_ = os.WriteFile(p, []byte(content), 0o640)
+		}
+		fmt.Fprintf(&acfItems, "\t\t\"%s\"\n\t\t{\n\t\t\t\"size\"\t\t\"100\"\n\t\t\t\"timeupdated\"\t\t\"%s\"\n\t\t\t\"manifest\"\t\t\"1\"\n\t\t}\n", id, ts)
+		fmt.Printf("Success. Downloaded item %s to \"%s\" (100 bytes)\n", id, dir)
 	}
 	acf := filepath.Join(cache, "steamapps", "workshop", "appworkshop_221100.acf")
-	_ = os.WriteFile(acf, []byte(fmt.Sprintf("\"AppWorkshop\"\n{\n\t\"appid\"\t\t\"221100\"\n\t\"WorkshopItemsInstalled\"\n\t{\n\t\t\"%s\"\n\t\t{\n\t\t\t\"size\"\t\t\"100\"\n\t\t\t\"timeupdated\"\t\t\"%s\"\n\t\t\t\"manifest\"\t\t\"1\"\n\t\t}\n\t}\n}\n", id, ts)), 0o640)
-	fmt.Printf(" Downloading item %s ...\n", id)
-	fmt.Printf("Success. Downloaded item %s to \"%s\" (100 bytes)\n", id, dir)
+	_ = os.MkdirAll(filepath.Dir(acf), 0o750)
+	_ = os.WriteFile(acf, []byte(fmt.Sprintf("\"AppWorkshop\"\n{\n\t\"appid\"\t\t\"221100\"\n\t\"WorkshopItemsInstalled\"\n\t{\n%s\t}\n}\n", acfItems.String())), 0o640)
+	if anyFailed {
+		os.Exit(10)
+	}
 	os.Exit(0)
+}
+
+func csvSet(raw string) map[string]bool {
+	out := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out[s] = true
+		}
+	}
+	return out
 }

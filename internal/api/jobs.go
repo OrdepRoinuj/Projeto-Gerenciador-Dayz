@@ -3,8 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
@@ -34,6 +37,8 @@ type Job struct {
 	Priority    int64   `json:"priority"`
 	Attempt     int64   `json:"attempt"`
 	ProgressPct *int64  `json:"progress_pct"`
+	WorkshopID  string  `json:"workshop_id,omitempty"`
+	Repair      bool    `json:"repair,omitempty"`
 	Error       *string `json:"error"`
 	RequestedBy string  `json:"requested_by"`
 	CreatedAt   int64   `json:"created_at"`
@@ -48,9 +53,21 @@ type JobRef struct {
 }
 
 func toJob(j dbq.Job) Job {
-	return Job{ID: j.ID, Queue: j.Queue, InstanceID: j.InstanceID, Type: j.JobType, Status: j.Status, Priority: j.Priority,
+	out := Job{ID: j.ID, Queue: j.Queue, InstanceID: j.InstanceID, Type: j.JobType, Status: j.Status, Priority: j.Priority,
 		Attempt: j.Attempt, ProgressPct: j.ProgressPct, Error: j.ErrorMessage, RequestedBy: j.RequestedBy,
 		CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt}
+	if j.JobType == "download_mod" && j.PayloadJson != "" {
+		// Extrai apenas campos nao sensiveis de download_mod (ADR-05).
+		var pl struct {
+			WorkshopID string `json:"workshop_id"`
+			Repair     bool   `json:"repair"`
+		}
+		if err := json.Unmarshal([]byte(j.PayloadJson), &pl); err == nil {
+			out.WorkshopID = pl.WorkshopID
+			out.Repair = pl.Repair
+		}
+	}
+	return out
 }
 
 func (s *Server) routesJobs(mux *http.ServeMux) {
@@ -103,6 +120,15 @@ func (s *Server) deployInstance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: id, JobID: jobID})
 }
 
+func parseBoolQuery(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 // deleteInstance exclui a instancia (parada). O registro de auditoria guarda o instance_id: e por
 // ele que "ordd firewall sync" encontra e remove as regras da instancia excluida.
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
@@ -111,9 +137,31 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, cli.Codef(cli.ExitError, "provisionamento indisponivel"))
 		return
 	}
-	purge := r.URL.Query().Get("purge") == "1"
+	q := r.URL.Query()
+	purge := parseBoolQuery(q.Get("purge_files")) || parseBoolQuery(q.Get("purge"))
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			PurgeFiles *bool `json:"purge_files"`
+			Purge      *bool `json:"purge"`
+		}
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+		if body.PurgeFiles != nil {
+			purge = *body.PurgeFiles
+		} else if body.Purge != nil {
+			purge = *body.Purge
+		}
+	}
 	res, err := s.Prov.Delete(s.opCtx(), id, purge)
-	s.record(r, id, "instance.delete", err, map[string]any{"purge": purge, "root": res.Root, "cancelled_jobs": res.Cancelled})
+	s.record(r, id, "instance.delete", err, map[string]any{
+		"purge":          purge,
+		"purge_files":    purge,
+		"root":           res.Root,
+		"cancelled_jobs": res.Cancelled,
+	})
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -36,7 +36,7 @@ const ActorHeader = "X-Ord-Actor"
 type Lifecycle interface {
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string, opt supervisor.StopOptions) error
-	Relink(ctx context.Context, id string) ([]depot.Change, error)
+	Relink(ctx context.Context, id string) (depot.RelinkResult, error)
 	Restart(ctx context.Context, id string, opt supervisor.RestartOptions) error
 	RCon(ctx context.Context, id, command string) (string, error)
 }
@@ -319,15 +319,35 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) relink(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	ch, err := s.Sup.Relink(s.opCtx(), id)
-	s.record(r, id, "instance.relink", err, nil)
+	res, err := s.Sup.Relink(s.opCtx(), id)
+	meta := map[string]any{
+		"created":    res.Summary.Created,
+		"retargeted": res.Summary.Retargeted,
+		"removed":    res.Summary.Removed,
+		"kept":       res.Summary.Kept,
+		"pending":    res.Summary.Pending,
+	}
+	s.record(r, id, "instance.relink", err, meta)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	out := make([]LinkChange, 0, len(ch))
-	for _, c := range ch {
-		out = append(out, LinkChange{Link: c.Link, Action: c.Action, Target: c.Target})
+	out := RelinkResult{
+		Changes: make([]LinkChange, 0, len(res.Changes)),
+		Pending: make([]PendingLink, 0, len(res.Pending)),
+		Summary: RelinkSummary{
+			Created:    res.Summary.Created,
+			Retargeted: res.Summary.Retargeted,
+			Removed:    res.Summary.Removed,
+			Kept:       res.Summary.Kept,
+			Pending:    res.Summary.Pending,
+		},
+	}
+	for _, c := range res.Changes {
+		out.Changes = append(out.Changes, LinkChange{Link: c.Link, Action: c.Action, Target: c.Target})
+	}
+	for _, p := range res.Pending {
+		out.Pending = append(out.Pending, PendingLink{WorkshopID: p.WorkshopID, Version: p.Version, Reason: p.Reason})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type Manager struct {
 	Queue    *jobs.Queue
 	Runner   *steamcmd.Runner
 	Workshop *workshop.Client
+	Relink   func(ctx context.Context, instanceID string) (depot.RelinkResult, error) // opcional: relink pos-reparo em instancias paradas
 	Log      *slog.Logger
 	Now      func() time.Time
 }
@@ -86,6 +88,7 @@ type AddResult struct {
 
 type downloadPayload struct {
 	WorkshopID string `json:"workshop_id"`
+	Repair     bool   `json:"repair,omitempty"`
 }
 
 // Add vincula o mod a instancia. Para mods Steam consulta a Web API (nome, existencia) e,
@@ -178,13 +181,165 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (AddResult, error) {
 	return res, nil
 }
 
+// UpdateResult descreve o enfileiramento de atualizacao de um mod no deposito.
+type UpdateResult struct {
+	WorkshopID   string `json:"workshop_id"`
+	Name         string `json:"name,omitempty"`
+	JobID        string `json:"job_id"`
+	Deduplicated bool   `json:"deduplicated"`
+}
+
+// PendingUpdatesResult descreve a atualizacao em lote de mods pendentes no deposito.
+type PendingUpdatesResult struct {
+	Enqueued     []UpdateResult    `json:"enqueued"`
+	Deduplicated []UpdateResult    `json:"deduplicated"`
+	Skipped      map[string]string `json:"skipped"`
+}
+
+// RepairResult descreve o enfileiramento de reparo (validate + republicacao segura) de um mod.
+type RepairResult struct {
+	WorkshopID   string `json:"workshop_id"`
+	Name         string `json:"name,omitempty"`
+	JobID        string `json:"job_id"`
+	Deduplicated bool   `json:"deduplicated"`
+	Promoted     bool   `json:"promoted,omitempty"`
+}
+
 // EnqueueDownload enfileira download_mod, reaproveitando um download ja pendente do mesmo item.
 func (m *Manager) EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error) {
-	payload, _ := json.Marshal(downloadPayload{WorkshopID: workshopID})
-	if id, err := m.Store.R.PendingModDownload(ctx, string(payload)); err == nil {
-		return id, nil
+	id, _, err := m.enqueueDownload(ctx, workshopID, requestedBy)
+	return id, err
+}
+
+func (m *Manager) enqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, bool, error) {
+	if id, err := m.Store.R.PendingModDownloadByWorkshopID(ctx, workshopID); err == nil {
+		return id, true, nil
 	}
-	return m.Queue.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: downloadPayload{WorkshopID: workshopID}, RequestedBy: requestedBy})
+	id, err := m.Queue.Add(ctx, jobs.Enqueue{JobType: "download_mod", Payload: downloadPayload{WorkshopID: workshopID}, RequestedBy: requestedBy})
+	return id, false, err
+}
+
+// EnqueueUpdate enfileira download_mod para atualizar um mod Steam no deposito sem reiniciar instancias.
+func (m *Manager) EnqueueUpdate(ctx context.Context, workshopID, requestedBy string) (UpdateResult, error) {
+	workshopID = strings.TrimSpace(workshopID)
+	if workshopID == "" {
+		return UpdateResult{}, usage("workshop_id obrigatorio")
+	}
+	mod, err := m.Store.R.GetMod(ctx, workshopID)
+	if err != nil {
+		if IsNotFound(err) {
+			return UpdateResult{}, usage("mod %s nao esta cadastrado no deposito", workshopID)
+		}
+		return UpdateResult{}, err
+	}
+	if mod.Source != "steam" {
+		return UpdateResult{}, usage("mod %s e local e nao pode ser atualizado via Workshop", workshopID)
+	}
+	if mod.RemoteStatus == "removed" || mod.RemoteStatus == "private" {
+		return UpdateResult{}, cli.Codef(cli.ExitPrecondition, "mod %s indisponivel no Workshop (%s)", workshopID, mod.RemoteStatus)
+	}
+	jobID, dedup, err := m.enqueueDownload(ctx, mod.WorkshopID, requestedBy)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	return UpdateResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: jobID, Deduplicated: dedup}, nil
+}
+
+// EnqueuePendingUpdates enfileira download_mod para todos os mods Steam com atualizacao pendente no deposito.
+func (m *Manager) EnqueuePendingUpdates(ctx context.Context, requestedBy string) (PendingUpdatesResult, error) {
+	res := PendingUpdatesResult{
+		Enqueued:     []UpdateResult{},
+		Deduplicated: []UpdateResult{},
+		Skipped:      map[string]string{},
+	}
+	all, err := m.Store.R.ListSteamMods(ctx)
+	if err != nil {
+		return res, err
+	}
+	for _, mod := range all {
+		if mod.RemoteStatus != "ok" {
+			res.Skipped[mod.WorkshopID] = "workshop_" + mod.RemoteStatus
+			continue
+		}
+		pending := false
+		latest, err := m.Store.R.LatestReadyVersion(ctx, mod.WorkshopID)
+		if err != nil {
+			pending = true
+		} else if mod.RemoteUpdatedAt > 0 {
+			cur, perr := strconv.ParseInt(latest, 10, 64)
+			if perr != nil || (mod.RemoteUpdatedAt/1000) > cur {
+				pending = true
+			}
+		}
+		if !pending {
+			continue
+		}
+		jobID, dedup, err := m.enqueueDownload(ctx, mod.WorkshopID, requestedBy)
+		if err != nil {
+			return res, err
+		}
+		item := UpdateResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: jobID, Deduplicated: dedup}
+		if dedup {
+			res.Deduplicated = append(res.Deduplicated, item)
+		} else {
+			res.Enqueued = append(res.Enqueued, item)
+		}
+	}
+	return res, nil
+}
+
+// EnqueueRepair enfileira um job download_mod com repair=true (revalidacao SteamCMD + republicacao segura
+// + relink apenas em instancias paradas). Se ja houver job queued para o mesmo mod, promove-o para repair.
+func (m *Manager) EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (RepairResult, error) {
+	workshopID = strings.TrimSpace(workshopID)
+	if workshopID == "" {
+		return RepairResult{}, usage("workshop_id obrigatorio")
+	}
+	mod, err := m.Store.R.GetMod(ctx, workshopID)
+	if err != nil {
+		if IsNotFound(err) {
+			return RepairResult{}, usage("mod %s nao esta cadastrado no deposito", workshopID)
+		}
+		return RepairResult{}, err
+	}
+	if mod.Source != "steam" {
+		return RepairResult{}, usage("mod %s e local e nao pode ser reparado via SteamCMD", workshopID)
+	}
+	if mod.RemoteStatus == "removed" || mod.RemoteStatus == "private" {
+		return RepairResult{}, cli.Codef(cli.ExitPrecondition, "mod %s indisponivel no Workshop (%s)", workshopID, mod.RemoteStatus)
+	}
+
+	if existing, err := m.Store.R.PendingModDownloadJobByWorkshopID(ctx, mod.WorkshopID); err == nil {
+		var pl downloadPayload
+		_ = json.Unmarshal([]byte(existing.PayloadJson), &pl)
+		if pl.Repair {
+			return RepairResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: existing.ID, Deduplicated: true}, nil
+		}
+		if existing.Status == jobs.StatusQueued {
+			promotedPayload, _ := json.Marshal(downloadPayload{WorkshopID: mod.WorkshopID, Repair: true})
+			n, perr := m.Store.W.PromoteModDownloadToRepair(ctx, dbq.PromoteModDownloadToRepairParams{
+				PayloadJson: string(promotedPayload),
+				ID:          existing.ID,
+			})
+			if perr != nil {
+				return RepairResult{}, perr
+			}
+			if n > 0 {
+				return RepairResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: existing.ID, Deduplicated: true, Promoted: true}, nil
+			}
+		}
+		return RepairResult{}, cli.Codef(cli.ExitConflict, "ja existe um download em andamento para o mod %s (job %s); aguarde concluir para reparar", mod.WorkshopID, existing.ID)
+	}
+
+	jobID, err := m.Queue.Add(ctx, jobs.Enqueue{
+		JobType:     "download_mod",
+		Payload:     downloadPayload{WorkshopID: mod.WorkshopID, Repair: true},
+		RequestedBy: requestedBy,
+	})
+	if err != nil {
+		return RepairResult{}, err
+	}
+	return RepairResult{WorkshopID: mod.WorkshopID, Name: mod.Name, JobID: jobID, Deduplicated: false}, nil
 }
 
 // Remove desvincula o mod. As versoes ficam no deposito ate o GC.
@@ -199,6 +354,271 @@ func (m *Manager) Remove(ctx context.Context, instance, workshopID string) error
 		}
 		return q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: instance})
 	})
+}
+
+// InstanceModInput descreve o estado desejado de um mod na instancia em PUT /v1/instances/{id}/mods.
+type InstanceModInput struct {
+	Ref           string  `json:"ref"`                      // workshop_id, URL do Workshop ou local_<slug>
+	Type          string  `json:"type"`                     // "mod" | "servermod"
+	Enabled       *bool   `json:"enabled,omitempty"`        // nil = true
+	Keys          *bool   `json:"keys,omitempty"`           // nil = padrao (mod: true, servermod: false) para novos mods
+	PinnedVersion *string `json:"pinned_version,omitempty"` // nil ou "" = sem pin
+}
+
+// ApplyInstanceModsRequest e o corpo de PUT /v1/instances/{id}/mods.
+type ApplyInstanceModsRequest struct {
+	Instance    string             `json:"-"`
+	Mods        []InstanceModInput `json:"mods"`
+	RequestedBy string             `json:"-"`
+}
+
+// ApplyInstanceModsDownload descreve um download enfileirado apos aplicar mudancas de mods.
+type ApplyInstanceModsDownload struct {
+	WorkshopID   string `json:"workshop_id"`
+	JobID        string `json:"job_id"`
+	Deduplicated bool   `json:"deduplicated"`
+}
+
+// ApplyInstanceModsResult resume a aplicacao atomica da lista de mods da instancia.
+type ApplyInstanceModsResult struct {
+	Added                int                         `json:"added"`
+	Removed              int                         `json:"removed"`
+	Updated              int                         `json:"updated"`
+	Downloads            []ApplyInstanceModsDownload `json:"downloads"`
+	ConfigPendingRestart bool                        `json:"config_pending_restart"`
+}
+
+// ApplyInstanceMods aplica atomicamente a lista completa de mods de uma instancia (adicoes,
+// remocoes, ordem de carga por tipo em 2 fases, enabled e pinned_version). Consulta a Steam Web API
+// fora da transacao SQLite e enfileira downloads apenas para novos mods sem versao no deposito,
+// sem encerrar nem reiniciar processos DayZServer_x64.exe ativos (ADR-03).
+func (m *Manager) ApplyInstanceMods(ctx context.Context, req ApplyInstanceModsRequest) (ApplyInstanceModsResult, error) {
+	res := ApplyInstanceModsResult{Downloads: []ApplyInstanceModsDownload{}}
+	inst, err := m.Store.R.GetInstance(ctx, req.Instance)
+	if err != nil {
+		return res, usage("instancia %s nao existe", req.Instance)
+	}
+	existingRows, err := m.Store.R.ListInstanceMods(ctx, req.Instance)
+	if err != nil {
+		return res, err
+	}
+	existingByID := make(map[string]dbq.ListInstanceModsRow, len(existingRows))
+	for _, r := range existingRows {
+		existingByID[r.WorkshopID] = r
+	}
+
+	type resolvedItem struct {
+		workshopID    string
+		modType       string
+		loadOrder     int64
+		enabled       int64
+		copyKeys      int64
+		pinnedVersion *string
+		isNew         bool
+	}
+	desired := make([]resolvedItem, 0, len(req.Mods))
+	desiredByID := make(map[string]bool, len(req.Mods))
+	toResolveSteam := make([]string, 0)
+	orderByType := map[string]int64{"mod": 0, "servermod": 0}
+
+	for _, item := range req.Mods {
+		if err := checkType(item.Type); err != nil {
+			return res, err
+		}
+		ref := strings.TrimSpace(item.Ref)
+		if ref == "" {
+			return res, usage("ref do mod e obrigatorio")
+		}
+		var wid string
+		if strings.HasPrefix(ref, LocalPrefix) {
+			if _, err := m.Store.R.GetMod(ctx, ref); err != nil {
+				return res, cli.Codef(cli.ExitPrecondition, "mod local %s nao foi importado (ord mod import-local)", ref)
+			}
+			wid = ref
+		} else {
+			parsed, err := workshop.ParseID(ref)
+			if err != nil {
+				return res, usage("%v", err)
+			}
+			wid = parsed
+			if _, ok := existingByID[wid]; !ok {
+				if _, err := m.Store.R.GetMod(ctx, wid); err != nil {
+					toResolveSteam = append(toResolveSteam, wid)
+				}
+			}
+		}
+		if desiredByID[wid] {
+			return res, usage("mod %s repetido na lista", wid)
+		}
+		desiredByID[wid] = true
+
+		enabled := int64(1)
+		if item.Enabled != nil && !*item.Enabled {
+			enabled = 0
+		}
+		copyKeys := int64(0)
+		if item.Type == "mod" {
+			copyKeys = 1
+		}
+		if item.Keys != nil {
+			copyKeys = 0
+			if *item.Keys {
+				copyKeys = 1
+			}
+		}
+		var pinned *string
+		if item.PinnedVersion != nil {
+			v := strings.TrimSpace(*item.PinnedVersion)
+			if v != "" {
+				if _, err := m.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: wid, Version: v}); err != nil {
+					return res, cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", v, wid)
+				}
+				pinned = &v
+			}
+		}
+
+		orderByType[item.Type]++
+		_, existed := existingByID[wid]
+		desired = append(desired, resolvedItem{
+			workshopID:    wid,
+			modType:       item.Type,
+			loadOrder:     orderByType[item.Type],
+			enabled:       enabled,
+			copyKeys:      copyKeys,
+			pinnedVersion: pinned,
+			isNew:         !existed,
+		})
+	}
+
+	// Resolve metadados na Steam Web API FORA da transacao SQLite.
+	var steamResolved map[string]workshop.Item
+	if len(toResolveSteam) > 0 {
+		items, err := m.Workshop.Details(ctx, toResolveSteam)
+		if err != nil {
+			return res, cli.WithCode(cli.ExitSteamCMD, err)
+		}
+		for _, wid := range toResolveSteam {
+			it, ok := items[wid]
+			if !ok || it.RemoteStatus() != "ok" {
+				return res, usage("item %s do Workshop indisponivel (%s)", wid, it.RemoteStatus())
+			}
+			if it.AppID != 0 && it.AppID != workshop.AppDayZ {
+				return res, usage("item %s nao e do DayZ (app %d)", wid, it.AppID)
+			}
+		}
+		steamResolved = items
+	}
+
+	// Calcula contagens de mudancas reais antes da transacao.
+	toRemove := make([]string, 0)
+	for wid := range existingByID {
+		if !desiredByID[wid] {
+			toRemove = append(toRemove, wid)
+		}
+	}
+	res.Removed = len(toRemove)
+	for _, d := range desired {
+		if d.isNew {
+			res.Added++
+			continue
+		}
+		cur := existingByID[d.workshopID]
+		if cur.ModType != d.modType || cur.LoadOrder != d.loadOrder || cur.Enabled != d.enabled || !sameOptString(cur.PinnedVersion, d.pinnedVersion) {
+			res.Updated++
+		}
+	}
+
+	changed := res.Added > 0 || res.Removed > 0 || res.Updated > 0
+	var needDownload []string
+	if changed {
+		now := m.now().UnixMilli()
+		err = m.Store.InTx(ctx, func(q *dbq.Queries) error {
+			for _, wid := range toResolveSteam {
+				it := steamResolved[wid]
+				if err := q.UpsertSteamMod(ctx, dbq.UpsertSteamModParams{
+					WorkshopID:      wid,
+					Name:            it.Title,
+					RemoteUpdatedAt: it.TimeUpdated * 1000,
+					RemoteStatus:    "ok",
+					LastCheckedAt:   &now,
+				}); err != nil {
+					return err
+				}
+			}
+			for _, wid := range toRemove {
+				if _, err := q.DeleteInstanceMod(ctx, dbq.DeleteInstanceModParams{InstanceID: req.Instance, WorkshopID: wid}); err != nil {
+					return err
+				}
+			}
+			// Duas fases para satisfazer UNIQUE(instance_id, mod_type, load_order) no SQLite.
+			if err := q.NegateAllInstanceLoadOrders(ctx, req.Instance); err != nil {
+				return err
+			}
+			for _, d := range desired {
+				if !d.isNew {
+					if _, err := q.UpdateInstanceModState(ctx, dbq.UpdateInstanceModStateParams{
+						ModType:       d.modType,
+						LoadOrder:     d.loadOrder,
+						Enabled:       d.enabled,
+						PinnedVersion: d.pinnedVersion,
+						InstanceID:    req.Instance,
+						WorkshopID:    d.workshopID,
+					}); err != nil {
+						return err
+					}
+					continue
+				}
+				var active *string
+				if v, verr := q.LatestReadyVersion(ctx, d.workshopID); verr == nil {
+					active = &v
+				}
+				if err := q.InsertInstanceModFull(ctx, dbq.InsertInstanceModFullParams{
+					InstanceID:    req.Instance,
+					WorkshopID:    d.workshopID,
+					ModType:       d.modType,
+					LoadOrder:     d.loadOrder,
+					Enabled:       d.enabled,
+					CopyKeys:      d.copyKeys,
+					ActiveVersion: active,
+					PinnedVersion: d.pinnedVersion,
+				}); err != nil {
+					return err
+				}
+				if active == nil && !strings.HasPrefix(d.workshopID, LocalPrefix) {
+					needDownload = append(needDownload, d.workshopID)
+				}
+			}
+			return q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: now, ID: req.Instance})
+		})
+		if err != nil {
+			return res, err
+		}
+	}
+
+	// Enfileira downloads FORA da transacao (respeitando deduplicacao).
+	for _, wid := range needDownload {
+		jobID, dedup, err := m.enqueueDownload(ctx, wid, req.RequestedBy)
+		if err != nil {
+			return res, err
+		}
+		res.Downloads = append(res.Downloads, ApplyInstanceModsDownload{
+			WorkshopID:   wid,
+			JobID:        jobID,
+			Deduplicated: dedup,
+		})
+	}
+	res.ConfigPendingRestart = !isStoppedStatus(inst.Status) && (changed || inst.ConfigPendingRestart == 1)
+	return res, nil
+}
+
+func sameOptString(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 // Reorder define a ordem completa de um tipo. Em duas fases, porque o SQLite verifica UNIQUE linha
@@ -281,28 +701,34 @@ func (m *Manager) Versions(ctx context.Context, workshopID string) ([]dbq.ModVer
 // ImportLocal copia uma pasta para o deposito como local_<slug>/sha256-<hash> (spec §4.3).
 // Reimportar com conteudo novo cria outra versao; a origem nunca e vinculada a uma instancia.
 func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (string, string, error) {
+	slug = strings.TrimSpace(slug)
+	name = strings.TrimSpace(name)
 	if !localSlugRe.MatchString(slug) {
 		return "", "", usage("slug local %q invalido (use ^[a-z0-9_]{2,40}$)", slug)
 	}
-	if !filepath.IsAbs(path) {
-		return "", "", usage("--path precisa ser absoluto")
-	}
-	if st, err := os.Stat(path); err != nil || !st.IsDir() {
-		return "", "", usage("pasta %s nao existe", path)
-	}
-	id := LocalPrefix + slug
-	version, err := depot.LocalVersion(path)
+	cleanPath, err := m.validateLocalSourcePath(path)
 	if err != nil {
 		return "", "", err
 	}
-	pub, err := depot.Publish(m.Cfg.DepotDir, id, version, path)
+	id := LocalPrefix + slug
+	version, err := depot.LocalVersion(cleanPath)
 	if err != nil {
+		if errors.Is(err, depot.ErrInvalidModSource) {
+			return "", "", usage("%v", err)
+		}
+		return "", "", err
+	}
+	pub, err := depot.Publish(m.Cfg.DepotDir, id, version, cleanPath)
+	if err != nil {
+		if errors.Is(err, depot.ErrInvalidModSource) {
+			return "", "", usage("%v", err)
+		}
 		return "", "", err
 	}
 	if name == "" {
 		name = slug
 	}
-	if err := m.Store.W.UpsertLocalMod(ctx, dbq.UpsertLocalModParams{WorkshopID: id, Name: name, LocalSourcePath: &path}); err != nil {
+	if err := m.Store.W.UpsertLocalMod(ctx, dbq.UpsertLocalModParams{WorkshopID: id, Name: name, LocalSourcePath: &cleanPath}); err != nil {
 		return "", "", err
 	}
 	if err := m.recordVersion(ctx, id, version, pub); err != nil {
@@ -311,16 +737,177 @@ func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (str
 	return id, version, nil
 }
 
+func (m *Manager) validateLocalSourcePath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", usage("caminho da pasta local e obrigatorio")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7F {
+			return "", usage("caminho local contem caracteres invalidos")
+		}
+	}
+	if strings.HasPrefix(raw, `\\.\`) || strings.HasPrefix(raw, `\\?\`) ||
+		strings.HasPrefix(raw, "//./") || strings.HasPrefix(raw, "//?/") ||
+		strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, "//") {
+		return "", usage("caminhos de dispositivo ou UNC nao sao aceitos como origem de mod local")
+	}
+	// Bloqueia dois-pontos fora do prefixo de unidade Windows (ex.: ADS "C:\dir:stream" ou dispositivos).
+	colonIdx := strings.IndexRune(raw, ':')
+	if colonIdx != -1 {
+		validDrive := runtime.GOOS == "windows" && colonIdx == 1 &&
+			((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) &&
+			!strings.ContainsRune(raw[2:], ':')
+		if !validDrive {
+			return "", usage("caminho local invalido")
+		}
+	}
+	for _, seg := range splitPathSegments(raw) {
+		if seg == ".." {
+			return "", usage("caminho local nao pode conter segmentos '..'")
+		}
+		if isReservedWindowsDevice(seg) {
+			return "", usage("caminho local contem nome de dispositivo reservado (%s)", seg)
+		}
+	}
+	if !filepath.IsAbs(raw) {
+		return "", usage("--path precisa ser absoluto")
+	}
+	clean := filepath.Clean(raw)
+	if err := checkNoReparseInPath(clean); err != nil {
+		return "", err
+	}
+	if m.Cfg != nil {
+		for _, blocked := range []struct {
+			label string
+			dir   string
+		}{
+			{label: "DataDir", dir: m.Cfg.DataDir},
+			{label: "InstancesDir", dir: m.Cfg.InstancesDir},
+			{label: "DepotDir", dir: m.Cfg.DepotDir},
+		} {
+			if isSameOrWithinPath(blocked.dir, clean) {
+				return "", usage("pasta de origem nao pode estar dentro de %s (%s)", blocked.label, blocked.dir)
+			}
+		}
+	}
+	return clean, nil
+}
+
+func splitPathSegments(p string) []string {
+	norm := strings.ReplaceAll(p, `\`, "/")
+	parts := strings.Split(norm, "/")
+	out := make([]string, 0, len(parts))
+	for _, s := range parts {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isReservedWindowsDevice(seg string) bool {
+	base := strings.TrimRight(seg, ". ")
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkNoReparseInPath(clean string) error {
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	cur := vol + string(filepath.Separator)
+	parts := strings.Split(rest, string(filepath.Separator))
+	var lastInfo os.FileInfo
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return usage("pasta %s nao existe", clean)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || depot.IsJunction(cur) {
+			return usage("caminho local nao pode conter links simbolicos ou junctions: %s", cur)
+		}
+		lastInfo = fi
+	}
+	if lastInfo == nil {
+		fi, err := os.Lstat(clean)
+		if err != nil || !fi.IsDir() {
+			return usage("pasta %s nao existe", clean)
+		}
+		return nil
+	}
+	if !lastInfo.IsDir() {
+		return usage("pasta %s nao existe", clean)
+	}
+	return nil
+}
+
+func isSameOrWithinPath(base, target string) bool {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = resolved
+	}
+	absBase = filepath.Clean(absBase)
+	absTarget = filepath.Clean(absTarget)
+	if runtime.GOOS == "windows" {
+		absBase = strings.ToLower(absBase)
+		absTarget = strings.ToLower(absTarget)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 func (m *Manager) recordVersion(ctx context.Context, id, version string, pub depot.Published) error {
 	keys, _ := json.Marshal(pub.BiKeys)
 	return m.Store.W.InsertModVersion(ctx, dbq.InsertModVersionParams{WorkshopID: id, Version: version, Path: pub.Path,
 		SizeBytes: pub.SizeBytes, ContentHash: pub.ContentHash, BikeysJson: string(keys), InstalledAt: m.now().UnixMilli()})
 }
 
+func (m *Manager) upsertVersion(ctx context.Context, id, version string, pub depot.Published) error {
+	keys, _ := json.Marshal(pub.BiKeys)
+	return m.Store.W.UpsertModVersion(ctx, dbq.UpsertModVersionParams{WorkshopID: id, Version: version, Path: pub.Path,
+		SizeBytes: pub.SizeBytes, ContentHash: pub.ContentHash, BikeysJson: string(keys), InstalledAt: m.now().UnixMilli()})
+}
+
+func isStoppedStatus(status string) bool {
+	return status == "stopped" || status == "crashed" || status == "crash_loop"
+}
+
 // ErrNoSteamUser indica que ORD_STEAM_USER nao foi configurado.
 var ErrNoSteamUser = errors.New("ORD_STEAM_USER nao configurado: defina a conta Steam dona do DayZ e rode 'ord steam auth'")
 
 // Download e o handler de download_mod: SteamCMD no cache, versao lida do .acf, copia para o deposito.
+// Com repair=true, limpa o cache do item antes do validate, republica com seguranca sem tocar em
+// versoes usadas por instancias ativas (ADR-03) e recria links apenas em instancias paradas.
 func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int)) error {
 	var pl downloadPayload
 	if err := json.Unmarshal([]byte(job.PayloadJson), &pl); err != nil || pl.WorkshopID == "" {
@@ -333,7 +920,14 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 	if err := os.MkdirAll(cache, 0o750); err != nil {
 		return err
 	}
-	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{JobID: job.ID, Operation: "download_mod"})
+	src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
+	op := "download_mod"
+	if pl.Repair {
+		op = "repair_mod"
+		// Remove copia antiga do cache do item para forcar download/validacao limpa pelo SteamCMD.
+		_ = os.RemoveAll(src)
+	}
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{JobID: job.ID, Operation: op})
 	_, err := m.Runner.Run(runCtx, steamcmd.WorkshopDownloadArgs(cache, m.Cfg.SteamUser, pl.WorkshopID), func(l steamcmd.Line) {
 		if l.Progress >= 0 {
 			progress(int(l.Progress * 0.9))
@@ -343,17 +937,149 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 		return err
 	}
 
+	items, err := readAppWorkshopACF(cache)
+	if err != nil {
+		return fmt.Errorf("download de %s concluido, mas %w", pl.WorkshopID, err)
+	}
+	return m.publishDownloadedMod(ctx, cache, pl, items, progress)
+}
+
+// DownloadBatch executa multiplos jobs download_mod em uma unica chamada/autenticacao do SteamCMD,
+// publica imediatamente os itens integros e faz fallback individual apenas para itens que falharem
+// (exceto em falhas fatais de sessao/espaco em disco ou cancelamento do contexto).
+func (m *Manager) DownloadBatch(ctx context.Context, batch []jobs.BatchJob) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if m.Cfg.SteamUser == "" {
+		for _, item := range batch {
+			item.Finish(ErrNoSteamUser)
+		}
+		return ErrNoSteamUser
+	}
+	cache := filepath.Join(m.Cfg.DepotDir, "cache")
+	if err := os.MkdirAll(cache, 0o750); err != nil {
+		for _, item := range batch {
+			item.Finish(err)
+		}
+		return err
+	}
+
+	type batchEntry struct {
+		item jobs.BatchJob
+		pl   downloadPayload
+	}
+	valid := make([]*batchEntry, 0, len(batch))
+	workshopIDs := make([]string, 0, len(batch))
+	jobIDByWorkshop := make(map[string]string, len(batch))
+	entryByWorkshop := make(map[string]*batchEntry, len(batch))
+
+	for _, item := range batch {
+		var pl downloadPayload
+		if err := json.Unmarshal([]byte(item.Job.PayloadJson), &pl); err != nil || pl.WorkshopID == "" {
+			item.Finish(fmt.Errorf("payload de download invalido: %s", item.Job.PayloadJson))
+			continue
+		}
+		if pl.Repair {
+			src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
+			_ = os.RemoveAll(src)
+		}
+		e := &batchEntry{item: item, pl: pl}
+		valid = append(valid, e)
+		workshopIDs = append(workshopIDs, pl.WorkshopID)
+		jobIDByWorkshop[pl.WorkshopID] = item.Job.ID
+		entryByWorkshop[pl.WorkshopID] = e
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if len(valid) == 1 {
+		err := m.Download(ctx, valid[0].item.Job, valid[0].item.Progress)
+		valid[0].item.Finish(err)
+		return nil
+	}
+
+	runCtx := steamcmd.WithRunMeta(ctx, steamcmd.RunMeta{
+		JobID:     valid[0].item.Job.ID,
+		Operation: "download_mod_batch",
+	})
+	batchRes, runErr := m.Runner.RunWorkshopBatch(
+		runCtx,
+		steamcmd.WorkshopDownloadBatchArgs(cache, m.Cfg.SteamUser, workshopIDs),
+		jobIDByWorkshop,
+		func(workshopID string, pct float64) {
+			if e, ok := entryByWorkshop[workshopID]; ok {
+				e.item.Progress(int(pct * 0.9))
+			}
+		},
+	)
+	if ctx.Err() != nil {
+		for _, e := range valid {
+			e.item.Finish(ctx.Err())
+		}
+		return ctx.Err()
+	}
+	if batchRes.Fatal != nil && !batchRes.Fatal.Transient {
+		for _, e := range valid {
+			e.item.Finish(batchRes.Fatal)
+		}
+		return nil
+	}
+	if runErr != nil && batchRes.Fatal == nil {
+		// Falha ao iniciar o processo do SteamCMD (ex.: binario ausente); sem sentido tentar N vezes.
+		var se *steamcmd.Error
+		if !errors.As(runErr, &se) {
+			for _, e := range valid {
+				e.item.Finish(runErr)
+			}
+			return nil
+		}
+	}
+
+	acfItems, acfErr := readAppWorkshopACF(cache)
+	var fallback []*batchEntry
+	for _, e := range valid {
+		if acfErr == nil && batchRes.Succeeded[e.pl.WorkshopID] {
+			if err := m.publishDownloadedMod(ctx, cache, e.pl, acfItems, e.item.Progress); err == nil {
+				e.item.Finish(nil)
+				continue
+			} else {
+				m.log().Warn("publicacao pos-lote falhou; tentando fallback individual",
+					"job", e.item.Job.ID, "workshop_id", e.pl.WorkshopID, "err", err)
+			}
+		}
+		fallback = append(fallback, e)
+	}
+
+	for _, e := range fallback {
+		if ctx.Err() != nil {
+			e.item.Finish(ctx.Err())
+			continue
+		}
+		m.log().Info("executando fallback individual de download_mod",
+			"job", e.item.Job.ID, "workshop_id", e.pl.WorkshopID, "repair", e.pl.Repair)
+		err := m.Download(ctx, e.item.Job, e.item.Progress)
+		e.item.Finish(err)
+	}
+	return nil
+}
+
+func readAppWorkshopACF(cache string) (map[string]steamcmd.WorkshopItem, error) {
 	// §4.3 passo 2: a versao e o timeupdated GRAVADO pelo SteamCMD, nao o da Web API.
 	acf := filepath.Join(cache, "steamapps", "workshop", "appworkshop_221100.acf")
 	f, err := os.Open(acf)
 	if err != nil {
-		return fmt.Errorf("download de %s concluido, mas %s nao existe: %w", pl.WorkshopID, acf, err)
+		return nil, fmt.Errorf("%s nao existe: %w", acf, err)
 	}
 	items, err := steamcmd.ParseAppWorkshop(f)
 	_ = f.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return items, nil
+}
+
+func (m *Manager) publishDownloadedMod(ctx context.Context, cache string, pl downloadPayload, items map[string]steamcmd.WorkshopItem, progress func(int)) error {
 	it, ok := items[pl.WorkshopID]
 	if !ok || it.TimeUpdated == "" {
 		return fmt.Errorf("o .acf nao registra o item %s", pl.WorkshopID)
@@ -364,21 +1090,84 @@ func (m *Manager) Download(ctx context.Context, job dbq.Job, progress func(int))
 	}
 
 	src := filepath.Join(cache, "steamapps", "workshop", "content", "221100", pl.WorkshopID)
-	pub, err := depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, it.TimeUpdated, src)
-	if err != nil {
-		return err
-	}
-	if err := m.recordVersion(ctx, pl.WorkshopID, it.TimeUpdated, pub); err != nil {
-		return err
+	publishedVersion := it.TimeUpdated
+	var pub depot.Published
+	var linked []dbq.ListInstancesUsingModRow
+	if pl.Repair {
+		linked, err = m.Store.R.ListInstancesUsingMod(ctx, pl.WorkshopID)
+		if err != nil {
+			return err
+		}
+		inUseByActive := false
+		for _, inst := range linked {
+			if !isStoppedStatus(inst.Status) && inst.ActiveVersion != nil && *inst.ActiveVersion == it.TimeUpdated {
+				inUseByActive = true
+				break
+			}
+		}
+		if inUseByActive {
+			// ADR-03: nunca substituir pasta em uso por DayZServer_x64.exe ativo; cria versao imutavel de reparo.
+			hash, herr := depot.TreeHash(src)
+			if herr != nil {
+				return herr
+			}
+			publishedVersion = fmt.Sprintf("%s-repair-%s", it.TimeUpdated, hash[:8])
+			pub, err = depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, publishedVersion, src)
+		} else {
+			pub, err = depot.PublishForce(m.Cfg.DepotDir, pl.WorkshopID, publishedVersion, src)
+		}
+		if err != nil {
+			return err
+		}
+		if err := m.upsertVersion(ctx, pl.WorkshopID, publishedVersion, pub); err != nil {
+			return err
+		}
+	} else {
+		pub, err = depot.Publish(m.Cfg.DepotDir, pl.WorkshopID, publishedVersion, src)
+		if err != nil {
+			return err
+		}
+		if err := m.recordVersion(ctx, pl.WorkshopID, publishedVersion, pub); err != nil {
+			return err
+		}
 	}
 	if err := m.Store.W.BumpRemoteUpdated(ctx, dbq.BumpRemoteUpdatedParams{NewUpdatedAt: ts * 1000, WorkshopID: pl.WorkshopID}); err != nil {
 		return err
 	}
-	if err := m.Store.W.ActivateFirstVersion(ctx, dbq.ActivateFirstVersionParams{ActiveVersion: &it.TimeUpdated, WorkshopID: pl.WorkshopID}); err != nil {
+	if err := m.Store.W.ActivateFirstVersion(ctx, dbq.ActivateFirstVersionParams{ActiveVersion: &publishedVersion, WorkshopID: pl.WorkshopID}); err != nil {
 		return err
 	}
-	m.log().Info("versao publicada no deposito", "workshop_id", pl.WorkshopID, "version", it.TimeUpdated,
-		"existed", pub.Existed, "bikeys", len(pub.BiKeys))
+
+	if pl.Repair {
+		relinked, deferred := 0, 0
+		for _, inst := range linked {
+			if !isStoppedStatus(inst.Status) {
+				deferred++
+				continue
+			}
+			if publishedVersion != it.TimeUpdated && inst.PinnedVersion == nil && (inst.AutoUpdate == 1 || inst.ActiveVersion == nil) {
+				if serr := m.Store.W.SetActiveVersion(ctx, dbq.SetActiveVersionParams{
+					ActiveVersion: &publishedVersion,
+					InstanceID:    inst.InstanceID,
+					WorkshopID:    pl.WorkshopID,
+				}); serr != nil {
+					m.log().Warn("falha ao apontar versao reparada para instancia parada", "instance", inst.InstanceID, "workshop_id", pl.WorkshopID, "err", serr)
+				}
+			}
+			if m.Relink != nil && inst.Enabled == 1 {
+				if _, rerr := m.Relink(ctx, inst.InstanceID); rerr != nil {
+					m.log().Warn("relink pos-reparo falhou na instancia parada", "instance", inst.InstanceID, "workshop_id", pl.WorkshopID, "err", rerr)
+				} else {
+					relinked++
+				}
+			}
+		}
+		m.log().Info("reparo de mod concluido", "workshop_id", pl.WorkshopID, "version", publishedVersion,
+			"relinked_instances", relinked, "deferred_active_instances", deferred, "bikeys", len(pub.BiKeys))
+	} else {
+		m.log().Info("versao publicada no deposito", "workshop_id", pl.WorkshopID, "version", publishedVersion,
+			"existed", pub.Existed, "bikeys", len(pub.BiKeys))
+	}
 	progress(100)
 	return nil
 }

@@ -63,6 +63,18 @@ func (q *Queries) DeleteInstanceMod(ctx context.Context, arg DeleteInstanceModPa
 	return result.RowsAffected()
 }
 
+const deleteMod = `-- name: DeleteMod :execrows
+DELETE FROM mods WHERE workshop_id = ?
+`
+
+func (q *Queries) DeleteMod(ctx context.Context, workshopID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteMod, workshopID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteModVersion = `-- name: DeleteModVersion :exec
 DELETE FROM mod_versions WHERE workshop_id = ? AND version = ?
 `
@@ -74,6 +86,15 @@ type DeleteModVersionParams struct {
 
 func (q *Queries) DeleteModVersion(ctx context.Context, arg DeleteModVersionParams) error {
 	_, err := q.db.ExecContext(ctx, deleteModVersion, arg.WorkshopID, arg.Version)
+	return err
+}
+
+const deleteModVersionsByWorkshopID = `-- name: DeleteModVersionsByWorkshopID :exec
+DELETE FROM mod_versions WHERE workshop_id = ?
+`
+
+func (q *Queries) DeleteModVersionsByWorkshopID(ctx context.Context, workshopID string) error {
+	_, err := q.db.ExecContext(ctx, deleteModVersionsByWorkshopID, workshopID)
 	return err
 }
 
@@ -176,6 +197,36 @@ func (q *Queries) InsertInstanceMod(ctx context.Context, arg InsertInstanceModPa
 	return err
 }
 
+const insertInstanceModFull = `-- name: InsertInstanceModFull :exec
+INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version, pinned_version)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertInstanceModFullParams struct {
+	InstanceID    string
+	WorkshopID    string
+	ModType       string
+	LoadOrder     int64
+	Enabled       int64
+	CopyKeys      int64
+	ActiveVersion *string
+	PinnedVersion *string
+}
+
+func (q *Queries) InsertInstanceModFull(ctx context.Context, arg InsertInstanceModFullParams) error {
+	_, err := q.db.ExecContext(ctx, insertInstanceModFull,
+		arg.InstanceID,
+		arg.WorkshopID,
+		arg.ModType,
+		arg.LoadOrder,
+		arg.Enabled,
+		arg.CopyKeys,
+		arg.ActiveVersion,
+		arg.PinnedVersion,
+	)
+	return err
+}
+
 const insertModVersion = `-- name: InsertModVersion :exec
 INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, bikeys_json, installed_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -220,20 +271,24 @@ func (q *Queries) LatestReadyVersion(ctx context.Context, workshopID string) (st
 }
 
 const listAllModVersions = `-- name: ListAllModVersions :many
-SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at, m.name, m.source
+SELECT mv.workshop_id, mv.version, mv.path, mv.size_bytes, mv.status, mv.installed_at,
+       m.name, m.source, m.remote_updated_at, m.remote_status, m.last_checked_at
 FROM mod_versions mv JOIN mods m ON m.workshop_id = mv.workshop_id
 ORDER BY mv.workshop_id, mv.installed_at DESC, mv.version DESC
 `
 
 type ListAllModVersionsRow struct {
-	WorkshopID  string
-	Version     string
-	Path        string
-	SizeBytes   int64
-	Status      string
-	InstalledAt int64
-	Name        string
-	Source      string
+	WorkshopID      string
+	Version         string
+	Path            string
+	SizeBytes       int64
+	Status          string
+	InstalledAt     int64
+	Name            string
+	Source          string
+	RemoteUpdatedAt int64
+	RemoteStatus    string
+	LastCheckedAt   *int64
 }
 
 func (q *Queries) ListAllModVersions(ctx context.Context) ([]ListAllModVersionsRow, error) {
@@ -254,6 +309,56 @@ func (q *Queries) ListAllModVersions(ctx context.Context) ([]ListAllModVersionsR
 			&i.InstalledAt,
 			&i.Name,
 			&i.Source,
+			&i.RemoteUpdatedAt,
+			&i.RemoteStatus,
+			&i.LastCheckedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listInstancesUsingMod = `-- name: ListInstancesUsingMod :many
+SELECT im.instance_id, i.status, im.active_version, im.pinned_version, im.auto_update, im.enabled
+FROM instance_mods im
+JOIN instances i ON i.id = im.instance_id
+WHERE im.workshop_id = ?
+ORDER BY im.instance_id
+`
+
+type ListInstancesUsingModRow struct {
+	InstanceID    string
+	Status        string
+	ActiveVersion *string
+	PinnedVersion *string
+	AutoUpdate    int64
+	Enabled       int64
+}
+
+func (q *Queries) ListInstancesUsingMod(ctx context.Context, workshopID string) ([]ListInstancesUsingModRow, error) {
+	rows, err := q.db.QueryContext(ctx, listInstancesUsingMod, workshopID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListInstancesUsingModRow{}
+	for rows.Next() {
+		var i ListInstancesUsingModRow
+		if err := rows.Scan(
+			&i.InstanceID,
+			&i.Status,
+			&i.ActiveVersion,
+			&i.PinnedVersion,
+			&i.AutoUpdate,
+			&i.Enabled,
 		); err != nil {
 			return nil, err
 		}
@@ -399,6 +504,44 @@ func (q *Queries) ListServerApps(ctx context.Context) ([]int64, error) {
 	return items, nil
 }
 
+const listSteamMods = `-- name: ListSteamMods :many
+SELECT workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at
+FROM mods
+WHERE source = 'steam'
+ORDER BY workshop_id
+`
+
+func (q *Queries) ListSteamMods(ctx context.Context) ([]Mod, error) {
+	rows, err := q.db.QueryContext(ctx, listSteamMods)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Mod{}
+	for rows.Next() {
+		var i Mod
+		if err := rows.Scan(
+			&i.WorkshopID,
+			&i.Name,
+			&i.Source,
+			&i.LocalSourcePath,
+			&i.RemoteUpdatedAt,
+			&i.RemoteStatus,
+			&i.LastCheckedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markConfigPending = `-- name: MarkConfigPending :exec
 UPDATE instances SET config_pending_restart = 1, updated_at = ?
 WHERE id = ? AND status NOT IN ('stopped', 'crashed', 'crash_loop')
@@ -460,6 +603,15 @@ func (q *Queries) ModsOfType(ctx context.Context, arg ModsOfTypeParams) ([]strin
 	return items, nil
 }
 
+const negateAllInstanceLoadOrders = `-- name: NegateAllInstanceLoadOrders :exec
+UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ?
+`
+
+func (q *Queries) NegateAllInstanceLoadOrders(ctx context.Context, instanceID string) error {
+	_, err := q.db.ExecContext(ctx, negateAllInstanceLoadOrders, instanceID)
+	return err
+}
+
 const negateLoadOrders = `-- name: NegateLoadOrders :exec
 UPDATE instance_mods SET load_order = -load_order WHERE instance_id = ? AND mod_type = ?
 `
@@ -502,6 +654,62 @@ func (q *Queries) PendingModDownload(ctx context.Context, payloadJson string) (s
 	var id string
 	err := row.Scan(&id)
 	return id, err
+}
+
+const pendingModDownloadByWorkshopID = `-- name: PendingModDownloadByWorkshopID :one
+SELECT id FROM jobs
+WHERE job_type = 'download_mod'
+  AND status IN ('queued', 'running')
+  AND json_extract(payload_json, '$.workshop_id') = CAST(?1 AS TEXT)
+ORDER BY seq ASC
+LIMIT 1
+`
+
+func (q *Queries) PendingModDownloadByWorkshopID(ctx context.Context, workshopID string) (string, error) {
+	row := q.db.QueryRowContext(ctx, pendingModDownloadByWorkshopID, workshopID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const pendingModDownloadJobByWorkshopID = `-- name: PendingModDownloadJobByWorkshopID :one
+SELECT id, status, payload_json FROM jobs
+WHERE job_type = 'download_mod'
+  AND status IN ('queued', 'running')
+  AND json_extract(payload_json, '$.workshop_id') = CAST(?1 AS TEXT)
+ORDER BY seq ASC
+LIMIT 1
+`
+
+type PendingModDownloadJobByWorkshopIDRow struct {
+	ID          string
+	Status      string
+	PayloadJson string
+}
+
+func (q *Queries) PendingModDownloadJobByWorkshopID(ctx context.Context, workshopID string) (PendingModDownloadJobByWorkshopIDRow, error) {
+	row := q.db.QueryRowContext(ctx, pendingModDownloadJobByWorkshopID, workshopID)
+	var i PendingModDownloadJobByWorkshopIDRow
+	err := row.Scan(&i.ID, &i.Status, &i.PayloadJson)
+	return i, err
+}
+
+const promoteModDownloadToRepair = `-- name: PromoteModDownloadToRepair :execrows
+UPDATE jobs SET payload_json = ?
+WHERE id = ? AND status = 'queued' AND job_type = 'download_mod'
+`
+
+type PromoteModDownloadToRepairParams struct {
+	PayloadJson string
+	ID          string
+}
+
+func (q *Queries) PromoteModDownloadToRepair(ctx context.Context, arg PromoteModDownloadToRepairParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, promoteModDownloadToRepair, arg.PayloadJson, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setActiveVersion = `-- name: SetActiveVersion :exec
@@ -561,6 +769,36 @@ func (q *Queries) SetPinnedVersion(ctx context.Context, arg SetPinnedVersionPara
 	return result.RowsAffected()
 }
 
+const updateInstanceModState = `-- name: UpdateInstanceModState :execrows
+UPDATE instance_mods
+SET mod_type = ?, load_order = ?, enabled = ?, pinned_version = ?
+WHERE instance_id = ? AND workshop_id = ?
+`
+
+type UpdateInstanceModStateParams struct {
+	ModType       string
+	LoadOrder     int64
+	Enabled       int64
+	PinnedVersion *string
+	InstanceID    string
+	WorkshopID    string
+}
+
+func (q *Queries) UpdateInstanceModState(ctx context.Context, arg UpdateInstanceModStateParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateInstanceModState,
+		arg.ModType,
+		arg.LoadOrder,
+		arg.Enabled,
+		arg.PinnedVersion,
+		arg.InstanceID,
+		arg.WorkshopID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const updateRemoteState = `-- name: UpdateRemoteState :exec
 UPDATE mods SET remote_updated_at = MAX(remote_updated_at, CAST(?1 AS INTEGER)),
                 remote_status = ?2, last_checked_at = ?3
@@ -598,6 +836,41 @@ type UpsertLocalModParams struct {
 
 func (q *Queries) UpsertLocalMod(ctx context.Context, arg UpsertLocalModParams) error {
 	_, err := q.db.ExecContext(ctx, upsertLocalMod, arg.WorkshopID, arg.Name, arg.LocalSourcePath)
+	return err
+}
+
+const upsertModVersion = `-- name: UpsertModVersion :exec
+INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, bikeys_json, status, installed_at)
+VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)
+ON CONFLICT (workshop_id, version) DO UPDATE SET
+    path = excluded.path,
+    size_bytes = excluded.size_bytes,
+    content_hash = excluded.content_hash,
+    bikeys_json = excluded.bikeys_json,
+    status = 'ready',
+    installed_at = excluded.installed_at
+`
+
+type UpsertModVersionParams struct {
+	WorkshopID  string
+	Version     string
+	Path        string
+	SizeBytes   int64
+	ContentHash string
+	BikeysJson  string
+	InstalledAt int64
+}
+
+func (q *Queries) UpsertModVersion(ctx context.Context, arg UpsertModVersionParams) error {
+	_, err := q.db.ExecContext(ctx, upsertModVersion,
+		arg.WorkshopID,
+		arg.Version,
+		arg.Path,
+		arg.SizeBytes,
+		arg.ContentHash,
+		arg.BikeysJson,
+		arg.InstalledAt,
+	)
 	return err
 }
 

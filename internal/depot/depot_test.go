@@ -111,4 +111,111 @@ func TestRelinkErrors(t *testing.T) {
 	_, err = depot.Relink(server, depotDir, []depot.ModLink{{WorkshopID: "1", ActiveVersion: "10"}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pasta comum")
+
+	// path traversal e segmentos invalidos
+	for _, bad := range []depot.ModLink{
+		{WorkshopID: "..", ActiveVersion: "10"},
+		{WorkshopID: "a..b", ActiveVersion: "10"},
+		{WorkshopID: "1", ActiveVersion: ".."},
+		{WorkshopID: "1/2", ActiveVersion: "10"},
+		{WorkshopID: "1\x00", ActiveVersion: "10"},
+	} {
+		_, err = depot.RelinkPartial(server, depotDir, []depot.ModLink{bad})
+		require.Error(t, err, "deve recusar %+v", bad)
+	}
+}
+
+func TestRelinkPartialWithPendingAndEscape(t *testing.T) {
+	dir := t.TempDir()
+	depotDir := filepath.Join(dir, "depot")
+	server := filepath.Join(dir, "server")
+	require.NoError(t, os.MkdirAll(server, 0o750))
+	mkVersion(t, depotDir, "100", "1")
+	mkVersion(t, depotDir, "200", "2")
+
+	// Cria um link antigo para um mod que sera removido
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@200"), depot.VersionDir(depotDir, "200", "2")))
+
+	res, err := depot.RelinkPartial(server, depotDir, []depot.ModLink{
+		{WorkshopID: "100", ActiveVersion: "1"},
+		{WorkshopID: "300", ActiveVersion: ""},       // nao baixado
+		{WorkshopID: "400", ActiveVersion: "999999"}, // ausente no deposito
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"@100": "created", "@200": "removed"}, actions(res.Changes))
+	assert.Equal(t, depot.RelinkSummary{Created: 1, Removed: 1, Pending: 2}, res.Summary)
+	require.Len(t, res.Pending, 2)
+	assert.Equal(t, depot.PendingMod{WorkshopID: "300", Reason: "not_downloaded"}, res.Pending[0])
+	assert.Equal(t, depot.PendingMod{WorkshopID: "400", Version: "999999", Reason: "missing_in_depot"}, res.Pending[1])
+
+	// Junction dentro do deposito apontando para fora deve ser rejeitada
+	outside := filepath.Join(dir, "outside")
+	require.NoError(t, os.MkdirAll(outside, 0o750))
+	escapedDir := depot.VersionDir(depotDir, "500", "1")
+	require.NoError(t, os.MkdirAll(filepath.Dir(escapedDir), 0o750))
+	require.NoError(t, depot.CreateJunction(escapedDir, outside))
+	_, err = depot.RelinkPartial(server, depotDir, []depot.ModLink{{WorkshopID: "500", ActiveVersion: "1"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "escapa do deposito")
+}
+
+func TestResolveLinkNamesSanitizationAndCollisions(t *testing.T) {
+	// Sanitizacao: prefixo @, acentos, espacos -> _, proibidos Windows/CLI, reservados, limite 64, fallback.
+	assert.Equal(t, "CF", depot.SanitizeModFolderName("@CF", "1559212036"))
+	assert.Equal(t, "Community_Online_Tools", depot.SanitizeModFolderName("Community Online Tools", "1564026768"))
+	assert.Equal(t, "Acao_Caca", depot.SanitizeModFolderName("Ação & Caça; =<>:\"/\\|?*", "10"))
+	assert.Equal(t, "Trim_Dots", depot.SanitizeModFolderName("...Trim..Dots. ", "11"))
+	assert.Equal(t, "12", depot.SanitizeModFolderName("!!!", "12"))
+	assert.Equal(t, "CON_13", depot.SanitizeModFolderName("CON", "13"))
+	assert.Equal(t, "nul.txt_14", depot.SanitizeModFolderName("nul.txt", "14"))
+	longName := depot.SanitizeModFolderName("SuperLongModName_"+string(make([]byte, 0))+"1234567890_1234567890_1234567890_1234567890_1234567890", "15")
+	assert.LessOrEqual(t, len(longName), 64)
+
+	// Colisao case-insensitive (incluindo mod pendente) e determinismo independente da ordem.
+	modsA := []depot.ModLink{
+		{WorkshopID: "100", Name: "Custom Pack", ActiveVersion: "1"},
+		{WorkshopID: "200", Name: "custom pack", ActiveVersion: ""}, // pendente
+		{WorkshopID: "300", Name: "VPPAdminTools", ActiveVersion: "1"},
+	}
+	modsB := []depot.ModLink{modsA[2], modsA[1], modsA[0]}
+
+	resA := depot.ResolveLinkNames(modsA)
+	resB := depot.ResolveLinkNames(modsB)
+	assert.Equal(t, resA, resB)
+	assert.Equal(t, "@Custom_Pack_100", resA["100"])
+	assert.Equal(t, "@custom_pack_200", resA["200"])
+	assert.Equal(t, "@VPPAdminTools", resA["300"])
+}
+
+func TestRelinkMigratesLegacyIDAndPreservesExternalJunction(t *testing.T) {
+	dir := t.TempDir()
+	depotDir := filepath.Join(dir, "depot")
+	server := filepath.Join(dir, "server")
+	extDir := filepath.Join(dir, "external_mod")
+	require.NoError(t, os.MkdirAll(server, 0o750))
+	require.NoError(t, os.MkdirAll(extDir, 0o750))
+	v1 := mkVersion(t, depotDir, "1559212036", "1731004800")
+
+	// Junction legada @<ID> apontando para o deposito + junction manual externa fora do deposito.
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@1559212036"), v1))
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@ManualExternal"), extDir))
+
+	ch, err := depot.Relink(server, depotDir, []depot.ModLink{
+		{WorkshopID: "1559212036", Name: "Community Online Tools", ActiveVersion: "1731004800"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"@1559212036":             "removed",
+		"@Community_Online_Tools": "created",
+	}, actions(ch))
+
+	got, err := depot.ReadJunction(filepath.Join(server, "@Community_Online_Tools"))
+	require.NoError(t, err)
+	assert.Equal(t, v1, got)
+	assert.False(t, depot.IsJunction(filepath.Join(server, "@1559212036")))
+
+	// Junction manual externa permanece intacta.
+	extGot, err := depot.ReadJunction(filepath.Join(server, "@ManualExternal"))
+	require.NoError(t, err)
+	assert.Equal(t, extDir, extGot)
 }

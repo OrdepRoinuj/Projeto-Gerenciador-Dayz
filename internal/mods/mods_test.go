@@ -287,3 +287,369 @@ func TestAuthOnlyConfiguredAccount(t *testing.T) {
 	require.NoError(t, err, "nome de conta Steam nao diferencia maiusculas")
 	assert.True(t, r.OK)
 }
+
+func TestEnqueueUpdateAndPendingDeduplication(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+	e.m.Queue.SetPaused(true) // mantem jobs em queued para validar deduplicacao
+
+	nowMs := time.Now().UnixMilli()
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at)
+		VALUES ('1001', 'CF', 'steam', NULL, 2000000, 'ok', ?),
+		       ('1002', 'COT', 'steam', NULL, 1000000, 'ok', ?),
+		       ('1003', 'RemovedMod', 'steam', NULL, 2000000, 'removed', ?),
+		       ('local_custom', 'Custom', 'local', 'C:\mods\custom', 0, 'ok', NULL)`, nowMs, nowMs, nowMs)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at)
+		VALUES ('1001', '1500', 'C:\depot\mods\1001\1500', 10, 'h1', 1),
+		       ('1002', '1000', 'C:\depot\mods\1002\1000', 10, 'h2', 1)`)
+	require.NoError(t, err)
+
+	// DepotStatus expoe remote_updated_at, remote_status, last_checked_at e update_available.
+	st, err := e.m.DepotStatus(ctx)
+	require.NoError(t, err)
+	byID := map[string]mods.VersionInfo{}
+	for _, v := range st {
+		byID[v.WorkshopID] = v
+	}
+	assert.True(t, byID["1001"].UpdateAvailable)
+	assert.Equal(t, int64(2000000), byID["1001"].RemoteUpdatedAt)
+	assert.Equal(t, "ok", byID["1001"].RemoteStatus)
+	assert.NotNil(t, byID["1001"].LastCheckedAt)
+	assert.False(t, byID["1002"].UpdateAvailable)
+
+	// Local e removido sao recusados em EnqueueUpdate.
+	_, err = e.m.EnqueueUpdate(ctx, "local_custom", "admin")
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	_, err = e.m.EnqueueUpdate(ctx, "1003", "admin")
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+
+	// EnqueueUpdate deduplica por workshop_id.
+	first, err := e.m.EnqueueUpdate(ctx, "1001", "admin")
+	require.NoError(t, err)
+	assert.False(t, first.Deduplicated)
+	assert.NotEmpty(t, first.JobID)
+
+	second, err := e.m.EnqueueUpdate(ctx, "1001", "admin")
+	require.NoError(t, err)
+	assert.True(t, second.Deduplicated)
+	assert.Equal(t, first.JobID, second.JobID)
+
+	// EnqueuePendingUpdates deduplica 1001 (ja na fila), ignora 1002 (atualizado) e pula 1003 (removed).
+	batch, err := e.m.EnqueuePendingUpdates(ctx, "admin")
+	require.NoError(t, err)
+	assert.Empty(t, batch.Enqueued)
+	require.Len(t, batch.Deduplicated, 1)
+	assert.Equal(t, "1001", batch.Deduplicated[0].WorkshopID)
+	assert.Equal(t, first.JobID, batch.Deduplicated[0].JobID)
+	assert.Equal(t, "workshop_removed", batch.Skipped["1003"])
+}
+
+func TestRepairPromotionAndSafePublish(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+
+	// 1) Adiciona e baixa o mod normalmente.
+	res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod"})
+	require.NoError(t, err)
+	j := e.waitJob(t, res.JobID)
+	require.Equal(t, jobs.StatusCompleted, j.Status)
+
+	vs, err := e.m.Versions(ctx, "1559212036")
+	require.NoError(t, err)
+	require.Len(t, vs, 1)
+	verDir := vs[0].Path
+	// Planta um arquivo marcador/corrompido no deposito para verificar se o reparo substitui a pasta.
+	corruptMarker := filepath.Join(verDir, "corrupt.marker")
+	require.NoError(t, os.WriteFile(corruptMarker, []byte("corrompido"), 0o640))
+
+	// 2) Testa promocao de job queued para repair + deduplicacao.
+	e.m.Queue.SetPaused(true)
+	upd, err := e.m.EnqueueUpdate(ctx, "1559212036", "admin")
+	require.NoError(t, err)
+	repPromoted, err := e.m.EnqueueRepair(ctx, "1559212036", "admin")
+	require.NoError(t, err)
+	assert.True(t, repPromoted.Deduplicated)
+	assert.True(t, repPromoted.Promoted)
+	assert.Equal(t, upd.JobID, repPromoted.JobID)
+
+	// Repetir EnqueueRepair com job ja em modo repair apenas deduplica.
+	repAgain, err := e.m.EnqueueRepair(ctx, "1559212036", "admin")
+	require.NoError(t, err)
+	assert.True(t, repAgain.Deduplicated)
+	assert.False(t, repAgain.Promoted)
+	assert.Equal(t, upd.JobID, repAgain.JobID)
+
+	// 3) Com chernarus_1 parada, o reparo substitui no lugar e chama Relink na instancia parada.
+	var relinked []string
+	e.m.Relink = func(_ context.Context, id string) (depot.RelinkResult, error) {
+		relinked = append(relinked, id)
+		return depot.RelinkResult{}, nil
+	}
+	e.m.Queue.SetPaused(false)
+	j = e.waitJob(t, repPromoted.JobID)
+	require.Equal(t, jobs.StatusCompleted, j.Status)
+	assert.Equal(t, []string{"chernarus_1"}, relinked)
+	assert.NoFileExists(t, corruptMarker, "pasta corrompida foi substituida pelo reparo")
+
+	// 4) Com chernarus_1 rodando (ADR-03), o reparo NAO substitui a pasta em uso nem chama Relink nela;
+	// publica como nova versao imutavel <ts>-repair-<hash8>.
+	relinked = nil
+	_, err = e.st.Write.Exec(`UPDATE instances SET status = 'running' WHERE id = 'chernarus_1'`)
+	require.NoError(t, err)
+	activeMarker := filepath.Join(verDir, "active.marker")
+	require.NoError(t, os.WriteFile(activeMarker, []byte("em-uso-pelo-servidor"), 0o640))
+
+	repActive, err := e.m.EnqueueRepair(ctx, "1559212036", "admin")
+	require.NoError(t, err)
+	assert.False(t, repActive.Deduplicated)
+	j = e.waitJob(t, repActive.JobID)
+	require.Equal(t, jobs.StatusCompleted, j.Status)
+	assert.Empty(t, relinked, "instancia rodando nao deve ser relinkada")
+	b, err := os.ReadFile(activeMarker)
+	require.NoError(t, err)
+	assert.Equal(t, "em-uso-pelo-servidor", string(b), "pasta em uso por instancia ativa permanece intacta")
+
+	vs, err = e.m.Versions(ctx, "1559212036")
+	require.NoError(t, err)
+	require.Len(t, vs, 2, "nova versao imutavel de reparo foi criada")
+	assert.Contains(t, vs[0].Version, "-repair-")
+}
+
+func TestImportLocalHardenedValidation(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+
+	// Configura DataDir, InstancesDir e DepotDir separados de uma pasta externa valida.
+	dataDir := filepath.Join(e.dir, "managed_data")
+	instancesDir := filepath.Join(dataDir, "instances")
+	depotDir := filepath.Join(dataDir, "depot")
+	require.NoError(t, os.MkdirAll(filepath.Join(instancesDir, "chernarus_1"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(depotDir, "mods"), 0o750))
+	e.cfg.DataDir = dataDir
+	e.cfg.InstancesDir = instancesDir
+	e.cfg.DepotDir = depotDir
+
+	extSrc := filepath.Join(e.dir, "external_mod")
+	require.NoError(t, os.MkdirAll(filepath.Join(extSrc, "addons"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(extSrc, "addons", "a.pbo"), []byte("conteudo-v1"), 0o640))
+
+	// Caminhos invalidos / traversal / dispositivos / UNC / ADS devem ser rejeitados com ExitUsage (400).
+	badPaths := []string{
+		"",
+		"   ",
+		"relativo/mod",
+		extSrc + string(filepath.Separator) + ".." + string(filepath.Separator) + "external_mod",
+		`\\.\PhysicalDrive0`,
+		`\\?\C:\Windows`,
+		`\\servidor\share\mod`,
+		filepath.Join(e.dir, "NUL"),
+		filepath.Join(e.dir, "CON", "sub"),
+		extSrc + ":ads",
+		extSrc + "\x00bad",
+	}
+	for _, p := range badPaths {
+		_, _, err := e.m.ImportLocal(ctx, "valid_slug", p, "")
+		require.Error(t, err, "caminho %q deveria ser rejeitado", p)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err), "caminho %q deveria retornar ExitUsage", p)
+	}
+
+	// Origens dentro de DataDir, InstancesDir ou DepotDir sao bloqueadas.
+	inData := filepath.Join(dataDir, "submod")
+	inInst := filepath.Join(instancesDir, "chernarus_1", "mod")
+	inDepot := filepath.Join(depotDir, "cache", "mod")
+	for _, d := range []string{inData, inInst, inDepot, dataDir, instancesDir, depotDir} {
+		require.NoError(t, os.MkdirAll(d, 0o750))
+		_, _, err := e.m.ImportLocal(ctx, "blocked_dir", d, "")
+		require.Error(t, err, "origem gerenciada %q deveria ser bloqueada", d)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	}
+
+	// Arquivo comum (nao diretorio) e rejeitado.
+	fileOnly := filepath.Join(e.dir, "arquivo.txt")
+	require.NoError(t, os.WriteFile(fileOnly, []byte("x"), 0o640))
+	_, _, err := e.m.ImportLocal(ctx, "file_only", fileOnly, "")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// Junction no caminho ou dentro da arvore e rejeitada com ExitUsage.
+	juncRoot := filepath.Join(e.dir, "junc_root")
+	if jerr := depot.CreateJunction(juncRoot, extSrc); jerr == nil {
+		_, _, err = e.m.ImportLocal(ctx, "junc_root", juncRoot, "")
+		require.Error(t, err)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+		nestedParent := filepath.Join(e.dir, "mod_nested_junc")
+		require.NoError(t, os.MkdirAll(filepath.Join(nestedParent, "addons"), 0o750))
+		require.NoError(t, depot.CreateJunction(filepath.Join(nestedParent, "escape"), extSrc))
+		_, _, err = e.m.ImportLocal(ctx, "junc_nested", nestedParent, "")
+		require.Error(t, err)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	}
+
+	// Origem externa valida e copiada para o deposito imutavel (nunca linkada diretamente).
+	id, ver, err := e.m.ImportLocal(ctx, "meu_mod_local", extSrc, "Meu Mod Local")
+	require.NoError(t, err)
+	assert.Equal(t, "local_meu_mod_local", id)
+	assert.Regexp(t, `^sha256-[0-9a-f]{16}$`, ver)
+
+	publishedDir := depot.VersionDir(depotDir, id, ver)
+	assert.False(t, depot.IsJunction(publishedDir), "deposito deve conter copia real, nunca junction para a origem")
+
+	// Alterar a pasta de origem nao altera a versao publicada no deposito.
+	require.NoError(t, os.WriteFile(filepath.Join(extSrc, "addons", "a.pbo"), []byte("alterado"), 0o640))
+	got, err := os.ReadFile(filepath.Join(publishedDir, "addons", "a.pbo"))
+	require.NoError(t, err)
+	assert.Equal(t, "conteudo-v1", string(got))
+}
+
+func TestDownloadBatchSingleInvocationPartialPublishAndFallback(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	e.m.Queue.SetPaused(true)
+	e.m.Queue.RegisterBatch("download_mod", jobs.DefaultMaxBatch, e.m.DownloadBatch)
+
+	invFile := filepath.Join(e.dir, "invocations.log")
+	t.Setenv("ORD_FAKE_WS_INVOCATIONS", invFile)
+	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(e.dir, "state"))
+	// O mod 1564026768 falha uma vez no lote e deve recuperar via fallback individual.
+	t.Setenv("ORD_FAKE_WS_FAIL_ONCE_IDS", "1564026768")
+
+	ctx := context.Background()
+	ids := []string{"1559212036", "1564026768", "1565871491"}
+	jobIDs := make([]string, 0, len(ids))
+	for _, wid := range ids {
+		res, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: wid, Type: "mod", RequestedBy: "admin"})
+		require.NoError(t, err)
+		require.NotEmpty(t, res.JobID)
+		jobIDs = append(jobIDs, res.JobID)
+	}
+
+	e.m.Queue.SetPaused(false)
+	for _, jid := range jobIDs {
+		j := e.waitJob(t, jid)
+		assert.Equal(t, jobs.StatusCompleted, j.Status, "job %s err=%v", jid, j.ErrorMessage)
+		require.NotNil(t, j.ProgressPct)
+		assert.EqualValues(t, 100, *j.ProgressPct)
+	}
+
+	// Todos os 3 mods publicados no deposito.
+	for _, wid := range ids {
+		ver, err := e.st.R.LatestReadyVersion(ctx, wid)
+		require.NoError(t, err)
+		assert.Equal(t, "1731004800", ver)
+	}
+
+	// Confirma apenas 2 invocacoes do SteamCMD: 1 lote com os 3 + 1 fallback individual do item falho.
+	raw, err := os.ReadFile(invFile)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	require.Equal(t, []string{"1559212036,1564026768,1565871491", "1564026768"}, lines)
+}
+
+func TestDownloadBatchFatalSteamGuardSkipsFallback(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	e.m.Queue.SetPaused(true)
+	e.m.Queue.RegisterBatch("download_mod", jobs.DefaultMaxBatch, e.m.DownloadBatch)
+
+	invFile := filepath.Join(e.dir, "invocations_guard.log")
+	t.Setenv("ORD_FAKE_WS_INVOCATIONS", invFile)
+	t.Setenv("ORD_FAKE_STEAM_MODE", "guard")
+
+	ctx := context.Background()
+	r1, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+	r2, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1564026768", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+
+	e.m.Queue.SetPaused(false)
+	for _, jid := range []string{r1.JobID, r2.JobID} {
+		j := e.waitJob(t, jid)
+		assert.Equal(t, jobs.StatusFailed, j.Status)
+		require.NotNil(t, j.ErrorMessage)
+		assert.Equal(t, steamcmd.FailSteamGuard, *j.ErrorMessage)
+	}
+
+	// Falha fatal de sessao nao pode disparar fallback individual (evita lockout na Steam).
+	raw, err := os.ReadFile(invFile)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	require.Equal(t, []string{"1559212036,1564026768"}, lines)
+}
+
+func TestApplyInstanceModsAtomicOrderEnabledPinAndDownload(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	e.m.Queue.SetPaused(true)
+	ctx := context.Background()
+
+	// Simula instancia em execucao (ADR-03: aplicacao marca config_pending_restart sem tocar no processo).
+	_, err := e.st.Write.Exec(`UPDATE instances SET status = 'running' WHERE id = 'chernarus_1'`)
+	require.NoError(t, err)
+
+	// Pre-cadastra 1559212036 com versao pronta no deposito e 1564026768 tambem pronta.
+	_, err = e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source, remote_updated_at, remote_status)
+		VALUES ('1559212036', 'CF', 'steam', 1731004800000, 'ok'),
+		       ('1564026768', 'COT', 'steam', 1731004800000, 'ok')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at)
+		VALUES ('1559212036', '1731004800', 'C:\depot\mods\1559212036\1731004800', 100, 'h1', 1),
+		       ('1564026768', '1731004800', 'C:\depot\mods\1564026768\1731004800', 100, 'h2', 1)`)
+	require.NoError(t, err)
+
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1564026768", Type: "mod", RequestedBy: "admin"})
+	require.NoError(t, err)
+
+	disabled := false
+	enabled := true
+	pinVer := "1731004800"
+	// Rejeita duplicata (ExitUsage) e pin inexistente (ExitPrecondition) sem alterar o banco.
+	_, err = e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance:    "chernarus_1",
+		RequestedBy: "admin",
+		Mods: []mods.InstanceModInput{
+			{Ref: "1559212036", Type: "mod"},
+			{Ref: "1559212036", Type: "servermod"},
+		},
+	})
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	badPin := "9999999"
+	_, err = e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance:    "chernarus_1",
+		RequestedBy: "admin",
+		Mods:        []mods.InstanceModInput{{Ref: "1559212036", Type: "mod", PinnedVersion: &badPin}},
+	})
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+
+	// Aplicacao valida: adiciona novo mod 1565871491 (sem versao -> enfileira download),
+	// desabilita e fixa 1559212036, e remove 1564026768.
+	res, err := e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance:    "chernarus_1",
+		RequestedBy: "admin",
+		Mods: []mods.InstanceModInput{
+			{Ref: "1565871491", Type: "mod", Enabled: &enabled},
+			{Ref: "1559212036", Type: "mod", Enabled: &disabled, PinnedVersion: &pinVer},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Added)
+	assert.Equal(t, 1, res.Removed)
+	assert.Equal(t, 1, res.Updated)
+	assert.True(t, res.ConfigPendingRestart)
+	require.Len(t, res.Downloads, 1)
+	assert.Equal(t, "1565871491", res.Downloads[0].WorkshopID)
+	assert.NotEmpty(t, res.Downloads[0].JobID)
+
+	rows, err := e.st.R.ListInstanceMods(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "1565871491", rows[0].WorkshopID)
+	assert.EqualValues(t, 1, rows[0].LoadOrder)
+	assert.EqualValues(t, 1, rows[0].Enabled)
+	assert.Equal(t, "1559212036", rows[1].WorkshopID)
+	assert.EqualValues(t, 2, rows[1].LoadOrder)
+	assert.EqualValues(t, 0, rows[1].Enabled)
+	require.NotNil(t, rows[1].PinnedVersion)
+	assert.Equal(t, "1731004800", *rows[1].PinnedVersion)
+}

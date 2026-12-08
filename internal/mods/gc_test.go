@@ -10,7 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 )
 
@@ -112,4 +114,75 @@ func TestDepotGCDynamicPolicyAndRace(t *testing.T) {
 	dry, err = e.m.GC(ctx, true)
 	require.NoError(t, err)
 	require.Len(t, dry, 1)
+}
+
+func TestDeleteModRulesAndJunctionSafety(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+
+	// 1. Mod vinculado a instancia -> 409 (ExitConflict) sem apagar nada.
+	vLinked := depot.VersionDir(e.cfg.DepotDir, "333", "1")
+	require.NoError(t, os.MkdirAll(vLinked, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(vLinked, "a.pbo"), []byte("data"), 0o640))
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('333', 'Linked', 'steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('333', '1', ?, 10, 'h', 1)`, vLinked)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version) VALUES ('chernarus_1', '333', 'mod', 1, 0, 1, '1')`)
+	require.NoError(t, err)
+
+	_, err = e.m.DeleteMod(ctx, "333")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+	assert.DirExists(t, vLinked)
+
+	// 2. Mod sem registro em instance_mods, mas com junction NTFS ativa em server\ -> 409 (ExitConflict) sem apagar nada.
+	vJunc := depot.VersionDir(e.cfg.DepotDir, "444", "1")
+	require.NoError(t, os.MkdirAll(vJunc, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(vJunc, "b.pbo"), []byte("data"), 0o640))
+	_, err = e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('444', 'Junctioned', 'steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('444', '1', ?, 20, 'h', 1)`, vJunc)
+	require.NoError(t, err)
+
+	inst, err := e.st.R.GetInstance(ctx, "chernarus_1")
+	require.NoError(t, err)
+	srvDir := filepath.Join(inst.RootPath, "server")
+	require.NoError(t, os.MkdirAll(srvDir, 0o750))
+	juncLink := filepath.Join(srvDir, "@Junctioned")
+	require.NoError(t, depot.CreateJunction(juncLink, vJunc))
+	t.Cleanup(func() { _ = depot.RemoveJunction(juncLink) })
+
+	_, err = e.m.DeleteMod(ctx, "444")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+	assert.DirExists(t, vJunc)
+
+	// Remove a junction e agora o mod pode ser excluido com sucesso.
+	require.NoError(t, depot.RemoveJunction(juncLink))
+	res, err := e.m.DeleteMod(ctx, "444")
+	require.NoError(t, err)
+	assert.Equal(t, "444", res.WorkshopID)
+	assert.Equal(t, 1, res.VersionsRemoved)
+	assert.Equal(t, int64(20), res.FreedBytes)
+	assert.NoDirExists(t, filepath.Join(e.cfg.DepotDir, "mods", "444"))
+
+	// 3. Mod com job download_mod pendente na fila -> 409 (ExitConflict).
+	vQueued := depot.VersionDir(e.cfg.DepotDir, "555", "1")
+	require.NoError(t, os.MkdirAll(vQueued, 0o750))
+	_, err = e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('555', 'Queued', 'steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('555', '1', ?, 30, 'h', 1)`, vQueued)
+	require.NoError(t, err)
+	_, err = e.m.Queue.Add(ctx, jobs.Enqueue{
+		JobType:     "download_mod",
+		Payload:     map[string]any{"workshop_id": "555"},
+		RequestedBy: "admin",
+	})
+	require.NoError(t, err)
+
+	_, err = e.m.DeleteMod(ctx, "555")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+	assert.DirExists(t, vQueued)
 }

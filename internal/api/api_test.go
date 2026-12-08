@@ -64,8 +64,12 @@ func (f *fakeSup) RCon(_ context.Context, _, cmd string) (string, error) {
 	return "eco: " + cmd, nil
 }
 
-func (f *fakeSup) Relink(context.Context, string) ([]depot.Change, error) {
-	return []depot.Change{{Link: `C:\x\server\@1`, Action: "created", Target: `C:\depot\mods\1\10`}}, nil
+func (f *fakeSup) Relink(context.Context, string) (depot.RelinkResult, error) {
+	return depot.RelinkResult{
+		Changes: []depot.Change{{Link: `C:\x\server\@1`, Action: "created", Target: `C:\depot\mods\1\10`}},
+		Pending: []depot.PendingMod{{WorkshopID: "2", Reason: "not_downloaded"}},
+		Summary: depot.RelinkSummary{Created: 1, Pending: 1},
+	}, nil
 }
 
 func pipeName(t *testing.T) string {
@@ -160,9 +164,12 @@ func TestStartStopAndAudit(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, sup.lastStop.Force)
 
-	ch, err := c.Relink(ctxT(t), "chernarus_1")
+	relinkRes, err := c.Relink(ctxT(t), "chernarus_1")
 	require.NoError(t, err)
-	require.Len(t, ch, 1)
+	require.Len(t, relinkRes.Changes, 1)
+	require.Len(t, relinkRes.Pending, 1)
+	assert.Equal(t, 1, relinkRes.Summary.Created)
+	assert.Equal(t, 1, relinkRes.Summary.Pending)
 
 	rows, err := st.R.ListAuditChain(context.Background())
 	require.NoError(t, err)
