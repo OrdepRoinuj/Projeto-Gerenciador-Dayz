@@ -3,8 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
@@ -117,6 +120,15 @@ func (s *Server) deployInstance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: id, JobID: jobID})
 }
 
+func parseBoolQuery(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 // deleteInstance exclui a instancia (parada). O registro de auditoria guarda o instance_id: e por
 // ele que "ordd firewall sync" encontra e remove as regras da instancia excluida.
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
@@ -125,9 +137,31 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, cli.Codef(cli.ExitError, "provisionamento indisponivel"))
 		return
 	}
-	purge := r.URL.Query().Get("purge") == "1"
+	q := r.URL.Query()
+	purge := parseBoolQuery(q.Get("purge_files")) || parseBoolQuery(q.Get("purge"))
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			PurgeFiles *bool `json:"purge_files"`
+			Purge      *bool `json:"purge"`
+		}
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body)
+		if err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+		if body.PurgeFiles != nil {
+			purge = *body.PurgeFiles
+		} else if body.Purge != nil {
+			purge = *body.Purge
+		}
+	}
 	res, err := s.Prov.Delete(s.opCtx(), id, purge)
-	s.record(r, id, "instance.delete", err, map[string]any{"purge": purge, "root": res.Root, "cancelled_jobs": res.Cancelled})
+	s.record(r, id, "instance.delete", err, map[string]any{
+		"purge":          purge,
+		"purge_files":    purge,
+		"root":           res.Root,
+		"cancelled_jobs": res.Cancelled,
+	})
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -75,6 +75,7 @@ interface RenderOpts {
   globalRole?: RoleName;
   instances?: Instance[];
   onRelink?: (id: string) => Promise<Response>;
+  onDelete?: (id: string, purgeFiles: boolean, otp?: string, rawUrl?: string) => Promise<Response>;
   onPreview?: (body: unknown) => Promise<Response>;
   onImport?: (body: unknown, otp?: string) => Promise<Response>;
 }
@@ -106,6 +107,16 @@ function renderInstances(opts: RenderOpts = {}) {
             pending: [{ workshop_id: "2", reason: "not_downloaded" }],
             summary: { created: 1, retargeted: 0, removed: 0, kept: 0, pending: 1 },
           });
+    }
+    const delMatch = url.match(/\/v1\/instances\/([^/?]+)(?:\?(.*))?$/);
+    if (delMatch && init?.method === "DELETE") {
+      const qs = new URLSearchParams(delMatch[2] ?? "");
+      const purgeFiles = qs.get("purge_files") === "true" || qs.get("purge_files") === "1" || qs.get("purge") === "1";
+      const headers = new Headers(init.headers);
+      const otp = headers.get("X-Ord-OTP") ?? undefined;
+      return opts.onDelete
+        ? opts.onDelete(delMatch[1], purgeFiles, otp, url)
+        : jsonResp({ id: delMatch[1], root: `C:\\ToxicLoopZ\\instances\\${delMatch[1]}`, purged: purgeFiles, cancelled_jobs: 0 });
     }
     if (url.endsWith("/v1/instances/migrate/omega/preview") && init?.method === "POST") {
       const body = init.body ? JSON.parse(String(init.body)) : {};
@@ -334,5 +345,195 @@ describe("Instances — Migrar do Omega Manager", () => {
     expect(status.textContent).toMatch(/1 criado\(s\)/);
     expect(status.textContent).toMatch(/1 pendente\(s\) no depósito/);
     expect(relinkCalls).toEqual(["srv_stop"]);
+  });
+});
+
+function makeTestInstance(id: string, name: string, status: string): Instance {
+  return {
+    id,
+    name,
+    runtime: {
+      status,
+      desired_state: status,
+      auto_restart: false,
+      restart_paused: false,
+      crash_count: 0,
+      config_pending_restart: false,
+      last_boot_failure: null,
+      pid: status === "running" ? 100 : null,
+      pid_started_at: null,
+      last_ready_ms: null,
+      server_branch: "stable",
+      server_build_id: "1",
+      live: null,
+      next_restart_at: null,
+    },
+    network: { port_slot: 0, game_port: 2302, query_port: 27016, rcon_port: 2310, rcon_bind_ip: "127.0.0.1" },
+    server_cfg: { hostname: name, has_password: false, max_players: 60 },
+    resources: { cpu_count: 4, limit_fps: 60 },
+    mods: [],
+  };
+}
+
+describe("Instances — Exclusão com opção purge_files", () => {
+  it("exibe ação de exclusão apenas para owner e desabilita para instâncias em execução", async () => {
+    renderInstances({
+      globalRole: "admin",
+      instances: [makeTestInstance("srv_stop", "Srv Parado", "stopped")],
+    });
+    expect(await screen.findByText("Srv Parado")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Excluir/ })).toBeNull();
+    cleanup();
+
+    renderInstances({
+      globalRole: "owner",
+      instances: [
+        makeTestInstance("srv_run", "Srv Rodando", "running"),
+        makeTestInstance("srv_stop", "Srv Parado", "stopped"),
+      ],
+    });
+    const btnRun = (await screen.findByRole("button", { name: "Excluir Srv Rodando" })) as HTMLButtonElement;
+    const btnStop = screen.getByRole("button", { name: "Excluir Srv Parado" }) as HTMLButtonElement;
+    expect(btnRun.disabled).toBe(true);
+    expect(btnStop.disabled).toBe(false);
+  });
+
+  it("executa exclusão padrão mantendo purge_files desmarcado e permite cancelar sem disparar DELETE", async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ id: string; purgeFiles: boolean; otp?: string; rawUrl?: string }> = [];
+
+    renderInstances({
+      globalRole: "owner",
+      instances: [makeTestInstance("chernarus_1", "Chernarus #1", "stopped")],
+      onDelete: async (id, purgeFiles, otp, rawUrl) => {
+        calls.push({ id, purgeFiles, otp, rawUrl });
+        if (!otp) return jsonResp({ error: "acao exige codigo TOTP" }, 403);
+        return jsonResp({ id, root: `C:\\ToxicLoopZ\\instances\\${id}`, purged: purgeFiles, cancelled_jobs: 0 });
+      },
+    });
+
+    const delBtn = await screen.findByRole("button", { name: "Excluir Chernarus #1" });
+
+    // Cancelamento não dispara requisição DELETE
+    await user.click(delBtn);
+    const dlgCancel = screen.getByRole("dialog", { name: "Excluir chernarus_1?" });
+    const checkCancel = within(dlgCancel).getByRole("checkbox") as HTMLInputElement;
+    expect(checkCancel.checked).toBe(false);
+    await user.click(within(dlgCancel).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("dialog", { name: "Excluir chernarus_1?" })).toBeNull();
+    expect(calls).toHaveLength(0);
+
+    // Exclusão padrão (purge_files desmarcado)
+    await user.click(delBtn);
+    const dlg = screen.getByRole("dialog", { name: "Excluir chernarus_1?" });
+    const checkbox = within(dlg).getByRole("checkbox") as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect(within(dlg).getByText(/Os arquivos da instância permanecem no disco/)).toBeTruthy();
+
+    const confirmBtn = within(dlg).getByRole("button", { name: "Excluir instância" }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    await user.type(within(dlg).getByRole("textbox"), "chernarus_1");
+    expect(confirmBtn.disabled).toBe(false);
+    await user.click(confirmBtn);
+
+    const mfaDialog = await screen.findByRole("dialog", { name: "Confirme com MFA" });
+    await user.type(within(mfaDialog).getByLabelText("Código TOTP"), "123456");
+    await user.click(within(mfaDialog).getByRole("button", { name: "Confirmar" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Excluir chernarus_1?" })).toBeNull();
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1].id).toBe("chernarus_1");
+    expect(calls[1].purgeFiles).toBe(false);
+    expect(calls[1].rawUrl).toBe("/v1/instances/chernarus_1");
+    expect(calls[1].otp).toBe("123456");
+  });
+
+  it("envia purge_files=true quando o administrador marca a opção explícita", async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ id: string; purgeFiles: boolean; otp?: string; rawUrl?: string }> = [];
+
+    renderInstances({
+      globalRole: "owner",
+      instances: [makeTestInstance("livonia_1", "Livonia #1", "stopped")],
+      onDelete: async (id, purgeFiles, otp, rawUrl) => {
+        calls.push({ id, purgeFiles, otp, rawUrl });
+        return jsonResp({ id, root: `C:\\ToxicLoopZ\\instances\\${id}`, purged: purgeFiles, cancelled_jobs: 0 });
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Excluir Livonia #1" }));
+    const dlg = screen.getByRole("dialog", { name: "Excluir livonia_1?" });
+    const checkbox = within(dlg).getByRole("checkbox") as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    await user.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    expect(within(dlg).getByText(/depósito de mods e outras instâncias não serão afetados/i)).toBeTruthy();
+
+    await user.type(within(dlg).getByRole("textbox"), "livonia_1");
+    await user.click(within(dlg).getByRole("button", { name: "Excluir instância" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Excluir livonia_1?" })).toBeNull();
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].id).toBe("livonia_1");
+    expect(calls[0].purgeFiles).toBe(true);
+    expect(calls[0].rawUrl).toBe("/v1/instances/livonia_1?purge_files=true");
+  });
+
+  it("diferencia erros 403, 409/412 e 503 no modal de exclusão (ADR-08)", async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+
+    renderInstances({
+      globalRole: "owner",
+      instances: [makeTestInstance("sakhal_1", "Sakhal #1", "stopped")],
+      onDelete: async () => {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "permissao insuficiente: exige owner" }, 403);
+        if (attempt === 2) return jsonResp({ error: "instancia sakhal_1 precisa estar parada" }, 412);
+        if (attempt === 3) return jsonResp({ error: "instancia em operacao concorrente" }, 409);
+        return jsonResp({ error: "daemon indisponivel" }, 503);
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Excluir Sakhal #1" }));
+    const dlg = screen.getByRole("dialog", { name: "Excluir sakhal_1?" });
+    await user.type(within(dlg).getByRole("textbox"), "sakhal_1");
+    const submitBtn = within(dlg).getByRole("button", { name: "Excluir instância" });
+
+    // 403 -> auth (acesso restrito)
+    await user.click(submitBtn);
+    const err403 = await within(dlg).findByRole("alert");
+    expect(err403.getAttribute("data-error-kind")).toBe("auth");
+    expect(err403.textContent).toMatch(/Acesso restrito/);
+
+    // 412 -> conflict
+    await user.click(submitBtn);
+    await waitFor(() => {
+      const err412 = within(dlg).getByRole("alert");
+      expect(err412.getAttribute("data-error-kind")).toBe("conflict");
+      expect(err412.textContent).toMatch(/Conflito/);
+    });
+
+    // 409 -> conflict
+    await user.click(submitBtn);
+    await waitFor(() => {
+      const err409 = within(dlg).getByRole("alert");
+      expect(err409.getAttribute("data-error-kind")).toBe("conflict");
+      expect(err409.textContent).toMatch(/operacao concorrente/);
+    });
+
+    // 503 -> network (serviço indisponível)
+    await user.click(submitBtn);
+    await waitFor(() => {
+      const err503 = within(dlg).getByRole("alert");
+      expect(err503.getAttribute("data-error-kind")).toBe("network");
+      expect(err503.textContent).toMatch(/Serviço indisponível/);
+    });
   });
 });

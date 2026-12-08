@@ -27,6 +27,7 @@ import { useLifecycle } from "../actions";
 import { useDialogs } from "../components/Dialogs";
 import { ServerConsole } from "../components/ServerConsole";
 import { DaemonUptime, RestartCountdown } from "../components/ClockLeaves";
+import { DeleteInstanceDialog } from "./Instances";
 
 const tabs = [
   { id: "resumo", label: "Resumo" },
@@ -186,10 +187,9 @@ export function InstanceDetail() {
 
 function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwner: boolean }) {
   const act = useLifecycle(inst);
-  const { confirm, withOTP } = useDialogs();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const [delErr, setDelErr] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [relinkRes, setRelinkRes] = useState<RelinkResult | null>(null);
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
   const rt = inst.runtime;
@@ -211,27 +211,9 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
     },
   });
 
-  const remove = async () => {
-    const typed = await confirm({
-      title: `Excluir ${inst.id}?`,
-      message: "Remove a instância do banco (configs, mods vinculados, backups e histórico). Os arquivos ficam no disco. A auditoria é mantida.",
-      typed: inst.id,
-      danger: true,
-      confirmLabel: "Excluir",
-    });
-    if (!typed) return;
-    try {
-      await withOTP((otp) => api(`/v1/instances/${inst.id}`, { method: "DELETE", otp }));
-      void qc.invalidateQueries({ queryKey: ["instances"] });
-      navigate("/ops/instances");
-    } catch (e) {
-      const t = errText(e);
-      if (t !== "cancelado") setDelErr(t);
-    }
-  };
-
   return (
-    <header className="page-head detail-head">
+    <>
+      <header className="page-head detail-head">
       <div>
         <h1>{inst.server_cfg.hostname || inst.name}</h1>
         <p className="muted">
@@ -277,7 +259,7 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
           </button>
         )}
         {isOwner && stopped && (
-          <button type="button" className="btn danger" onClick={() => void remove()}>
+          <button type="button" className="btn danger" onClick={() => setDeleting(true)}>
             Excluir
           </button>
         )}
@@ -287,12 +269,20 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
           {formatRelinkResult(relinkRes)}
         </p>
       )}
-      {(act.error || delErr || relinkErr) && (
+      {(act.error || relinkErr) && (
         <p className="form-error full" role="alert">
-          {act.error ?? delErr ?? relinkErr}
+          {act.error ?? relinkErr}
         </p>
       )}
-    </header>
+      </header>
+      {deleting && (
+        <DeleteInstanceDialog
+          inst={inst}
+          onClose={() => setDeleting(false)}
+          onDeleted={() => navigate("/ops/instances")}
+        />
+      )}
+    </>
   );
 }
 

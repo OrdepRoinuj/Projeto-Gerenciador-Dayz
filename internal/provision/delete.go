@@ -79,8 +79,12 @@ func purgeRoot(root, instancesDir string) error {
 	if !strings.HasPrefix(strings.ToLower(absRoot), strings.ToLower(absBase)+string(filepath.Separator)) {
 		return cli.Codef(cli.ExitPrecondition, "a pasta %s esta fora de ORD_INSTANCES_DIR (%s); apague-a manualmente", absRoot, absBase)
 	}
-	if _, err := os.Stat(absRoot); err != nil {
+	fi, err := os.Lstat(absRoot)
+	if err != nil {
 		return nil // ja nao existe
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || depot.IsJunction(absRoot) {
+		return cli.Codef(cli.ExitPrecondition, "a pasta da instancia %s e um link/junction; nada foi apagado", absRoot)
 	}
 	server := filepath.Join(absRoot, "server")
 	if entries, err := os.ReadDir(server); err == nil {

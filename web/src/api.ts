@@ -1295,6 +1295,26 @@ export function relinkInstance(id: string): Promise<RelinkResult> {
   return api<RelinkResult>(`/v1/instances/${encodeURIComponent(id)}/relink`, { method: "POST" });
 }
 
+export interface DeleteInstanceResult {
+  id: string;
+  root: string;
+  purged: boolean;
+  cancelled_jobs: number;
+}
+
+export interface DeleteInstanceOptions {
+  purgeFiles?: boolean;
+  otp?: string;
+}
+
+export function deleteInstance(id: string, opt: DeleteInstanceOptions = {}): Promise<DeleteInstanceResult> {
+  const qs = opt.purgeFiles ? "?purge_files=true" : "";
+  return api<DeleteInstanceResult>(`/v1/instances/${encodeURIComponent(id)}${qs}`, {
+    method: "DELETE",
+    otp: opt.otp,
+  });
+}
+
 export interface InstanceModInput {
   ref: string;
   type: "mod" | "servermod";
