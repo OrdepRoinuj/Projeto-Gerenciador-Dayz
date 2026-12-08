@@ -191,6 +191,8 @@ function Dialog({ ask, onDone }: { ask: AskState; onDone: (v: string | null) => 
               }}
               inputMode="numeric"
               autoComplete="one-time-code"
+              pattern="[0-9]*"
+              maxLength={6}
               aria-invalid={error ? "true" : undefined}
               disabled={submitting}
             />

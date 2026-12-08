@@ -32,7 +32,11 @@ describe("Dialogs", () => {
     );
     const user = userEvent.setup();
     await user.click(screen.getByText("rodar"));
-    const input = await screen.findByLabelText("Código TOTP");
+    const input = (await screen.findByLabelText("Código TOTP")) as HTMLInputElement;
+    expect(input.getAttribute("inputmode")).toBe("numeric");
+    expect(input.getAttribute("autocomplete")).toBe("one-time-code");
+    expect(input.getAttribute("pattern")).toBe("[0-9]*");
+    expect(input.maxLength).toBe(6);
     const ok = screen.getByRole("button", { name: "Confirmar" });
     await user.type(input, "12a34");
     expect((ok as HTMLButtonElement).disabled).toBe(true);

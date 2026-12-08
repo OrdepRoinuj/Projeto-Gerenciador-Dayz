@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AuthProvider } from "../auth";
@@ -59,6 +60,8 @@ function renderLayout(
           <Routes>
             <Route element={<Layout />}>
               <Route path="/ops/overview" element={<div>Conteúdo principal</div>} />
+              <Route path="/ops/instances" element={<div>Instâncias</div>} />
+              <Route path="/content/:slug/*" element={<div>Editor de conteúdo</div>} />
             </Route>
           </Routes>
         </MemoryRouter>
@@ -161,5 +164,37 @@ describe("Layout (tratamento de status de /v1/health)", () => {
     const brandVersion = container.querySelector(".sidebar .brand-version");
     expect(brandVersion?.textContent).toBe("v1.0.0-alpha");
     expect(screen.queryByText(/^dev$/i)).toBeNull();
+  });
+
+  it("abre o drawer mobile e fecha automaticamente ao selecionar rota ou trocar de área", async () => {
+    const { container } = renderLayout(
+      { id: "u-admin", name: "admin", global_role: "admin", max_role: "admin" },
+      () => jsonResp({ version: "v1.0.0-alpha" }),
+    );
+    const user = userEvent.setup();
+
+    expect(await screen.findByText("ordd · online")).toBeTruthy();
+
+    const sidebar = container.querySelector("#mobile-nav-drawer");
+    expect(sidebar?.classList.contains("drawer-open")).toBe(false);
+
+    // Abre o drawer mobile
+    const toggleBtn = screen.getByRole("button", { name: "Abrir menu" });
+    await user.click(toggleBtn);
+    expect(sidebar?.classList.contains("drawer-open")).toBe(true);
+    expect(screen.getByRole("button", { name: "Fechar menu" }).getAttribute("aria-expanded")).toBe("true");
+
+    // Seleciona outra rota e confirma fechamento automático
+    await user.click(screen.getByRole("link", { name: "Instâncias" }));
+    expect(await screen.findByText("Instâncias", { selector: "div" })).toBeTruthy();
+    expect(sidebar?.classList.contains("drawer-open")).toBe(false);
+
+    // Abre novamente e troca de área no AreaSwitcher
+    await user.click(screen.getByRole("button", { name: "Abrir menu" }));
+    expect(sidebar?.classList.contains("drawer-open")).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: /Infra & Operações/i }));
+    await user.click(screen.getByRole("menuitemradio", { name: /Editor de Conteúdo/i }));
+    expect(sidebar?.classList.contains("drawer-open")).toBe(false);
   });
 });

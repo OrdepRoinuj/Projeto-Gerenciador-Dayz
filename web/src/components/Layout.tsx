@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { ApiError, api, getHealth, type ServiceStatus } from "../api";
@@ -37,7 +37,67 @@ export interface SidebarProps {
   isAdmin: boolean;
   userName?: string;
   onLogout: () => void;
+  drawerOpen?: boolean;
+  onCloseDrawer?: () => void;
 }
+
+interface MobileTopbarProps {
+  drawerOpen: boolean;
+  onToggleDrawer: () => void;
+  version?: string;
+  healthState: DaemonHealthState;
+  live: boolean;
+}
+
+const MobileTopbar = memo(function MobileTopbar({
+  drawerOpen,
+  onToggleDrawer,
+  version,
+  healthState,
+  live,
+}: MobileTopbarProps) {
+  const dotClass =
+    healthState === "ok"
+      ? "dot ok"
+      : healthState === "restricted"
+        ? "dot warn"
+        : healthState === "loading"
+          ? "dot"
+          : "dot bad";
+
+  const statusLabel =
+    healthState === "ok"
+      ? live
+        ? "ao vivo"
+        : "online"
+      : healthState === "restricted"
+        ? "restrito"
+        : healthState === "loading"
+          ? "conectando"
+          : "offline";
+
+  return (
+    <header className="mobile-topbar">
+      <button
+        type="button"
+        className="mobile-menu-btn"
+        aria-label={drawerOpen ? "Fechar menu" : "Abrir menu"}
+        aria-expanded={drawerOpen}
+        aria-controls="mobile-nav-drawer"
+        onClick={onToggleDrawer}
+      >
+        <svg width={22} height={22} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d={drawerOpen ? "M6 6l12 12M18 6L6 18" : "M4 7h16M4 12h16M4 17h16"} />
+        </svg>
+      </button>
+      <BrandLogo version={version} compact />
+      <span className="mobile-topbar-status mono small" title={`ordd · ${statusLabel}`}>
+        <span className={dotClass} />
+        {statusLabel}
+      </span>
+    </header>
+  );
+});
 
 export const Sidebar = memo(function Sidebar({
   areas,
@@ -52,6 +112,8 @@ export const Sidebar = memo(function Sidebar({
   isAdmin,
   userName,
   onLogout,
+  drawerOpen = false,
+  onCloseDrawer,
 }: SidebarProps) {
   const statusText =
     healthState === "ok"
@@ -74,9 +136,21 @@ export const Sidebar = memo(function Sidebar({
           : "dot bad";
 
   return (
-    <aside className="sidebar">
+    <aside id="mobile-nav-drawer" className={drawerOpen ? "sidebar drawer-open" : "sidebar"}>
       <div className="side-top">
-        <BrandLogo version={version} />
+        <div className="side-brand-row">
+          <BrandLogo version={version} />
+          {onCloseDrawer && (
+            <button
+              type="button"
+              className="drawer-close-btn"
+              aria-label="Fechar menu de navegação"
+              onClick={onCloseDrawer}
+            >
+              <Icon name="close" size={20} />
+            </button>
+          )}
+        </div>
         <AreaSwitcher areas={areas} currentArea={current?.id ?? "ops"} onSelectArea={onSelectArea} />
       </div>
 
@@ -95,7 +169,7 @@ export const Sidebar = memo(function Sidebar({
 
       <nav className="side-nav" aria-label="Navegação principal">
         {current?.screens.map((s) => (
-          <NavLink key={s.id} to={screenPath(s, slug)}>
+          <NavLink key={s.id} to={screenPath(s, slug)} onClick={onCloseDrawer}>
             <Icon name={s.icon} />
             {s.label}
           </NavLink>
@@ -104,7 +178,7 @@ export const Sidebar = memo(function Sidebar({
 
       <div className="side-footer">
         {isAdmin ? (
-          <NavLink to="/ops/services" className="daemon daemon-link" title="Gerenciar serviços do daemon">
+          <NavLink to="/ops/services" className="daemon daemon-link" title="Gerenciar serviços do daemon" onClick={onCloseDrawer}>
             <span className={dotClass} />
             <strong className="mono small">{statusText}</strong>
           </NavLink>
@@ -115,7 +189,7 @@ export const Sidebar = memo(function Sidebar({
           </div>
         )}
         <div className="user-row">
-          <NavLink to="/ops/account" className="mono small account-link" title="Minha conta">
+          <NavLink to="/ops/account" className="mono small account-link" title="Minha conta" onClick={onCloseDrawer}>
             {userName}
           </NavLink>
           <button type="button" className="link-btn" onClick={onLogout}>
@@ -150,8 +224,26 @@ export function Layout() {
   const screenRef = useRef(screen);
   screenRef.current = screen;
 
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  const toggleDrawer = useCallback(() => setDrawerOpen((v) => !v), []);
+
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
+
   const onSelectArea = useCallback(
     (target: Area) => {
+      setDrawerOpen(false);
       const first = target.screens[0];
       if (!first) return;
       navigate(screenPath(first, slugRef.current));
@@ -162,6 +254,7 @@ export function Layout() {
   // Trocar de instancia no Editor mantem a tela (spec §12.2).
   const onChangeSlug = useCallback(
     (s: string) => {
+      setDrawerOpen(false);
       setSlug(s);
       if (currentRef.current?.perInstance && screenRef.current) {
         navigate(screenPath(screenRef.current, s));
@@ -171,6 +264,7 @@ export function Layout() {
   );
 
   const onLogout = useCallback(() => {
+    setDrawerOpen(false);
     void logout();
   }, [logout]);
 
@@ -208,6 +302,14 @@ export function Layout() {
 
   return (
     <div className="shell">
+      <MobileTopbar
+        drawerOpen={drawerOpen}
+        onToggleDrawer={toggleDrawer}
+        version={displayVersion}
+        healthState={healthState}
+        live={live}
+      />
+      {drawerOpen && <div className="drawer-backdrop" aria-hidden="true" onClick={closeDrawer} />}
       <Sidebar
         areas={areas}
         current={current}
@@ -221,6 +323,8 @@ export function Layout() {
         isAdmin={isAdmin}
         userName={me?.name}
         onLogout={onLogout}
+        drawerOpen={drawerOpen}
+        onCloseDrawer={closeDrawer}
       />
 
       <main className="content">
