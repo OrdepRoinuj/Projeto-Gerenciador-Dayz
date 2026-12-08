@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
@@ -227,5 +227,239 @@ describe("ContentEconomyCore (/content/:slug/economy-core)", () => {
     const status = await screen.findByRole("status");
     expect(status.textContent).toContain("custom/cf_custom.xml");
     expect(status.textContent).toContain("3 item(ns)");
+  });
+
+  it("desativa imediatamente o botão Mesclar no rascunho antes mesmo do refetch concluir", async () => {
+    const user = userEvent.setup();
+    let coreFetches = 0;
+    let resolveRefetch: ((res: Response) => void) | null = null;
+
+    const coreRegisteredMod: EconomyCoreView = {
+      ...sampleCore,
+      mod_candidates: [
+        {
+          mod_id: "2222222222",
+          mod_name: "Mod Beta",
+          source_files: ["Extras/b_types.xml"],
+          total_items: 3,
+          missing_items: 2,
+          target_folder: "custom",
+          suggested_file: "mod_b.xml",
+          registered_path: "custom/mod_b.xml",
+          defer_group: "mod_items_not_in_economy:insert:custom/mod_b.xml",
+          fingerprints: ["fp-b1", "fp-b2"],
+          pending_problems: [
+            { fingerprint: "fp-b1", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B1", deferred: false },
+            { fingerprint: "fp-b2", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B2", deferred: false },
+          ],
+        },
+      ],
+    };
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-admin",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/economy-core/mod-types") && init?.method === "POST") {
+        return jsonResp({
+          draft_rev: 2,
+          files: ["custom/mod_b.xml"],
+          target_path: "custom/mod_b.xml",
+          added_count: 2,
+          skipped_count: 1,
+          merged: true,
+        });
+      }
+      if (url.includes("/content/economy-core")) {
+        coreFetches++;
+        if (coreFetches === 1) return jsonResp(coreRegisteredMod);
+        // Refetch em aberto (Promise pendente) para provar atualização imediata via cache
+        return new Promise<Response>((resolve) => {
+          resolveRefetch = resolve;
+        });
+      }
+      if (url.includes("/content/types")) return jsonResp(sampleTypes);
+      return jsonResp({});
+    });
+
+    renderPage();
+
+    const mergeBtn = await screen.findByRole("button", { name: "Mesclar no rascunho" });
+    expect((mergeBtn as HTMLButtonElement).disabled).toBe(false);
+
+    await user.click(mergeBtn);
+
+    // Antes do refetch terminar, o botão já troca para "Mesclado no rascunho" e fica desativado
+    const mergedBtn = await screen.findByRole("button", { name: "Mesclado no rascunho" });
+    expect((mergedBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/todos já na economia/)).toBeTruthy();
+
+    // Libera a Promise pendente com o estado após descarte do rascunho -> botão volta a ficar ativo
+    expect(resolveRefetch).not.toBeNull();
+    resolveRefetch!(
+      new Response(JSON.stringify(coreRegisteredMod), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const activeAgain = await screen.findByRole("button", { name: "Mesclar no rascunho" });
+    expect((activeAgain as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("permite marcar e desmarcar pendente por mod, respeita Viewer somente leitura e trata 403/409/503", async () => {
+    const user = userEvent.setup();
+    let deferPayload: unknown = null;
+    let undeferPayload: unknown = null;
+    let modDeferred = false;
+
+    const makeCore = (): EconomyCoreView => ({
+      ...sampleCore,
+      mod_candidates: [
+        {
+          mod_id: "2222222222",
+          mod_name: "Mod Beta",
+          source_files: ["Extras/b_types.xml"],
+          total_items: 3,
+          missing_items: 2,
+          target_folder: "custom",
+          suggested_file: "mod_b.xml",
+          registered_path: "custom/mod_b.xml",
+          deferred: modDeferred,
+          deferred_count: modDeferred ? 2 : 0,
+          deferred_by: modDeferred ? "adm" : undefined,
+          defer_group: "mod_items_not_in_economy:insert:custom/mod_b.xml",
+          fingerprints: ["fp-b1", "fp-b2"],
+          pending_problems: [
+            { fingerprint: "fp-b1", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B1", deferred: modDeferred },
+            { fingerprint: "fp-b2", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B2", deferred: modDeferred },
+          ],
+        },
+      ],
+    });
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-admin",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/validate/defer") && init?.method === "POST") {
+        deferPayload = JSON.parse(String(init.body ?? "{}"));
+        modDeferred = true;
+        return jsonResp({
+          count: 2,
+          deferred: [
+            { fingerprint: "fp-b1", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B1", marked_by: "adm", marked_at: 10 },
+            { fingerprint: "fp-b2", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B2", marked_by: "adm", marked_at: 10 },
+          ],
+        });
+      }
+      if (url.includes("/content/validate/undefer") && init?.method === "POST") {
+        undeferPayload = JSON.parse(String(init.body ?? "{}"));
+        modDeferred = false;
+        return jsonResp({ removed_count: 2, removed_fingerprints: ["fp-b1", "fp-b2"] });
+      }
+      if (url.includes("/content/economy-core")) return jsonResp(makeCore());
+      if (url.includes("/content/types")) return jsonResp(sampleTypes);
+      return jsonResp({});
+    });
+
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Marcar como pendente: Mod Beta" }));
+    expect(deferPayload).toEqual({
+      items: [
+        { fingerprint: "fp-b1", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B1" },
+        { fingerprint: "fp-b2", rule: "mod_items_not_in_economy", file_path: "custom/mod_b.xml", item_key: "B2" },
+      ],
+    });
+    expect(await screen.findByText("pendente")).toBeTruthy();
+
+    await user.click(await screen.findByRole("button", { name: "Desmarcar pendente: Mod Beta" }));
+    expect(undeferPayload).toEqual({ fingerprints: ["fp-b1", "fp-b2"] });
+    await waitFor(() => {
+      expect(screen.queryByText("pendente")).toBeNull();
+    });
+
+    // Modo Viewer: exibe badge pendente mas oculta botões de mutação do mod
+    cleanup();
+    modDeferred = true;
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-v",
+          name: "leitor",
+          has_totp: false,
+          global_role: "viewer",
+          max_role: "viewer",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/economy-core")) return jsonResp(makeCore());
+      if (url.includes("/content/types")) return jsonResp(sampleTypes);
+      return jsonResp({});
+    });
+    renderPage();
+    expect(await screen.findByText("pendente")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Mesclar no rascunho/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Desmarcar pendente/ })).toBeNull();
+
+    // Erros 403, 409 e 503 preservam o estado da tela
+    cleanup();
+    modDeferred = false;
+    let nextStatus = 403;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-admin",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/validate/defer") && init?.method === "POST") {
+        return jsonResp({ error: `erro ${nextStatus}` }, nextStatus);
+      }
+      if (url.includes("/content/economy-core")) return jsonResp(makeCore());
+      if (url.includes("/content/types")) return jsonResp(sampleTypes);
+      return jsonResp({});
+    });
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Marcar como pendente: Mod Beta" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Acesso restrito (403)");
+    expect(screen.getByText("Mod Beta")).toBeTruthy();
+
+    nextStatus = 409;
+    await user.click(screen.getByRole("button", { name: "Marcar como pendente: Mod Beta" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Conflito (409)");
+
+    nextStatus = 503;
+    await user.click(screen.getByRole("button", { name: "Marcar como pendente: Mod Beta" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Serviço indisponível (503)");
+    expect(screen.getByText("Mod Beta")).toBeTruthy();
   });
 });

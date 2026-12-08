@@ -545,6 +545,7 @@ export interface Problem {
   message: string;
   fingerprint?: string;
   item_key?: string;
+  defer_group?: string;
   deferred?: boolean;
   deferred_by?: string;
   deferred_at?: number;
@@ -564,6 +565,39 @@ export interface ValidatorPendingRule {
   marked_at: number;
 }
 
+export interface DeferProblemItem {
+  fingerprint?: string;
+  rule?: string;
+  file_path?: string;
+  item_key?: string;
+  reason?: string;
+}
+
+export interface DeferProblemsRequest {
+  defer_group?: string;
+  fingerprints?: string[];
+  items?: DeferProblemItem[];
+  reason?: string;
+}
+
+export interface DeferProblemsResult {
+  defer_group?: string;
+  count: number;
+  deferred: ValidatorPendingRule[];
+}
+
+export interface UndeferProblemsRequest {
+  fingerprint?: string;
+  defer_group?: string;
+  fingerprints?: string[];
+}
+
+export interface UndeferProblemsResult {
+  defer_group?: string;
+  removed_count: number;
+  removed_fingerprints: string[];
+}
+
 export interface ValidatorUndeferResponse {
   fingerprint: string;
   removed: boolean;
@@ -579,11 +613,25 @@ export function deferValidatorProblem(
   });
 }
 
+export function deferValidatorProblems(slug: string, body: DeferProblemsRequest): Promise<DeferProblemsResult> {
+  return api<DeferProblemsResult>(`/v1/instances/${encodeURIComponent(slug)}/content/validate/defer`, {
+    method: "POST",
+    body,
+  });
+}
+
 export function undeferValidatorProblem(slug: string, fingerprint: string): Promise<ValidatorUndeferResponse> {
   return api<ValidatorUndeferResponse>(
     `/v1/instances/${encodeURIComponent(slug)}/content/validate/defer/${encodeURIComponent(fingerprint)}`,
     { method: "DELETE" },
   );
+}
+
+export function undeferValidatorProblems(slug: string, body: UndeferProblemsRequest): Promise<UndeferProblemsResult> {
+  return api<UndeferProblemsResult>(`/v1/instances/${encodeURIComponent(slug)}/content/validate/undefer`, {
+    method: "POST",
+    body,
+  });
 }
 
 export interface DraftStatus {
@@ -804,6 +852,18 @@ export interface EconomyCoreChainSummary {
   overrides: Array<{ name: string; previous_file: string; previous_line: number; file: string; line: number }>;
 }
 
+export interface EconomyCoreModPendingProblem {
+  fingerprint: string;
+  rule: string;
+  file_path: string;
+  item_key?: string;
+  defer_group?: string;
+  deferred: boolean;
+  deferred_by?: string;
+  deferred_at?: number;
+  defer_reason?: string;
+}
+
 export interface EconomyCoreModCandidate {
   mod_id: string;
   mod_name: string;
@@ -813,6 +873,14 @@ export interface EconomyCoreModCandidate {
   target_folder: string;
   suggested_file: string;
   registered_path?: string;
+  deferred?: boolean;
+  deferred_count?: number;
+  deferred_by?: string;
+  deferred_at?: number;
+  defer_reason?: string;
+  defer_group?: string;
+  fingerprints?: string[];
+  pending_problems?: EconomyCoreModPendingProblem[];
 }
 
 export interface EconomyCoreView {

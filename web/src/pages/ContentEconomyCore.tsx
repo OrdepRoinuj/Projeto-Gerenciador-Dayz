@@ -4,12 +4,16 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   ApiError,
+  deferValidatorProblems,
   getEconomyCore,
   importModTypes,
   saveEconomyCoreCE,
   saveRootClass,
   splitTypes,
+  undeferValidatorProblems,
   type CEFileType,
+  type EconomyCoreModCandidate,
+  type EconomyCoreView,
   type TypesView,
 } from "../api";
 import { useAuth } from "../auth";
@@ -84,6 +88,7 @@ export function ContentEconomyCore() {
   // Seção 1B: nomes/pastas editáveis por mod para consolidação em arquivo único
   const [modFolders, setModFolders] = useState<Record<string, string>>({});
   const [modFiles, setModFiles] = useState<Record<string, string>>({});
+  const [activeModAction, setActiveModAction] = useState<string | null>(null);
 
   const [feedback, setFeedback] = useState<{ text: string; files: string[] } | null>(null);
 
@@ -160,8 +165,33 @@ export function ContentEconomyCore() {
         draft_rev: draftRev,
       }),
     onSuccess: (res, vars) => {
+      setActiveModAction(null);
       const actionLabel = res.merged ? "mesclado(s)" : "consolidado(s)";
       const skippedPart = res.skipped_count > 0 ? ` (${res.skipped_count} já existente(s) preservado(s))` : "";
+      qc.setQueryData<EconomyCoreView>(["content", slug, "economy-core"], (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          draft_rev: res.draft_rev,
+          in_draft: prev.in_draft || res.files.includes("cfgeconomycore.xml"),
+          mod_candidates: prev.mod_candidates?.map((item) =>
+            item.mod_id === vars.mod_id
+              ? {
+                  ...item,
+                  missing_items: 0,
+                  registered_path: res.target_path,
+                  deferred: false,
+                  deferred_count: 0,
+                  deferred_by: undefined,
+                  deferred_at: undefined,
+                  defer_reason: undefined,
+                  fingerprints: [],
+                  pending_problems: [],
+                }
+              : item,
+          ),
+        };
+      });
       setFeedback({
         text: `Mod ${vars.mod_name}: ${res.added_count} item(ns) ${actionLabel} em ${res.target_path}${skippedPart}`,
         files: res.files,
@@ -169,6 +199,112 @@ export function ContentEconomyCore() {
       invalidate();
     },
     onError: (e) => {
+      setActiveModAction(null);
+      if (e instanceof ApiError && e.status === 409) invalidate();
+    },
+  });
+
+  const modDeferMut = useMutation({
+    mutationFn: (mod: EconomyCoreModCandidate) => {
+      const items = (mod.pending_problems ?? []).map((pp) => ({
+        fingerprint: pp.fingerprint,
+        rule: pp.rule,
+        file_path: pp.file_path,
+        item_key: pp.item_key,
+      }));
+      if (items.length > 0) {
+        return deferValidatorProblems(slug, { items });
+      }
+      return deferValidatorProblems(slug, { fingerprints: mod.fingerprints ?? [] });
+    },
+    onSuccess: (res, mod) => {
+      setActiveModAction(null);
+      const byFP = new Map(res.deferred.map((d) => [d.fingerprint, d]));
+      const latest = res.deferred[0];
+      qc.setQueryData<EconomyCoreView>(["content", slug, "economy-core"], (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          mod_candidates: prev.mod_candidates?.map((item) =>
+            item.mod_id === mod.mod_id
+              ? {
+                  ...item,
+                  deferred: true,
+                  deferred_count: res.count,
+                  deferred_by: latest?.marked_by ?? item.deferred_by,
+                  deferred_at: latest?.marked_at ?? item.deferred_at,
+                  defer_reason: latest?.reason ?? item.defer_reason,
+                  pending_problems: item.pending_problems?.map((pp) => {
+                    const hit = byFP.get(pp.fingerprint);
+                    return hit
+                      ? {
+                          ...pp,
+                          deferred: true,
+                          deferred_by: hit.marked_by,
+                          deferred_at: hit.marked_at,
+                          defer_reason: hit.reason,
+                        }
+                      : { ...pp, deferred: true };
+                  }),
+                }
+              : item,
+          ),
+        };
+      });
+      setFeedback({
+        text: `Mod ${mod.mod_name}: ${res.count} pendência(s) marcada(s) no Validador.`,
+        files: [],
+      });
+      invalidate();
+    },
+    onError: (e) => {
+      setActiveModAction(null);
+      if (e instanceof ApiError && e.status === 409) invalidate();
+    },
+  });
+
+  const modUndeferMut = useMutation({
+    mutationFn: (mod: EconomyCoreModCandidate) => {
+      const fps = mod.fingerprints?.length
+        ? mod.fingerprints
+        : (mod.pending_problems ?? []).map((pp) => pp.fingerprint);
+      return undeferValidatorProblems(slug, { fingerprints: fps });
+    },
+    onSuccess: (res, mod) => {
+      setActiveModAction(null);
+      qc.setQueryData<EconomyCoreView>(["content", slug, "economy-core"], (prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          mod_candidates: prev.mod_candidates?.map((item) =>
+            item.mod_id === mod.mod_id
+              ? {
+                  ...item,
+                  deferred: false,
+                  deferred_count: 0,
+                  deferred_by: undefined,
+                  deferred_at: undefined,
+                  defer_reason: undefined,
+                  pending_problems: item.pending_problems?.map((pp) => ({
+                    ...pp,
+                    deferred: false,
+                    deferred_by: undefined,
+                    deferred_at: undefined,
+                    defer_reason: undefined,
+                  })),
+                }
+              : item,
+          ),
+        };
+      });
+      setFeedback({
+        text: `Mod ${mod.mod_name}: ${res.removed_count} pendência(s) desmarcada(s) no Validador.`,
+        files: [],
+      });
+      invalidate();
+    },
+    onError: (e) => {
+      setActiveModAction(null);
       if (e instanceof ApiError && e.status === 409) invalidate();
     },
   });
@@ -209,7 +345,16 @@ export function ContentEconomyCore() {
     splitMut.mutate();
   };
 
-  const mutErr = ceMut.error ?? rcMut.error ?? splitMut.error ?? modImportMut.error;
+  const resetModMutationErrors = () => {
+    modImportMut.reset();
+    modDeferMut.reset();
+    modUndeferMut.reset();
+    setFeedback(null);
+  };
+
+  const modBusy = modImportMut.isPending || modDeferMut.isPending || modUndeferMut.isPending;
+  const mutErr =
+    ceMut.error ?? rcMut.error ?? splitMut.error ?? modImportMut.error ?? modDeferMut.error ?? modUndeferMut.error;
 
   return (
     <>
@@ -241,8 +386,14 @@ export function ContentEconomyCore() {
 
       {feedback && (
         <div className="card notice" role="status">
-          <strong>{feedback.text}</strong> · rascunho atualizado em {feedback.files.join(", ")}. Revise e publique em{" "}
-          <Link to={`/content/${encodeURIComponent(slug)}/publish`}>Publicar / Diff</Link> (lembre-se de reiniciar o DayZServer após publicar).
+          <strong>{feedback.text}</strong>
+          {feedback.files.length > 0 && (
+            <>
+              {" "}
+              · rascunho atualizado em {feedback.files.join(", ")}. Revise e publique em{" "}
+              <Link to={`/content/${encodeURIComponent(slug)}/publish`}>Publicar / Diff</Link> (lembre-se de reiniciar o DayZServer após publicar).
+            </>
+          )}
         </div>
       )}
 
@@ -365,10 +516,22 @@ export function ContentEconomyCore() {
                   const folderVal = modFolders[m.mod_id] ?? m.target_folder;
                   const fileVal = modFiles[m.mod_id] ?? m.suggested_file;
                   const preview = previewRelPath(folderVal, fileVal);
+                  const isMerged = m.missing_items === 0;
+                  const isDeferredMod = Boolean(m.deferred);
+                  const pendingFPs = m.fingerprints?.length
+                    ? m.fingerprints
+                    : (m.pending_problems ?? []).map((pp) => pp.fingerprint);
+                  const canTogglePending = canEdit && m.missing_items > 0 && pendingFPs.length > 0;
+                  const isImportingThis = activeModAction === `import:${m.mod_id}` && modImportMut.isPending;
+                  const isDeferringThis = activeModAction === `defer:${m.mod_id}` && modDeferMut.isPending;
+                  const isUndeferringThis = activeModAction === `undefer:${m.mod_id}` && modUndeferMut.isPending;
                   return (
                     <div key={m.mod_id} className="eco-folder-card stack">
                       <div className="eco-folder-head">
-                        <span className="strong">{m.mod_name}</span>
+                        <span className="strong">
+                          {m.mod_name}{" "}
+                          {isDeferredMod && <span className="badge pending">pendente</span>}
+                        </span>
                         <span className="small muted">
                           {m.source_files.length} XML(s) no mod · {m.total_items} item(ns) ·{" "}
                           {m.missing_items > 0 ? `${m.missing_items} ausente(s)` : "todos já na economia"}
@@ -382,6 +545,13 @@ export function ContentEconomyCore() {
                             · <span className="badge ok">registrado: {m.registered_path}</span>
                           </>
                         )}
+                        {isDeferredMod && (m.deferred_by || m.defer_reason) && (
+                          <>
+                            {" "}
+                            · Pendente{m.deferred_by ? ` por ${m.deferred_by}` : ""}
+                            {m.defer_reason ? ` (${m.defer_reason})` : ""}
+                          </>
+                        )}
                       </div>
                       {canEdit && (
                         <form
@@ -389,6 +559,9 @@ export function ContentEconomyCore() {
                           aria-label={`Consolidar types do mod ${m.mod_name}`}
                           onSubmit={(e) => {
                             e.preventDefault();
+                            if (isMerged) return;
+                            resetModMutationErrors();
+                            setActiveModAction(`import:${m.mod_id}`);
                             modImportMut.mutate({
                               mod_id: m.mod_id,
                               mod_name: m.mod_name,
@@ -401,26 +574,60 @@ export function ContentEconomyCore() {
                             aria-label={`Pasta destino para ${m.mod_name}`}
                             placeholder="custom"
                             value={folderVal}
+                            disabled={isMerged || modBusy}
                             onChange={(e) => setModFolders((prev) => ({ ...prev, [m.mod_id]: e.target.value }))}
                           />
                           <input
                             aria-label={`Nome do arquivo para ${m.mod_name}`}
                             placeholder="nome_do_mod.xml"
                             value={fileVal}
+                            disabled={isMerged || modBusy}
                             onChange={(e) => setModFiles((prev) => ({ ...prev, [m.mod_id]: e.target.value }))}
                             required
                           />
                           <button
                             type="submit"
                             className="btn primary-btn"
-                            disabled={modImportMut.isPending || !fileVal.trim()}
+                            disabled={modBusy || isMerged || !fileVal.trim()}
                           >
-                            {modImportMut.isPending
+                            {isImportingThis
                               ? "Consolidando…"
-                              : m.registered_path
-                                ? "Mesclar no rascunho"
-                                : "Incluir no rascunho"}
+                              : isMerged
+                                ? "Mesclado no rascunho"
+                                : m.registered_path
+                                  ? "Mesclar no rascunho"
+                                  : "Incluir no rascunho"}
                           </button>
+                          {canTogglePending && !isDeferredMod && (
+                            <button
+                              type="button"
+                              className="btn"
+                              aria-label={`Marcar como pendente: ${m.mod_name}`}
+                              disabled={modBusy}
+                              onClick={() => {
+                                resetModMutationErrors();
+                                setActiveModAction(`defer:${m.mod_id}`);
+                                modDeferMut.mutate(m);
+                              }}
+                            >
+                              {isDeferringThis ? "Marcando…" : "Marcar como pendente"}
+                            </button>
+                          )}
+                          {canTogglePending && isDeferredMod && (
+                            <button
+                              type="button"
+                              className="btn"
+                              aria-label={`Desmarcar pendente: ${m.mod_name}`}
+                              disabled={modBusy}
+                              onClick={() => {
+                                resetModMutationErrors();
+                                setActiveModAction(`undefer:${m.mod_id}`);
+                                modUndeferMut.mutate(m);
+                              }}
+                            >
+                              {isUndeferringThis ? "Desmarcando…" : "Desmarcar pendente"}
+                            </button>
+                          )}
                         </form>
                       )}
                     </div>

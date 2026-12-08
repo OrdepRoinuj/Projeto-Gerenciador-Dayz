@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   deferValidatorProblem,
+  deferValidatorProblems,
   undeferValidatorProblem,
   type DraftStatus,
   type Problem,
@@ -18,7 +19,7 @@ import { useDialogs } from "../components/Dialogs";
 type FilterTab = "all" | "error" | "warning" | "pending";
 
 interface MutationFeedback {
-  kind: "fix" | "fix_group" | "remove" | "defer" | "undefer";
+  kind: "fix" | "fix_group" | "remove" | "defer" | "defer_group" | "undefer";
   count: number;
   files: string[];
   detail?: string;
@@ -189,6 +190,40 @@ export function ContentValidate() {
     },
   });
 
+  const deferGroupMutation = useMutation({
+    mutationFn: async (vars: { deferGroup: string; count: number; detail: string }) => {
+      const res = await deferValidatorProblems(slug, { defer_group: vars.deferGroup });
+      return { res, vars };
+    },
+    onSuccess: ({ res, vars }) => {
+      setActiveActionKey(null);
+      const byFP = new Map(res.deferred.map((d) => [d.fingerprint, d]));
+      const fallbackMeta = res.deferred[0];
+      qc.setQueryData<Problem[]>(["content", slug, "validate"], (prev) =>
+        prev?.map((p) => {
+          if (p.rule === "syntax") return p;
+          const hit = p.fingerprint ? byFP.get(p.fingerprint) : undefined;
+          if (!hit && (isDeferred(p) || p.defer_group !== vars.deferGroup)) return p;
+          return {
+            ...p,
+            deferred: true,
+            deferred_by: hit?.marked_by ?? fallbackMeta?.marked_by ?? p.deferred_by,
+            deferred_at: hit?.marked_at ?? fallbackMeta?.marked_at ?? p.deferred_at,
+            defer_reason: hit?.reason ?? fallbackMeta?.reason ?? p.defer_reason,
+          };
+        }),
+      );
+      setFeedback({ kind: "defer_group", count: res.count || vars.count, files: [], detail: vars.detail });
+      void qc.invalidateQueries({ queryKey: ["content", slug] });
+    },
+    onError: (e) => {
+      setActiveActionKey(null);
+      if (e instanceof ApiError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ["content", slug] });
+      }
+    },
+  });
+
   const undeferMutation = useMutation({
     mutationFn: async (vars: { fingerprint: string; detail: string }) => {
       const res = await undeferValidatorProblem(slug, vars.fingerprint);
@@ -228,6 +263,15 @@ export function ContentValidate() {
     for (const p of ps) {
       if (isDeferred(p) || !p.fix?.fix_group) continue;
       counts.set(p.fix.fix_group, (counts.get(p.fix.fix_group) ?? 0) + 1);
+    }
+    return counts;
+  }, [ps]);
+
+  const deferGroupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of ps) {
+      if (isDeferred(p) || p.rule === "syntax" || !p.defer_group) continue;
+      counts.set(p.defer_group, (counts.get(p.defer_group) ?? 0) + 1);
     }
     return counts;
   }, [ps]);
@@ -321,6 +365,7 @@ export function ContentValidate() {
   const resetMutationErrors = () => {
     applyMutation.reset();
     deferMutation.reset();
+    deferGroupMutation.reset();
     undeferMutation.reset();
     setFeedback(null);
   };
@@ -367,6 +412,13 @@ export function ContentValidate() {
     deferMutation.mutate({ fingerprint: p.fingerprint, rule: p.rule, detail: p.message });
   };
 
+  const markPendingGroup = (deferGroup: string, count: number, detail: string) => {
+    if (!deferGroup || deferGroup === "syntax") return;
+    resetMutationErrors();
+    setActiveActionKey(`defer-group:${deferGroup}`);
+    deferGroupMutation.mutate({ deferGroup, count, detail });
+  };
+
   const unmarkPending = (p: Problem) => {
     if (!p.fingerprint) return;
     resetMutationErrors();
@@ -374,8 +426,9 @@ export function ContentValidate() {
     undeferMutation.mutate({ fingerprint: p.fingerprint, detail: p.message });
   };
 
-  const busy = applyMutation.isPending || deferMutation.isPending || undeferMutation.isPending;
-  const mutationError = applyMutation.error ?? deferMutation.error ?? undeferMutation.error;
+  const busy =
+    applyMutation.isPending || deferMutation.isPending || deferGroupMutation.isPending || undeferMutation.isPending;
+  const mutationError = applyMutation.error ?? deferMutation.error ?? deferGroupMutation.error ?? undeferMutation.error;
 
   return (
     <>
@@ -434,6 +487,10 @@ export function ContentValidate() {
           {feedback.kind === "defer" ? (
             <>
               <strong>Achado marcado como pendente:</strong> {feedback.detail}. Ele não bloqueará a publicação até ser desmarcado.
+            </>
+          ) : feedback.kind === "defer_group" ? (
+            <>
+              <strong>{feedback.count} achado(s) semelhante(s) marcado(s) como pendente:</strong> {feedback.detail}. Eles não bloquearão a publicação até serem desmarcados.
             </>
           ) : feedback.kind === "undefer" ? (
             <>
@@ -572,7 +629,10 @@ export function ContentValidate() {
               const isApplyingThis = p.fix ? activeActionKey === `fix:${p.fix.id}` && busy : false;
               const groupCount = p.fix?.fix_group && !pending ? (fixGroupCounts.get(p.fix.fix_group) ?? 0) : 0;
               const isApplyingGroup = p.fix?.fix_group ? activeActionKey === `group:${p.fix.fix_group}` && busy : false;
+              const deferGroupCount =
+                p.defer_group && !pending && !isSyntax ? (deferGroupCounts.get(p.defer_group) ?? 0) : 0;
               const isDeferringThis = p.fingerprint ? activeActionKey === `defer:${p.fingerprint}` && busy : false;
+              const isDeferringGroup = p.defer_group ? activeActionKey === `defer-group:${p.defer_group}` && busy : false;
               const isUndeferringThis = p.fingerprint ? activeActionKey === `undefer:${p.fingerprint}` && busy : false;
               const isModDirectInsert = p.rule === "mod_items_not_in_economy" && !p.path.startsWith("@");
 
@@ -713,6 +773,17 @@ export function ContentValidate() {
                               onClick={() => markPending(p)}
                             >
                               {isDeferringThis ? "Marcando…" : "Marcar como pendente"}
+                            </button>
+                          )}
+                          {!pending && !isSyntax && p.defer_group && deferGroupCount > 1 && (
+                            <button
+                              type="button"
+                              className="btn defs-add-btn validate-apply-btn"
+                              aria-label={`Pendente semelhantes (${deferGroupCount}): ${p.message}`}
+                              disabled={busy}
+                              onClick={() => markPendingGroup(p.defer_group!, deferGroupCount, p.message)}
+                            >
+                              {isDeferringGroup ? "Marcando…" : `Pendente semelhantes (${deferGroupCount})`}
                             </button>
                           )}
                         </div>

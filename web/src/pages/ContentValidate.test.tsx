@@ -495,4 +495,139 @@ describe("ContentValidate (/content/:slug/validate)", () => {
     expect(alert.textContent).toContain("Serviço indisponível (503)");
     expect(screen.getByRole("link", { name: /BadZero: lifetime/ })).toBeTruthy();
   });
+
+  it("exibe Pendente semelhantes (N), move todos imediatamente para Pendentes antes do refetch, oculta em syntax/Viewer e trata 403/409/503", async () => {
+    const user = userEvent.setup();
+    const initialProblems: Problem[] = [
+      {
+        rule: "type_invalid",
+        path: "db/types.xml",
+        line: 10,
+        severity: "error",
+        fingerprint: "fp-life-1",
+        item_key: "BadZero:lifetime",
+        defer_group: "type_invalid:lifetime",
+        message: 'BadZero: lifetime invalido "0" (precisa ser > 0)',
+      },
+      {
+        rule: "type_invalid",
+        path: "custom/ce_types.xml",
+        line: 5,
+        severity: "error",
+        fingerprint: "fp-life-2",
+        item_key: "BadNeg:lifetime",
+        defer_group: "type_invalid:lifetime",
+        message: 'BadNeg: lifetime invalido "-10" (precisa ser > 0)',
+      },
+      {
+        rule: "syntax",
+        path: "db/events.xml",
+        line: 4,
+        severity: "error",
+        fingerprint: "fp-syn-1",
+        message: "XML malformado em events.xml",
+      },
+      {
+        rule: "syntax",
+        path: "cfgweather.xml",
+        line: 2,
+        severity: "error",
+        fingerprint: "fp-syn-2",
+        message: "XML malformado em cfgweather.xml",
+      },
+    ];
+
+    let validateCalls = 0;
+    let deferBatchPayload: unknown = null;
+    let resolveRefetch: ((res: Response) => void) | null = null;
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate/defer") && init?.method === "POST") {
+        deferBatchPayload = JSON.parse(String(init.body ?? "{}"));
+        return jsonResp({
+          defer_group: "type_invalid:lifetime",
+          count: 2,
+          deferred: [
+            { fingerprint: "fp-life-1", rule: "type_invalid", file_path: "db/types.xml", item_key: "BadZero:lifetime", marked_by: "admin", marked_at: 200 },
+            { fingerprint: "fp-life-2", rule: "type_invalid", file_path: "custom/ce_types.xml", item_key: "BadNeg:lifetime", marked_by: "admin", marked_at: 200 },
+          ],
+        });
+      }
+      if (url.includes("/content/validate")) {
+        validateCalls++;
+        if (validateCalls === 1) return jsonResp(initialProblems);
+        // Refetch em aberto (Promise pendente) para provar movimentação imediata para Pendentes
+        return new Promise<Response>((resolve) => {
+          resolveRefetch = resolve;
+        });
+      }
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    // Erros de sintaxe nunca exibem botão de pendente (nem unitário nem semelhantes)
+    const batchBtns = await screen.findAllByRole("button", { name: /Pendente semelhantes \(2\)/ });
+    expect(batchBtns).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /Marcar como pendente: XML malformado/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Pendente semelhantes.*XML malformado/ })).toBeNull();
+
+    // Filtra aba Erros (4 erros antes) e clica em Pendente semelhantes (2)
+    await user.click(screen.getByRole("tab", { name: "Erros (4)" }));
+    await user.click(screen.getByRole("button", { name: /Pendente semelhantes \(2\): BadZero/ }));
+
+    expect(deferBatchPayload).toEqual({ defer_group: "type_invalid:lifetime" });
+
+    // Antes do refetch concluir, os 2 achados saíram de Erros e já aparecem em Pendentes (2)
+    expect(await screen.findByRole("tab", { name: "Erros (2)" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Pendentes (2)" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /BadZero: lifetime/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /BadNeg: lifetime/ })).toBeNull();
+
+    await user.click(screen.getByRole("tab", { name: "Pendentes (2)" }));
+    expect(screen.getByRole("link", { name: /BadZero: lifetime/ })).toBeTruthy();
+    expect(screen.getByRole("link", { name: /BadNeg: lifetime/ })).toBeTruthy();
+    expect(resolveRefetch).not.toBeNull();
+
+    // Modo Viewer oculta Pendente semelhantes
+    cleanup();
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("viewer"));
+      if (url.includes("/content/validate")) return jsonResp(initialProblems);
+      return jsonResp({});
+    });
+    renderApp();
+    expect(await screen.findByText(/BadZero: lifetime/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Pendente semelhantes/ })).toBeNull();
+
+    // Erros 403, 409 e 503 preservam os achados na tela
+    cleanup();
+    let errStatus = 403;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate/defer") && init?.method === "POST") {
+        return jsonResp({ error: `falha ${errStatus}` }, errStatus);
+      }
+      if (url.includes("/content/validate")) return jsonResp(initialProblems);
+      return jsonResp({});
+    });
+    renderApp();
+
+    await user.click(await screen.findByRole("button", { name: /Pendente semelhantes \(2\): BadZero/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Acesso restrito (403)");
+    expect(screen.getByText(/BadZero: lifetime/)).toBeTruthy();
+
+    errStatus = 409;
+    await user.click(screen.getByRole("button", { name: /Pendente semelhantes \(2\): BadZero/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Conflito (409)");
+
+    errStatus = 503;
+    await user.click(screen.getByRole("button", { name: /Pendente semelhantes \(2\): BadZero/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Serviço indisponível (503)");
+    expect(screen.getByText(/BadZero: lifetime/)).toBeTruthy();
+  });
 });
