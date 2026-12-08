@@ -22,6 +22,9 @@ type ContentControl interface {
 	Drop(ctx context.Context, id, rel string, expectRev int64, by string) (int64, error)
 	Discard(ctx context.Context, id string) (int64, error)
 	Validate(ctx context.Context, id string) ([]content.Problem, error)
+	DeferProblem(ctx context.Context, id string, req content.DeferProblemRequest, by string) (content.ValidatorPendingRule, error)
+	UndeferProblem(ctx context.Context, id, fingerprint string) (bool, error)
+	ListDeferredProblems(ctx context.Context, id string) ([]content.ValidatorPendingRule, error)
 	EconomyHealth(ctx context.Context, id string) (content.EconomyHealthReport, error)
 	Definitions(ctx context.Context, id string) (content.DefinitionsView, error)
 	FindDefinitionUsages(ctx context.Context, id, kind, name string) (content.DefinitionUsages, error)
@@ -42,6 +45,7 @@ type ContentControl interface {
 	History(ctx context.Context, id, rel string) ([]content.Revision, error)
 	Revert(ctx context.Context, id, revisionID, batchID, by string) (int64, []string, error)
 	ApplyFixes(ctx context.Context, id string, ids []string, expectRev int64, by string) (int64, []string, error)
+	ApplyFixGroup(ctx context.Context, id, fixGroup string, expectRev int64, by string) (int64, []string, error)
 	Catalog(ctx context.Context, id, q string) ([]content.Item, error)
 	Types(ctx context.Context, id string) (content.TypesView, error)
 	PatchTypes(ctx context.Context, id string, changes []content.TypeChange, expectRev int64, by string) (int64, []string, error)
@@ -84,7 +88,14 @@ type TypesPatch struct {
 // ContentFix e o corpo de POST .../content/fix.
 type ContentFix struct {
 	FixIDs   []string `json:"fix_ids"`
+	FixGroup string   `json:"fix_group,omitempty"`
 	DraftRev int64    `json:"draft_rev"`
+}
+
+// ValidatorUndeferResponse e a resposta de DELETE .../content/validate/defer/{fingerprint}.
+type ValidatorUndeferResponse struct {
+	Fingerprint string `json:"fingerprint"`
+	Removed     bool   `json:"removed"`
 }
 
 // ContentPublish e o corpo de POST .../content/publish.
@@ -128,6 +139,8 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/instances/{id}/content/file", s.contentSave)
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/file", s.contentDrop)
 	mux.HandleFunc("GET /v1/instances/{id}/content/validate", s.contentValidate)
+	mux.HandleFunc("POST /v1/instances/{id}/content/validate/defer", s.contentValidateDefer)
+	mux.HandleFunc("DELETE /v1/instances/{id}/content/validate/defer/{fingerprint}", s.contentValidateUndefer)
 	mux.HandleFunc("GET /v1/instances/{id}/content/health", s.contentHealth)
 	mux.HandleFunc("GET /v1/instances/{id}/content/definitions", s.contentDefinitions)
 	mux.HandleFunc("GET /v1/instances/{id}/content/definitions/usages", s.contentDefinitionUsages)
@@ -358,8 +371,26 @@ func (s *Server) contentFix(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	rev, files, err := s.Content.ApplyFixes(s.opCtx(), id, req.FixIDs, req.DraftRev, actorOf(r))
-	s.record(r, id, "content.fix", err, map[string]any{"fix_ids": req.FixIDs, "files": files})
+	group := strings.TrimSpace(req.FixGroup)
+	if group != "" && len(req.FixIDs) > 0 {
+		writeErr(w, cli.Codef(cli.ExitUsage, "informe fix_ids ou fix_group, nao ambos"))
+		return
+	}
+	var (
+		rev   int64
+		files []string
+		err   error
+	)
+	if group != "" {
+		rev, files, err = s.Content.ApplyFixGroup(s.opCtx(), id, group, req.DraftRev, actorOf(r))
+	} else {
+		rev, files, err = s.Content.ApplyFixes(s.opCtx(), id, req.FixIDs, req.DraftRev, actorOf(r))
+	}
+	meta := map[string]any{"fix_ids": req.FixIDs, "files": files}
+	if group != "" {
+		meta["fix_group"] = group
+	}
+	s.record(r, id, "content.fix", err, meta)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -395,6 +426,56 @@ func (s *Server) contentValidate(w http.ResponseWriter, r *http.Request) {
 		ps = []content.Problem{}
 	}
 	writeJSON(w, http.StatusOK, ps)
+}
+
+func (s *Server) contentValidateDefer(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.DeferProblemRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.DeferProblem(s.opCtx(), id, req, actorOf(r))
+	fp := res.Fingerprint
+	if fp == "" {
+		fp = strings.TrimSpace(req.Fingerprint)
+	}
+	rule := res.Rule
+	if rule == "" {
+		rule = strings.TrimSpace(req.Rule)
+	}
+	s.record(r, id, "content.validator_defer", err, map[string]any{
+		"fingerprint": fp,
+		"rule":        rule,
+		"file_path":   res.FilePath,
+		"item_key":    res.ItemKey,
+		"reason":      res.Reason,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentValidateUndefer(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	id := r.PathValue("id")
+	fp := strings.TrimSpace(r.PathValue("fingerprint"))
+	removed, err := s.Content.UndeferProblem(s.opCtx(), id, fp)
+	s.record(r, id, "content.validator_undefer", err, map[string]any{
+		"fingerprint": fp,
+		"removed":     removed,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ValidatorUndeferResponse{Fingerprint: fp, Removed: removed})
 }
 
 // contentHealth devolve o relatorio somente leitura de Saude da Economia (spec §13.8 / CR-002).
@@ -711,7 +792,7 @@ func (s *Server) contentPublish(w http.ResponseWriter, r *http.Request) {
 		err = run(s.opCtx())
 	}
 	s.record(r, id, "content.publish", err, map[string]any{"batch_id": res.BatchID, "files": res.Files, "pending": res.Pending,
-		"restart": req.Restart, "conflicts": res.Conflicts})
+		"restart": req.Restart, "conflicts": res.Conflicts, "deferred_errors": res.DeferredErrors})
 	if err != nil {
 		writeErrDetails(w, err, res)
 		return

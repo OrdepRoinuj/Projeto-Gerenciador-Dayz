@@ -2,6 +2,8 @@ package content
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	iofs "io/fs"
@@ -46,12 +48,44 @@ const (
 	playerSpawnsFile      = "cfgplayerspawnpoints.xml"
 	spawnableFile         = "cfgspawnabletypes.xml"
 	randomPresetsFile     = "cfgrandompresets.xml"
+	defaultSafeLifetime   = "3888000"
 )
 
 // Fix e uma correcao automatica proposta. Ela so altera o rascunho (spec §13.5).
 type Fix struct {
-	ID          string `json:"id"`
-	Description string `json:"description"`
+	ID             string `json:"id"`
+	Description    string `json:"description"`
+	FixGroup       string `json:"fix_group,omitempty"`
+	SuggestedValue string `json:"suggested_value,omitempty"`
+}
+
+// ValidatorPendingRule representa uma regra do validador marcada como pendente na instancia.
+type ValidatorPendingRule struct {
+	Fingerprint string `json:"fingerprint"`
+	Rule        string `json:"rule"`
+	FilePath    string `json:"file_path"`
+	ItemKey     string `json:"item_key,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	MarkedBy    string `json:"marked_by"`
+	MarkedAt    int64  `json:"marked_at"`
+}
+
+// DeferProblemRequest descreve a solicitacao para marcar um problema do validador como pendente.
+type DeferProblemRequest struct {
+	Fingerprint string `json:"fingerprint"`
+	Rule        string `json:"rule,omitempty"`
+	FilePath    string `json:"file_path,omitempty"`
+	ItemKey     string `json:"item_key,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// problemFingerprint gera um identificador estavel e independente de numero de linha.
+func problemFingerprint(rule, filePath, itemKey string) string {
+	normRule := lower(strings.TrimSpace(rule))
+	normPath := lower(strings.TrimSpace(strings.ReplaceAll(filePath, `\`, "/")))
+	normItem := lower(strings.TrimSpace(itemKey))
+	sum := sha256.Sum256([]byte(normRule + "\x00" + normPath + "\x00" + normItem))
+	return hex.EncodeToString(sum[:])
 }
 
 // fileSet e a visao efetiva da missao: o disco com o rascunho por cima.
@@ -196,16 +230,20 @@ func (s *Service) Validate(ctx context.Context, id string) ([]Problem, error) {
 // fixer aplica uma correcao sobre os editores do lote.
 type fixer func(b *fixBatch) error
 
+type fixAdder func(p *Problem, fix Fix, f fixer)
+
 func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, []Problem, error) {
 	fixes := map[string]fixer{}
-	addFix := func(p *Problem, id, desc string, f fixer) {
-		p.Fix = &Fix{ID: id, Description: desc}
-		fixes[id] = f
+	addFix := func(p *Problem, fix Fix, f fixer) {
+		fx := fix
+		p.Fix = &fx
+		fixes[fix.ID] = f
 	}
-	addRemove := func(p *Problem, id, desc string, f fixer) {
-		p.Remove = &Fix{ID: id, Description: desc}
-		if _, exists := fixes[id]; !exists {
-			fixes[id] = f
+	addRemove := func(p *Problem, fix Fix, f fixer) {
+		fx := fix
+		p.Remove = &fx
+		if _, exists := fixes[fix.ID]; !exists {
+			fixes[fix.ID] = f
 		}
 	}
 
@@ -237,16 +275,29 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		if fs.exists(r.Path) {
 			continue
 		}
+		itemKey := fs.key(r.Path)
+		if ft := lower(strings.TrimSpace(fileType(r.Node))); ft != "" {
+			itemKey = ft + ":" + itemKey
+		}
 		p := Problem{
 			Rule: RuleMissingFile, Path: economyCore, Line: r.Node.Line(), Severity: "error",
+			ItemKey: itemKey,
 			Message: fmt.Sprintf("arquivo registrado nao existe: %s (tipo %s)", r.Path, fileType(r.Node)),
 			Target:  &ProblemTarget{Screen: "economy-core", Label: "Economy Core", Params: map[string]string{"section": "ce", "q": r.Path}},
 		}
 		node := r.Node
-		addFix(&p, fmt.Sprintf("%s:%s", RuleMissingFile, fs.key(r.Path)), "remover o registro de "+r.Path, func(b *fixBatch) error {
+		addFix(&p, Fix{
+			ID:          fmt.Sprintf("%s:%s", RuleMissingFile, fs.key(r.Path)),
+			Description: "remover o registro de " + r.Path,
+			FixGroup:    RuleMissingFile,
+		}, func(b *fixBatch) error {
 			return b.removeNode(economyCore, node)
 		})
-		addRemove(&p, fmt.Sprintf("remove:ce_file:%s:%d", economyCore, r.Node.Line()), fmt.Sprintf("remover registro %s de %s", r.Path, economyCore), func(b *fixBatch) error {
+		addRemove(&p, Fix{
+			ID:          fmt.Sprintf("remove:ce_file:%s:%d", economyCore, r.Node.Line()),
+			Description: fmt.Sprintf("remover registro %s de %s", r.Path, economyCore),
+			FixGroup:    "remove:" + RuleMissingFile,
+		}, func(b *fixBatch) error {
 			return b.removeNode(economyCore, node)
 		})
 		fs.add(p)
@@ -267,11 +318,16 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		}
 		p := Problem{
 			Rule: RuleUnregistered, Path: rel, Severity: "warning",
+			ItemKey: fs.key(rel),
 			Message: "arquivo de tipos nao registrado em cfgeconomycore.xml (o servidor o ignora)",
 			Target:  &ProblemTarget{Screen: "economy-core", Label: "Economy Core", Params: map[string]string{"section": "ce", "folder": dir, "name": base}},
 		}
 		r := rel
-		addFix(&p, RuleUnregistered+":"+fs.key(rel), "registrar "+rel+" em cfgeconomycore.xml", func(b *fixBatch) error { return b.register(r, "types") })
+		addFix(&p, Fix{
+			ID:          RuleUnregistered + ":" + fs.key(rel),
+			Description: "registrar " + rel + " em cfgeconomycore.xml",
+			FixGroup:    RuleUnregistered,
+		}, func(b *fixBatch) error { return b.register(r, "types") })
 		fs.add(p)
 	}
 
@@ -297,6 +353,7 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		line int
 	}
 	first := map[string]seen{}
+	dupCounts := map[string]int{}
 	for _, tf := range fs.typesFiles() {
 		d := fs.doc(tf)
 		if d == nil || d.Root == nil {
@@ -309,16 +366,31 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 			}
 			if f, dup := first[lower(name)]; dup {
 				k := fs.key(tf)
+				dk := k + "|" + lower(name)
+				dupCounts[dk]++
+				itemKey := name
+				if dupCounts[dk] > 1 {
+					itemKey = fmt.Sprintf("%s#%d", name, dupCounts[dk])
+				}
 				p := Problem{
 					Rule: RuleDuplicate, Path: k, Line: t.Line(), Severity: "error",
+					ItemKey: itemKey,
 					Message: fmt.Sprintf("<type name=%q> duplicado (o primeiro esta em %s:%d)", name, f.file, f.line),
 					Target:  typeTarget(k, name, t.Line()),
 				}
 				file, node := tf, t
-				addFix(&p, fmt.Sprintf("%s:%s:%d", RuleDuplicate, k, t.Line()), "manter o primeiro e remover este", func(b *fixBatch) error {
+				addFix(&p, Fix{
+					ID:          fmt.Sprintf("%s:%s:%d", RuleDuplicate, k, t.Line()),
+					Description: "manter o primeiro e remover este",
+					FixGroup:    RuleDuplicate,
+				}, func(b *fixBatch) error {
 					return b.removeNode(file, node)
 				})
-				addRemove(&p, fmt.Sprintf("remove:type:%s:%d", k, t.Line()), fmt.Sprintf("remover <type name=%q> de %s (linha %d)", name, k, t.Line()), func(b *fixBatch) error {
+				addRemove(&p, Fix{
+					ID:          fmt.Sprintf("remove:type:%s:%d", k, t.Line()),
+					Description: fmt.Sprintf("remover <type name=%q> de %s (linha %d)", name, k, t.Line()),
+					FixGroup:    "remove:" + RuleDuplicate,
+				}, func(b *fixBatch) error {
 					return b.removeNode(file, node)
 				})
 				fs.add(p)
@@ -345,10 +417,18 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		} else {
 			target = &ProblemTarget{Screen: "types", Label: "Loot (types.xml)", Params: map[string]string{"q": h.value, "file": h.file}}
 		}
-		p := Problem{Rule: RuleLimits, Path: h.file, Line: h.line, Severity: "error", Message: msg, Target: target}
+		itemKey := fmt.Sprintf("%s:%s", h.elem, h.value)
+		if h.user {
+			itemKey = fmt.Sprintf("%s:user:%s", h.elem, h.value)
+		}
+		p := Problem{Rule: RuleLimits, Path: h.file, Line: h.line, Severity: "error", ItemKey: itemKey, Message: msg, Target: target}
 		if !h.user {
 			list, child, val := h.list, h.elem, h.value
-			addFix(&p, fmt.Sprintf("%s:%s:%s", RuleLimits, h.elem, lower(h.value)), fmt.Sprintf("acrescentar %s %q a %s", h.elem, h.value, limitsFile), func(b *fixBatch) error {
+			addFix(&p, Fix{
+				ID:          fmt.Sprintf("%s:%s:%s", RuleLimits, h.elem, lower(h.value)),
+				Description: fmt.Sprintf("acrescentar %s %q a %s", h.elem, h.value, limitsFile),
+				FixGroup:    RuleLimits + ":" + h.elem,
+			}, func(b *fixBatch) error {
 				return b.addLimit(list, child, val)
 			})
 		}
@@ -382,11 +462,30 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		return nil, nil, err
 	}
 
-	// Preenche destino de deep-link padrao para problemas sem Target explicito (ex.: RuleSyntax).
+	// Preenche destino de deep-link padrao e fingerprint estavel (independente de numero de linha).
 	chain := fs.resolveCE()
+	pendingRows, err := s.Store.R.ListValidatorPendingRules(ctx, fs.inst.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	pendingByFP := make(map[string]dbq.ValidatorPendingRule, len(pendingRows))
+	for _, pr := range pendingRows {
+		pendingByFP[pr.Fingerprint] = pr
+	}
 	for i := range fs.probs {
 		if fs.probs[i].Target == nil {
 			fs.probs[i].Target = targetForPath(fs.probs[i].Path, fs.probs[i].Line, chain)
+		}
+		if fs.probs[i].Fingerprint == "" {
+			fs.probs[i].Fingerprint = problemFingerprint(fs.probs[i].Rule, fs.probs[i].Path, fs.probs[i].ItemKey)
+		}
+		if fs.probs[i].Rule != RuleSyntax {
+			if pr, ok := pendingByFP[fs.probs[i].Fingerprint]; ok {
+				fs.probs[i].Deferred = true
+				fs.probs[i].DeferredBy = pr.MarkedBy
+				fs.probs[i].DeferredAt = pr.MarkedAt
+				fs.probs[i].DeferReason = pr.Reason
+			}
 		}
 	}
 
@@ -395,10 +494,16 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		if (a.Severity == "error") != (b.Severity == "error") {
 			return a.Severity == "error"
 		}
+		if a.Deferred != b.Deferred {
+			return !a.Deferred
+		}
 		if a.Path != b.Path {
 			return a.Path < b.Path
 		}
-		return a.Line < b.Line
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.ItemKey < b.ItemKey
 	})
 	return fixes, fs.probs, nil
 }
@@ -602,19 +707,22 @@ func (fs *fileSet) checkLimitsUser(l *limitSets, hit func(limitHit)) {
 
 // checkTypeInvariants valida as invariantes de um <type> (spec §13.5 / CR-002):
 // nominal/min (>= 0 e min <= nominal quando nominal > 0), crafted="1" (aviso com autofix),
-// lifetime > 0, restock >= 0, quantmin/quantmax, cost em 0..100 e flags apenas 0 ou 1.
-func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string, addFix, addRemove func(*Problem, string, string, fixer)) {
+// lifetime > 0 (com valor padrao seguro sugerido), restock >= 0, quantmin/quantmax, cost em 0..100 e flags apenas 0 ou 1.
+func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string, addFix, addRemove fixAdder) {
 	k := fs.key(tf)
 	target := typeTarget(k, name, t.Line())
-	remID := fmt.Sprintf("remove:type:%s:%d", k, t.Line())
-	remDesc := fmt.Sprintf("remover <type name=%q> de %s", name, k)
+	remFix := Fix{
+		ID:          fmt.Sprintf("remove:type:%s:%d", k, t.Line()),
+		Description: fmt.Sprintf("remover <type name=%q> de %s", name, k),
+		FixGroup:    "remove:type",
+	}
 	file, typeNode := tf, t
 	remFn := func(b *fixBatch) error {
 		return b.removeNode(file, typeNode)
 	}
-	mkProb := func(rule string, line int, severity, msg string) Problem {
-		p := Problem{Rule: rule, Path: k, Line: line, Severity: severity, Message: msg, Target: target}
-		addRemove(&p, remID, remDesc, remFn)
+	mkProb := func(rule, itemKey string, line int, severity, msg string) Problem {
+		p := Problem{Rule: rule, Path: k, Line: line, Severity: severity, ItemKey: itemKey, Message: msg, Target: target}
+		addRemove(&p, remFix, remFn)
 		return p
 	}
 
@@ -626,9 +734,14 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 		if v, err := strconv.Atoi(nom.Text()); err == nil {
 			nv, hasNom = v, true
 			if nv < 0 {
-				p := mkProb(RuleTypeInvalid, nom.Line(), "error", fmt.Sprintf("%s: nominal %d negativo (precisa ser >= 0)", name, nv))
+				p := mkProb(RuleTypeInvalid, name+":nominal", nom.Line(), "error", fmt.Sprintf("%s: nominal %d negativo (precisa ser >= 0)", name, nv))
 				nNode := nom
-				addFix(&p, fmt.Sprintf("%s:nominal:%s:%d", RuleTypeInvalid, k, t.Line()), fmt.Sprintf("definir nominal=0 em %s", name), func(b *fixBatch) error {
+				addFix(&p, Fix{
+					ID:             fmt.Sprintf("%s:nominal:%s:%d", RuleTypeInvalid, k, t.Line()),
+					Description:    fmt.Sprintf("definir nominal=0 em %s", name),
+					FixGroup:       RuleTypeInvalid + ":nominal",
+					SuggestedValue: "0",
+				}, func(b *fixBatch) error {
 					return b.setText(file, nNode, "0")
 				})
 				fs.add(p)
@@ -637,13 +750,18 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 	}
 	if minNode != nil {
 		if v, err := strconv.Atoi(minNode.Text()); err != nil {
-			fs.add(mkProb(RuleTypeInvalid, minNode.Line(), "error", fmt.Sprintf("%s: min invalido %q (precisa ser inteiro >= 0)", name, minNode.Text())))
+			fs.add(mkProb(RuleTypeInvalid, name+":min", minNode.Line(), "error", fmt.Sprintf("%s: min invalido %q (precisa ser inteiro >= 0)", name, minNode.Text())))
 		} else {
 			mv, hasMin = v, true
 			if mv < 0 {
-				p := mkProb(RuleTypeInvalid, minNode.Line(), "error", fmt.Sprintf("%s: min %d negativo (precisa ser >= 0)", name, mv))
+				p := mkProb(RuleTypeInvalid, name+":min", minNode.Line(), "error", fmt.Sprintf("%s: min %d negativo (precisa ser >= 0)", name, mv))
 				mNode := minNode
-				addFix(&p, fmt.Sprintf("%s:min:%s:%d", RuleTypeInvalid, k, t.Line()), fmt.Sprintf("definir min=0 em %s", name), func(b *fixBatch) error {
+				addFix(&p, Fix{
+					ID:             fmt.Sprintf("%s:min:%s:%d", RuleTypeInvalid, k, t.Line()),
+					Description:    fmt.Sprintf("definir min=0 em %s", name),
+					FixGroup:       RuleTypeInvalid + ":min",
+					SuggestedValue: "0",
+				}, func(b *fixBatch) error {
 					return b.setText(file, mNode, "0")
 				})
 				fs.add(p)
@@ -652,9 +770,14 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 	}
 	// nominal 0 desativa o item (o vanilla tem muitos com min 1): a regra so vale com nominal > 0
 	if hasNom && hasMin && nv > 0 && mv > nv {
-		p := mkProb(RuleMinNominal, minNode.Line(), "error", fmt.Sprintf("%s: min %d maior que nominal %d", name, mv, nv))
+		p := mkProb(RuleMinNominal, name, minNode.Line(), "error", fmt.Sprintf("%s: min %d maior que nominal %d", name, mv, nv))
 		node, val := minNode, nom.Text()
-		addFix(&p, fmt.Sprintf("%s:%s:%s", RuleMinNominal, k, lower(name)), "igualar min a nominal ("+val+")", func(b *fixBatch) error {
+		addFix(&p, Fix{
+			ID:             fmt.Sprintf("%s:%s:%s", RuleMinNominal, k, lower(name)),
+			Description:    "igualar min a nominal (" + val + ")",
+			FixGroup:       RuleMinNominal,
+			SuggestedValue: val,
+		}, func(b *fixBatch) error {
 			return b.setText(file, node, val)
 		})
 		fs.add(p)
@@ -665,18 +788,22 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 		for _, a := range fl.Attrs {
 			v, _ := fl.Attr(a.Name)
 			if v != "0" && v != "1" {
-				fs.add(mkProb(RuleTypeInvalid, fl.Line(), "error", fmt.Sprintf("%s: flag %s=%q invalida (apenas 0 ou 1)", name, a.Name, v)))
+				fs.add(mkProb(RuleTypeInvalid, name+":flag:"+a.Name, fl.Line(), "error", fmt.Sprintf("%s: flag %s=%q invalida (apenas 0 ou 1)", name, a.Name, v)))
 			}
 		}
 		if cv, ok := fl.Attr("crafted"); ok && cv == "1" {
 			nomPos := hasNom && nv > 0
 			minPos := hasMin && mv > 0
 			if nomPos || minPos {
-				p := mkProb(RuleCraftedSpawn, t.Line(), "warning",
+				p := mkProb(RuleCraftedSpawn, name, t.Line(), "warning",
 					fmt.Sprintf("%s: item crafted=\"1\" com nominal=%d e min=%d (itens craftados nao devem spawnar no mapa)", name, nv, mv))
 				nNode, mNode := nom, minNode
 				fixNom, fixMin := nomPos, minPos
-				addFix(&p, fmt.Sprintf("%s:%s:%s", RuleCraftedSpawn, k, lower(name)), "zerar nominal e min de "+name, func(b *fixBatch) error {
+				addFix(&p, Fix{
+					ID:          fmt.Sprintf("%s:%s:%s", RuleCraftedSpawn, k, lower(name)),
+					Description: "zerar nominal e min de " + name,
+					FixGroup:    RuleCraftedSpawn,
+				}, func(b *fixBatch) error {
 					if fixNom && nNode != nil {
 						if err := b.setText(file, nNode, "0"); err != nil {
 							return err
@@ -694,20 +821,35 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 		}
 	}
 
-	// lifetime > 0
+	// lifetime > 0 (propoe valor padrao seguro via xmlpatch no rascunho)
 	if lt := t.Child("lifetime"); lt != nil {
 		if v, err := strconv.Atoi(lt.Text()); err != nil || v <= 0 {
-			fs.add(mkProb(RuleTypeInvalid, lt.Line(), "error", fmt.Sprintf("%s: lifetime invalido %q (precisa ser > 0)", name, lt.Text())))
+			p := mkProb(RuleTypeInvalid, name+":lifetime", lt.Line(), "error", fmt.Sprintf("%s: lifetime invalido %q (precisa ser > 0)", name, lt.Text()))
+			ltNode := lt
+			addFix(&p, Fix{
+				ID:             fmt.Sprintf("%s:lifetime:%s:%d", RuleTypeInvalid, k, t.Line()),
+				Description:    fmt.Sprintf("definir lifetime=%s (padrao seguro) em %s", defaultSafeLifetime, name),
+				FixGroup:       RuleTypeInvalid + ":lifetime",
+				SuggestedValue: defaultSafeLifetime,
+			}, func(b *fixBatch) error {
+				return b.setText(file, ltNode, defaultSafeLifetime)
+			})
+			fs.add(p)
 		}
 	}
 
 	// restock >= 0
 	if rs := t.Child("restock"); rs != nil {
 		if v, err := strconv.Atoi(rs.Text()); err != nil || v < 0 {
-			p := mkProb(RuleTypeInvalid, rs.Line(), "error", fmt.Sprintf("%s: restock invalido %q (precisa ser >= 0)", name, rs.Text()))
+			p := mkProb(RuleTypeInvalid, name+":restock", rs.Line(), "error", fmt.Sprintf("%s: restock invalido %q (precisa ser >= 0)", name, rs.Text()))
 			if err == nil && v < 0 {
 				rNode := rs
-				addFix(&p, fmt.Sprintf("%s:restock:%s:%d", RuleTypeInvalid, k, t.Line()), fmt.Sprintf("definir restock=0 em %s", name), func(b *fixBatch) error {
+				addFix(&p, Fix{
+					ID:             fmt.Sprintf("%s:restock:%s:%d", RuleTypeInvalid, k, t.Line()),
+					Description:    fmt.Sprintf("definir restock=0 em %s", name),
+					FixGroup:       RuleTypeInvalid + ":restock",
+					SuggestedValue: "0",
+				}, func(b *fixBatch) error {
 					return b.setText(file, rNode, "0")
 				})
 			}
@@ -723,15 +865,20 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 		qmax, e2 := strconv.Atoi(qmaxNode.Text())
 		switch {
 		case e1 != nil || e2 != nil:
-			fs.add(mkProb(RuleTypeInvalid, qminNode.Line(), "error",
+			fs.add(mkProb(RuleTypeInvalid, name+":quant", qminNode.Line(), "error",
 				fmt.Sprintf("%s: quantmin=%q / quantmax=%q invalidos (precisam ser inteiros)", name, qminNode.Text(), qmaxNode.Text())))
 		case qmin == -1 && qmax == -1:
 			// valido: sem quantidade
 		case qmin == -1 || qmax == -1:
-			p := mkProb(RuleTypeInvalid, qminNode.Line(), "error",
+			p := mkProb(RuleTypeInvalid, name+":quant", qminNode.Line(), "error",
 				fmt.Sprintf("%s: quantmin (%d) e quantmax (%d) devem ser ambos -1 ou ambos entre 0 e 100", name, qmin, qmax))
 			qn, qx := qminNode, qmaxNode
-			addFix(&p, fmt.Sprintf("%s:quant_reset:%s:%d", RuleTypeInvalid, k, t.Line()), fmt.Sprintf("definir quantmin=-1 e quantmax=-1 em %s", name), func(b *fixBatch) error {
+			addFix(&p, Fix{
+				ID:             fmt.Sprintf("%s:quant_reset:%s:%d", RuleTypeInvalid, k, t.Line()),
+				Description:    fmt.Sprintf("definir quantmin=-1 e quantmax=-1 em %s", name),
+				FixGroup:       RuleTypeInvalid + ":quant_reset",
+				SuggestedValue: "-1",
+			}, func(b *fixBatch) error {
 				if err := b.setText(file, qn, "-1"); err != nil {
 					return err
 				}
@@ -739,25 +886,30 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 			})
 			fs.add(p)
 		case qmin < 0 || qmin > 100 || qmax < 0 || qmax > 100:
-			fs.add(mkProb(RuleTypeInvalid, qminNode.Line(), "error",
+			fs.add(mkProb(RuleTypeInvalid, name+":quant", qminNode.Line(), "error",
 				fmt.Sprintf("%s: quantmin (%d) e quantmax (%d) fora da faixa 0..100", name, qmin, qmax)))
 		case qmin > qmax:
-			p := mkProb(RuleTypeInvalid, qminNode.Line(), "error",
+			p := mkProb(RuleTypeInvalid, name+":quant", qminNode.Line(), "error",
 				fmt.Sprintf("%s: quantmin (%d) maior que quantmax (%d)", name, qmin, qmax))
 			qn, val := qminNode, strconv.Itoa(qmax)
-			addFix(&p, fmt.Sprintf("%s:quant_order:%s:%d", RuleTypeInvalid, k, t.Line()), fmt.Sprintf("igualar quantmin a quantmax (%s) em %s", val, name), func(b *fixBatch) error {
+			addFix(&p, Fix{
+				ID:             fmt.Sprintf("%s:quant_order:%s:%d", RuleTypeInvalid, k, t.Line()),
+				Description:    fmt.Sprintf("igualar quantmin a quantmax (%s) em %s", val, name),
+				FixGroup:       RuleTypeInvalid + ":quant_order",
+				SuggestedValue: val,
+			}, func(b *fixBatch) error {
 				return b.setText(file, qn, val)
 			})
 			fs.add(p)
 		}
 	case qminNode != nil:
 		if v, err := strconv.Atoi(qminNode.Text()); err != nil || (v != -1 && (v < 0 || v > 100)) {
-			fs.add(mkProb(RuleTypeInvalid, qminNode.Line(), "error",
+			fs.add(mkProb(RuleTypeInvalid, name+":quantmin", qminNode.Line(), "error",
 				fmt.Sprintf("%s: quantmin invalido %q (precisa ser -1 ou 0..100)", name, qminNode.Text())))
 		}
 	case qmaxNode != nil:
 		if v, err := strconv.Atoi(qmaxNode.Text()); err != nil || (v != -1 && (v < 0 || v > 100)) {
-			fs.add(mkProb(RuleTypeInvalid, qmaxNode.Line(), "error",
+			fs.add(mkProb(RuleTypeInvalid, name+":quantmax", qmaxNode.Line(), "error",
 				fmt.Sprintf("%s: quantmax invalido %q (precisa ser -1 ou 0..100)", name, qmaxNode.Text())))
 		}
 	}
@@ -765,14 +917,19 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 	// cost em 0..100
 	if c := t.Child("cost"); c != nil {
 		if v, err := strconv.Atoi(c.Text()); err != nil || v < 0 || v > 100 {
-			p := mkProb(RuleTypeInvalid, c.Line(), "error", fmt.Sprintf("%s: cost invalido %q (precisa estar em 0..100)", name, c.Text()))
+			p := mkProb(RuleTypeInvalid, name+":cost", c.Line(), "error", fmt.Sprintf("%s: cost invalido %q (precisa estar em 0..100)", name, c.Text()))
 			if err == nil {
 				clamped := "0"
 				if v > 100 {
 					clamped = "100"
 				}
 				cNode := c
-				addFix(&p, fmt.Sprintf("%s:cost:%s:%d", RuleTypeInvalid, k, t.Line()), fmt.Sprintf("ajustar cost para %s em %s", clamped, name), func(b *fixBatch) error {
+				addFix(&p, Fix{
+					ID:             fmt.Sprintf("%s:cost:%s:%d", RuleTypeInvalid, k, t.Line()),
+					Description:    fmt.Sprintf("ajustar cost para %s em %s", clamped, name),
+					FixGroup:       RuleTypeInvalid + ":cost",
+					SuggestedValue: clamped,
+				}, func(b *fixBatch) error {
 					return b.setText(file, cNode, clamped)
 				})
 			}
@@ -781,7 +938,7 @@ func (fs *fileSet) checkTypeInvariants(tf string, t *xmlpatch.Node, name string,
 	}
 }
 
-func (fs *fileSet) checkClasses(rel string, types map[string]bool, match func(*xmlpatch.Node) bool, addRemove func(*Problem, string, string, fixer)) {
+func (fs *fileSet) checkClasses(rel string, types map[string]bool, match func(*xmlpatch.Node) bool, addRemove fixAdder) {
 	d := fs.doc(rel)
 	if d == nil {
 		return
@@ -824,11 +981,16 @@ func (fs *fileSet) checkClasses(rel string, types map[string]bool, match func(*x
 		}
 		p := Problem{
 			Rule: RuleUnknownClass, Path: rel, Line: n.Line(), Severity: "warning",
+			ItemKey: name,
 			Message: fmt.Sprintf("classe %q nao aparece em nenhum arquivo de tipos", name),
 			Target:  target,
 		}
 		file, node := rel, n
-		addRemove(&p, fmt.Sprintf("remove:class:%s:%d", fs.key(rel), n.Line()), fmt.Sprintf("remover <%s name=%q> de %s", n.Name, name, rel), func(b *fixBatch) error {
+		addRemove(&p, Fix{
+			ID:          fmt.Sprintf("remove:class:%s:%d", fs.key(rel), n.Line()),
+			Description: fmt.Sprintf("remover <%s name=%q> de %s", n.Name, name, rel),
+			FixGroup:    "remove:" + RuleUnknownClass,
+		}, func(b *fixBatch) error {
 			return b.removeNode(file, node)
 		})
 		fs.add(p)
@@ -861,7 +1023,7 @@ func isTerritoryEvent(name string, ev *xmlpatch.Node) bool {
 	return false
 }
 
-func (fs *fileSet) checkEvents(addFix, addRemove func(*Problem, string, string, fixer)) {
+func (fs *fileSet) checkEvents(addFix, addRemove fixAdder) {
 	sp := fs.doc(eventSpawnsFile)
 	if sp == nil || sp.Root == nil {
 		return
@@ -902,6 +1064,7 @@ func (fs *fileSet) checkEvents(addFix, addRemove func(*Problem, string, string, 
 			if !spawns[lower(name)] && !isTerritoryEvent(name, e) {
 				fs.add(Problem{
 					Rule: RuleEventNoSpawn, Path: ed.path, Line: e.Line(), Severity: "warning",
+					ItemKey: name,
 					Message: fmt.Sprintf("evento %q (position fixed) sem pontos em %s", name, eventSpawnsFile),
 					Target:  &ProblemTarget{Screen: "events", Label: "Eventos", Params: map[string]string{"q": name}},
 				})
@@ -915,14 +1078,23 @@ func (fs *fileSet) checkEvents(addFix, addRemove func(*Problem, string, string, 
 		}
 		p := Problem{
 			Rule: RuleOrphanSpawn, Path: eventSpawnsFile, Line: e.Line(), Severity: "warning",
+			ItemKey: name,
 			Message: fmt.Sprintf("pontos de spawn do evento %q, que nao existe em %s", name, eventsFile),
 			Target:  &ProblemTarget{Screen: "map", Label: "Spawns no mapa", Params: map[string]string{"layer": "event", "event": name}},
 		}
 		node := e
-		addFix(&p, RuleOrphanSpawn+":"+lower(name), "remover os pontos orfaos de "+name, func(b *fixBatch) error {
+		addFix(&p, Fix{
+			ID:          RuleOrphanSpawn + ":" + lower(name),
+			Description: "remover os pontos orfaos de " + name,
+			FixGroup:    RuleOrphanSpawn,
+		}, func(b *fixBatch) error {
 			return b.removeNode(eventSpawnsFile, node)
 		})
-		addRemove(&p, fmt.Sprintf("remove:event_spawn:%s:%d", eventSpawnsFile, e.Line()), fmt.Sprintf("remover pontos do evento %q em %s", name, eventSpawnsFile), func(b *fixBatch) error {
+		addRemove(&p, Fix{
+			ID:          fmt.Sprintf("remove:event_spawn:%s:%d", eventSpawnsFile, e.Line()),
+			Description: fmt.Sprintf("remover pontos do evento %q em %s", name, eventSpawnsFile),
+			FixGroup:    "remove:" + RuleOrphanSpawn,
+		}, func(b *fixBatch) error {
 			return b.removeNode(eventSpawnsFile, node)
 		})
 		fs.add(p)
@@ -961,6 +1133,7 @@ func (fs *fileSet) checkEventGroups() {
 		reported[rk] = true
 		fs.add(Problem{
 			Rule: RuleEventGroupMissing, Path: eventSpawnsFile, Line: line, Severity: "warning",
+			ItemKey: evName + ":" + ref,
 			Message: fmt.Sprintf("evento %q referencia grupo %q inexistente em %s", evName, ref, eventGroupsFile),
 			Target:  &ProblemTarget{Screen: "map", Label: "Spawns no mapa", Params: map[string]string{"layer": "event", "event": evName}},
 		})
@@ -1004,7 +1177,12 @@ func (fs *fileSet) checkWeather() {
 			if chName == "storm" {
 				field = ""
 			}
+			itemKey := chName + "." + n.Name + "." + attr
+			if chName == "storm" {
+				itemKey = "storm." + attr
+			}
 			fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: n.Line(), Severity: "error",
+				ItemKey: itemKey,
 				Message: fmt.Sprintf("%s: atributo %s=%q invalido (precisa ser numero)", n.Name, attr, raw),
 				Target:  weatherTarget(chName, field)})
 			return 0, true, false
@@ -1032,6 +1210,7 @@ func (fs *fileSet) checkWeather() {
 					faixa = fmt.Sprintf("<= %.2f", hi)
 				}
 				fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: n.Line(), Severity: "error",
+					ItemKey: chName + "." + n.Name + "." + attr,
 					Message: fmt.Sprintf("%s.%s: %s=%g fora da faixa permitida (%s)", chName, n.Name, attr, v, faixa),
 					Target:  weatherTarget(chName, n.Name)})
 			}
@@ -1044,6 +1223,7 @@ func (fs *fileSet) checkWeather() {
 		}
 		if hasMin && hasMax && minV > maxV {
 			fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: n.Line(), Severity: "error",
+				ItemKey: chName + "." + n.Name + ".min_gt_max",
 				Message: fmt.Sprintf("%s.%s: min (%g) maior que max (%g)", chName, n.Name, minV, maxV),
 				Target:  weatherTarget(chName, n.Name)})
 		}
@@ -1079,6 +1259,7 @@ func (fs *fileSet) checkWeather() {
 			checkRange(sp.name, thr, sp.thrHasLo, sp.thrLo, sp.thrHasHi, sp.thrHi)
 			if endV, hasEnd, okEnd := parseFloat(sp.name, thr, "end"); hasEnd && okEnd && endV < 0 {
 				fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: thr.Line(), Severity: "error",
+					ItemKey: sp.name + ".thresholds.end",
 					Message: fmt.Sprintf("%s.thresholds: end=%g negativo (precisa ser >= 0)", sp.name, endV),
 					Target:  weatherTarget(sp.name, "thresholds")})
 			}
@@ -1088,30 +1269,34 @@ func (fs *fileSet) checkWeather() {
 		for _, attr := range []string{"density", "threshold"} {
 			if v, has, ok := parseFloat("storm", st, attr); has && ok && (v < 0 || v > 1) {
 				fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: st.Line(), Severity: "error",
+					ItemKey: "storm." + attr,
 					Message: fmt.Sprintf("storm: %s=%g fora da faixa [0, 1]", attr, v),
 					Target:  weatherTarget("storm", "")})
 			}
 		}
 		if v, has, ok := parseFloat("storm", st, "timeout"); has && ok && v < 0 {
 			fs.add(Problem{Rule: RuleWeatherInvalid, Path: weatherFile, Line: st.Line(), Severity: "error",
+				ItemKey: "storm.timeout",
 				Message: fmt.Sprintf("storm: timeout=%g negativo (precisa ser >= 0)", v),
 				Target:  weatherTarget("storm", "")})
 		}
 	}
 }
 
-func (fs *fileSet) checkCoords(rel string, size float64, addRemove func(*Problem, string, string, fixer)) {
+func (fs *fileSet) checkCoords(rel string, size float64, addRemove fixAdder) {
 	d := fs.doc(rel)
 	if d == nil {
 		return
 	}
-	coordTarget := func(n *xmlpatch.Node, xs, zs string) *ProblemTarget {
+	coordTarget := func(n *xmlpatch.Node, xs, zs string) (*ProblemTarget, string) {
 		params := map[string]string{"x": xs, "z": zs}
+		scope := ""
 		if lower(rel) == playerSpawnsFile {
 			params["layer"] = "player"
 			for cur := n.Parent; cur != nil; cur = cur.Parent {
 				if cur.Name == "fresh" || cur.Name == "hop" || cur.Name == "travel" {
 					params["section"] = cur.Name
+					scope = cur.Name
 					break
 				}
 			}
@@ -1121,13 +1306,15 @@ func (fs *fileSet) checkCoords(rel string, size float64, addRemove func(*Problem
 				if cur.Name == "event" {
 					if evName, _ := cur.Attr("name"); evName != "" {
 						params["event"] = evName
+						scope = evName
 					}
 					break
 				}
 			}
 		}
-		return &ProblemTarget{Screen: "map", Label: "Spawns no mapa", Params: params}
+		return &ProblemTarget{Screen: "map", Label: "Spawns no mapa", Params: params}, scope
 	}
+	coordCounts := map[string]int{}
 	for _, n := range d.Find(func(n *xmlpatch.Node) bool { return n.Name == "pos" }) {
 		xs, okx := n.Attr("x")
 		zs, okz := n.Attr("z")
@@ -1145,9 +1332,24 @@ func (fs *fileSet) checkCoords(rel string, size float64, addRemove func(*Problem
 		default:
 			continue
 		}
-		p := Problem{Rule: RuleOutOfWorld, Path: rel, Line: n.Line(), Severity: "error", Message: msg, Target: coordTarget(n, xs, zs)}
+		target, scope := coordTarget(n, xs, zs)
+		baseKey := xs + "," + zs
+		if scope != "" {
+			baseKey = scope + ":" + baseKey
+		}
+		lk := lower(baseKey)
+		coordCounts[lk]++
+		itemKey := baseKey
+		if coordCounts[lk] > 1 {
+			itemKey = fmt.Sprintf("%s#%d", baseKey, coordCounts[lk])
+		}
+		p := Problem{Rule: RuleOutOfWorld, Path: rel, Line: n.Line(), Severity: "error", ItemKey: itemKey, Message: msg, Target: target}
 		file, node := rel, n
-		addRemove(&p, fmt.Sprintf("remove:pos:%s:%d", fs.key(rel), n.Line()), fmt.Sprintf("remover coordenada invalida (linha %d) de %s", n.Line(), rel), func(b *fixBatch) error {
+		addRemove(&p, Fix{
+			ID:          fmt.Sprintf("remove:pos:%s:%d", fs.key(rel), n.Line()),
+			Description: fmt.Sprintf("remover coordenada invalida (linha %d) de %s", n.Line(), rel),
+			FixGroup:    "remove:" + RuleOutOfWorld,
+		}, func(b *fixBatch) error {
 			return b.removeNode(file, node)
 		})
 		fs.add(p)
@@ -1167,17 +1369,34 @@ type pendingTextEdit struct {
 	text string
 }
 
+type pendingAppend struct {
+	file   string
+	parent *xmlpatch.Node
+	frags  []string
+	seen   map[string]bool
+}
+
+type pendingLimit struct {
+	child string
+	value string
+}
+
 // fixBatch junta as edicoes das correcoes escolhidas, um editor por arquivo.
 type fixBatch struct {
-	fs         *fileSet
-	editors    map[string]*xmlpatch.Editor
-	order      []string
-	created    map[string][]byte // arquivos novos
-	regs       map[string]string // registros novos em cfgeconomycore: path -> tipo
-	removedSet map[*xmlpatch.Node]bool
-	removals   []pendingRemoval
-	textEdits  map[*xmlpatch.Node]pendingTextEdit
-	textOrder  []*xmlpatch.Node
+	fs          *fileSet
+	editors     map[string]*xmlpatch.Editor
+	order       []string
+	created     map[string][]byte // arquivos novos
+	regs        map[string]string // registros novos em cfgeconomycore: path -> tipo
+	limits      map[string][]pendingLimit
+	limitSeen   map[string]bool
+	limitOrder  []string
+	removedSet  map[*xmlpatch.Node]bool
+	removals    []pendingRemoval
+	textEdits   map[*xmlpatch.Node]pendingTextEdit
+	textOrder   []*xmlpatch.Node
+	appends     map[*xmlpatch.Node]*pendingAppend
+	appendOrder []*xmlpatch.Node
 }
 
 func (b *fixBatch) removeNode(rel string, node *xmlpatch.Node) error {
@@ -1215,6 +1434,32 @@ func (b *fixBatch) setText(rel string, node *xmlpatch.Node, text string) error {
 	return nil
 }
 
+// appendChild acumula fragmentos a inserir no mesmo no pai para coalescer num unico AppendChild
+// por pai (evitando xmlpatch.ErrOverlap em tags vazias como <types/> ou <usageflags/>).
+func (b *fixBatch) appendChild(rel string, parent *xmlpatch.Node, fragment string) error {
+	if parent == nil || fragment == "" {
+		return nil
+	}
+	if _, err := b.editor(rel); err != nil {
+		return err
+	}
+	if b.appends == nil {
+		b.appends = map[*xmlpatch.Node]*pendingAppend{}
+	}
+	pa, exists := b.appends[parent]
+	if !exists {
+		pa = &pendingAppend{file: rel, parent: parent, seen: map[string]bool{}}
+		b.appends[parent] = pa
+		b.appendOrder = append(b.appendOrder, parent)
+	}
+	if pa.seen[fragment] {
+		return nil
+	}
+	pa.seen[fragment] = true
+	pa.frags = append(pa.frags, fragment)
+	return nil
+}
+
 func (b *fixBatch) hasRemovedAncestor(node *xmlpatch.Node) bool {
 	for cur := node.Parent; cur != nil; cur = cur.Parent {
 		if b.removedSet[cur] {
@@ -1249,6 +1494,24 @@ func (b *fixBatch) flushNodeEdits() error {
 	return nil
 }
 
+func (b *fixBatch) flushAppends() error {
+	for _, parent := range b.appendOrder {
+		if b.removedSet[parent] || b.hasRemovedAncestor(parent) {
+			continue
+		}
+		pa := b.appends[parent]
+		if len(pa.frags) == 0 {
+			continue
+		}
+		e, err := b.editor(pa.file)
+		if err != nil {
+			return err
+		}
+		e.AppendChild(pa.parent, strings.Join(pa.frags, "\n"))
+	}
+	return nil
+}
+
 func (b *fixBatch) editor(rel string) (*xmlpatch.Editor, error) {
 	k := b.fs.key(rel)
 	if e, ok := b.editors[k]; ok {
@@ -1277,8 +1540,7 @@ func (b *fixBatch) flushRegs() error {
 	if len(b.regs) == 0 {
 		return nil
 	}
-	e, err := b.editor(economyCore)
-	if err != nil {
+	if _, err := b.editor(economyCore); err != nil {
 		return err
 	}
 	d := b.fs.doc(economyCore)
@@ -1311,35 +1573,88 @@ func (b *fixBatch) flushRegs() error {
 		}
 		if target != nil {
 			for _, f := range files {
-				e.AppendChild(target, f)
+				if err := b.appendChild(economyCore, target, f); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		frag := fmt.Sprintf("<ce folder=\"%s\">\n    %s\n</ce>", xmlpatch.EscapeAttr(folder, '"'), strings.Join(files, "\n    "))
-		e.AppendChild(d.Root, frag)
+		if err := b.appendChild(economyCore, d.Root, frag); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// addLimit acrescenta <child name=v/> a lista de cfglimitsdefinition.xml.
+// addLimit acrescenta <child name=v/> a lista de cfglimitsdefinition.xml (coalescido no flushLimits).
 func (b *fixBatch) addLimit(list, child, v string) error {
-	e, err := b.editor(limitsFile)
-	if err != nil {
+	if _, err := b.editor(limitsFile); err != nil {
+		return err
+	}
+	if b.limits == nil {
+		b.limits = map[string][]pendingLimit{}
+		b.limitSeen = map[string]bool{}
+	}
+	dk := list + "|" + child + "|" + lower(v)
+	if b.limitSeen[dk] {
+		return nil
+	}
+	b.limitSeen[dk] = true
+	if _, ok := b.limits[list]; !ok {
+		b.limitOrder = append(b.limitOrder, list)
+	}
+	b.limits[list] = append(b.limits[list], pendingLimit{child: child, value: v})
+	return nil
+}
+
+func (b *fixBatch) flushLimits() error {
+	if len(b.limits) == 0 {
+		return nil
+	}
+	if _, err := b.editor(limitsFile); err != nil {
 		return err
 	}
 	d := b.fs.doc(limitsFile)
-	frag := fmt.Sprintf(`<%s name="%s"/>`, child, xmlpatch.EscapeAttr(v, '"'))
-	if parent := d.Root.Child(list); parent != nil {
-		e.AppendChild(parent, frag)
-		return nil
+	for _, list := range b.limitOrder {
+		items := b.limits[list]
+		var frags []string
+		for _, it := range items {
+			frags = append(frags, fmt.Sprintf(`<%s name="%s"/>`, it.child, xmlpatch.EscapeAttr(it.value, '"')))
+		}
+		if parent := d.Root.Child(list); parent != nil {
+			for _, frag := range frags {
+				if err := b.appendChild(limitsFile, parent, frag); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		block := fmt.Sprintf("<%s>\n    %s\n</%s>", list, strings.Join(frags, "\n    "), list)
+		if err := b.appendChild(limitsFile, d.Root, block); err != nil {
+			return err
+		}
 	}
-	e.AppendChild(d.Root, fmt.Sprintf("<%s>\n    %s\n</%s>", list, frag, list))
 	return nil
 }
 
 // ApplyFixes aplica as correcoes escolhidas (pelos ids devolvidos em Validate) como alteracoes do
 // rascunho, sem tocar no disco (spec §13.5). Devolve o draft_rev novo e os arquivos alterados.
 func (s *Service) ApplyFixes(ctx context.Context, id string, ids []string, expectRev int64, by string) (int64, []string, error) {
+	return s.applyFixes(ctx, id, ids, "", expectRev, by)
+}
+
+// ApplyFixGroup aplica em lote atomico todas as correcoes nao pendentes pertencentes ao mesmo
+// grupo de equivalencia (fix_group), sem tocar no disco e evitando xmlpatch.ErrOverlap.
+func (s *Service) ApplyFixGroup(ctx context.Context, id, fixGroup string, expectRev int64, by string) (int64, []string, error) {
+	fixGroup = strings.TrimSpace(fixGroup)
+	if fixGroup == "" {
+		return 0, nil, cli.Codef(cli.ExitUsage, "fix_group obrigatorio")
+	}
+	return s.applyFixes(ctx, id, nil, fixGroup, expectRev, by)
+}
+
+func (s *Service) applyFixes(ctx context.Context, id string, ids []string, fixGroup string, expectRev int64, by string) (int64, []string, error) {
 	leave, err := s.enterMutation(id)
 	if err != nil {
 		return 0, nil, err
@@ -1354,13 +1669,33 @@ func (s *Service) ApplyFixes(ctx context.Context, id string, ids []string, expec
 	if err != nil {
 		return 0, nil, err
 	}
-	fixes, _, err := s.validate(ctx, fs)
+	fixes, probs, err := s.validate(ctx, fs)
 	if err != nil {
 		return 0, nil, err
 	}
+	selected := append([]string(nil), ids...)
+	if fixGroup != "" {
+		matched := 0
+		for _, p := range probs {
+			if p.Deferred {
+				continue
+			}
+			if p.Fix != nil && p.Fix.FixGroup == fixGroup {
+				selected = append(selected, p.Fix.ID)
+				matched++
+			}
+			if p.Remove != nil && p.Remove.FixGroup == fixGroup {
+				selected = append(selected, p.Remove.ID)
+				matched++
+			}
+		}
+		if matched == 0 {
+			return 0, nil, cli.Codef(cli.ExitConflict, "content: nenhuma correcao disponivel para o grupo %q (revalide)", fixGroup)
+		}
+	}
 	b := &fixBatch{fs: fs, editors: map[string]*xmlpatch.Editor{}, created: map[string][]byte{}}
 	seenID := map[string]bool{}
-	for _, fid := range ids {
+	for _, fid := range selected {
 		if seenID[fid] {
 			continue
 		}
@@ -1373,10 +1708,16 @@ func (s *Service) ApplyFixes(ctx context.Context, id string, ids []string, expec
 			return 0, nil, err
 		}
 	}
+	if err := b.flushRegs(); err != nil {
+		return 0, nil, err
+	}
+	if err := b.flushLimits(); err != nil {
+		return 0, nil, err
+	}
 	if err := b.flushNodeEdits(); err != nil {
 		return 0, nil, err
 	}
-	if err := b.flushRegs(); err != nil {
+	if err := b.flushAppends(); err != nil {
 		return 0, nil, err
 	}
 	out := map[string][]byte{}
@@ -1400,4 +1741,126 @@ func (s *Service) ApplyFixes(ctx context.Context, id string, ids []string, expec
 		return expectRev, []string{}, nil
 	}
 	return s.saveBatch(ctx, id, out, expectRev, by)
+}
+
+// ---------------- regras pendentes ----------------
+
+// ListDeferredProblems devolve todas as regras marcadas como pendentes para a instancia.
+func (s *Service) ListDeferredProblems(ctx context.Context, id string) ([]ValidatorPendingRule, error) {
+	if _, err := s.instance(ctx, id); err != nil {
+		return nil, err
+	}
+	rows, err := s.Store.R.ListValidatorPendingRules(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ValidatorPendingRule, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ValidatorPendingRule{
+			Fingerprint: r.Fingerprint,
+			Rule:        r.Rule,
+			FilePath:    r.FilePath,
+			ItemKey:     r.ItemKey,
+			Reason:      r.Reason,
+			MarkedBy:    r.MarkedBy,
+			MarkedAt:    r.MarkedAt,
+		})
+	}
+	return out, nil
+}
+
+// DeferProblem marca um problema atual do validador como pendente na instancia para permitir
+// publicacao controlada. Erros de sintaxe XML/JSON (RuleSyntax) sao sempre recusados (ExitUsage).
+func (s *Service) DeferProblem(ctx context.Context, id string, req DeferProblemRequest, by string) (ValidatorPendingRule, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return ValidatorPendingRule{}, err
+	}
+	defer leave()
+
+	inst, err := s.instance(ctx, id)
+	if err != nil {
+		return ValidatorPendingRule{}, err
+	}
+	fp := strings.TrimSpace(req.Fingerprint)
+	if fp == "" {
+		return ValidatorPendingRule{}, cli.Codef(cli.ExitUsage, "fingerprint obrigatorio")
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Rule), RuleSyntax) {
+		return ValidatorPendingRule{}, cli.Codef(cli.ExitUsage, "erros de sintaxe (%s) nao podem ser marcados como pendentes", RuleSyntax)
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if len(reason) > 500 {
+		return ValidatorPendingRule{}, cli.Codef(cli.ExitUsage, "motivo excede 500 caracteres")
+	}
+
+	fs, err := s.newFileSet(ctx, inst)
+	if err != nil {
+		return ValidatorPendingRule{}, err
+	}
+	_, probs, err := s.validate(ctx, fs)
+	if err != nil {
+		return ValidatorPendingRule{}, err
+	}
+	var found *Problem
+	for i := range probs {
+		if probs[i].Fingerprint == fp {
+			found = &probs[i]
+			break
+		}
+	}
+	if found == nil {
+		return ValidatorPendingRule{}, cli.Codef(cli.ExitConflict, "content: problema %q nao encontrado na validacao atual (revalide)", fp)
+	}
+	if found.Rule == RuleSyntax {
+		return ValidatorPendingRule{}, cli.Codef(cli.ExitUsage, "erros de sintaxe (%s) nao podem ser marcados como pendentes", RuleSyntax)
+	}
+
+	now := s.now().UnixMilli()
+	if err := s.Store.W.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+		InstanceID:  id,
+		Fingerprint: fp,
+		Rule:        found.Rule,
+		FilePath:    found.Path,
+		ItemKey:     found.ItemKey,
+		Reason:      reason,
+		MarkedBy:    by,
+		MarkedAt:    now,
+	}); err != nil {
+		return ValidatorPendingRule{}, fmt.Errorf("content: marcando regra pendente: %w", err)
+	}
+	return ValidatorPendingRule{
+		Fingerprint: fp,
+		Rule:        found.Rule,
+		FilePath:    found.Path,
+		ItemKey:     found.ItemKey,
+		Reason:      reason,
+		MarkedBy:    by,
+		MarkedAt:    now,
+	}, nil
+}
+
+// UndeferProblem remove a marcacao de pendente de um problema na instancia.
+func (s *Service) UndeferProblem(ctx context.Context, id, fingerprint string) (bool, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return false, err
+	}
+	defer leave()
+
+	if _, err := s.instance(ctx, id); err != nil {
+		return false, err
+	}
+	fp := strings.TrimSpace(fingerprint)
+	if fp == "" {
+		return false, cli.Codef(cli.ExitUsage, "fingerprint obrigatorio")
+	}
+	n, err := s.Store.W.DeleteValidatorPendingRule(ctx, dbq.DeleteValidatorPendingRuleParams{
+		InstanceID:  id,
+		Fingerprint: fp,
+	})
+	if err != nil {
+		return false, fmt.Errorf("content: desmarcando regra pendente: %w", err)
+	}
+	return n > 0, nil
 }

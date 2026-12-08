@@ -531,6 +531,16 @@ func (c *Client) ContentFix(ctx context.Context, id string, req ContentFix) (Con
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/fix", req, &out)
 }
 
+func (c *Client) ContentValidateDefer(ctx context.Context, id string, req content.DeferProblemRequest) (content.ValidatorPendingRule, error) {
+	var out content.ValidatorPendingRule
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/validate/defer", req, &out)
+}
+
+func (c *Client) ContentValidateUndefer(ctx context.Context, id, fingerprint string) (ValidatorUndeferResponse, error) {
+	var out ValidatorUndeferResponse
+	return out, c.do(ctx, http.MethodDelete, "/v1/instances/"+id+"/content/validate/defer/"+url.PathEscape(fingerprint), nil, &out)
+}
+
 func (c *Client) ServiceStatus(ctx context.Context) (servicecontrol.Status, error) {
 	var out servicecontrol.Status
 	return out, c.do(ctx, http.MethodGet, "/v1/service/status", nil, &out)

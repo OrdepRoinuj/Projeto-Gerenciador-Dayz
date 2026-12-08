@@ -13,3 +13,6 @@ coverage.*
 
 # Imagens de marca locais (nao versionadas)
 /Logo/
+# Skills
+/.claude/
+/cc-skills-golang-main/

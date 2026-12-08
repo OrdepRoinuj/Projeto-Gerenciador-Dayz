@@ -84,3 +84,27 @@ DELETE FROM content_revisions WHERE batch_id = ?;
 
 -- name: DeleteBatch :exec
 DELETE FROM content_batches WHERE batch_id = ?;
+
+-- name: ListValidatorPendingRules :many
+SELECT * FROM validator_pending_rules
+WHERE instance_id = ?
+ORDER BY marked_at DESC, fingerprint ASC;
+
+-- name: GetValidatorPendingRule :one
+SELECT * FROM validator_pending_rules
+WHERE instance_id = ? AND fingerprint = ?;
+
+-- name: UpsertValidatorPendingRule :exec
+INSERT INTO validator_pending_rules (instance_id, fingerprint, rule, file_path, item_key, reason, marked_by, marked_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (instance_id, fingerprint) DO UPDATE SET
+    rule = excluded.rule,
+    file_path = excluded.file_path,
+    item_key = excluded.item_key,
+    reason = excluded.reason,
+    marked_by = excluded.marked_by,
+    marked_at = excluded.marked_at;
+
+-- name: DeleteValidatorPendingRule :execrows
+DELETE FROM validator_pending_rules
+WHERE instance_id = ? AND fingerprint = ?;

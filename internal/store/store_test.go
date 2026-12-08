@@ -57,7 +57,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 6)
+	require.Len(t, st, 7)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
@@ -67,6 +67,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	assert.Equal(t, "00004_map_settings.sql", st[3].Source)
 	assert.Equal(t, "00005_instance_auto_restart.sql", st[4].Source)
 	assert.Equal(t, "00006_daemon_settings.sql", st[5].Source)
+	assert.Equal(t, "00007_validator_pending_rules.sql", st[6].Source)
 
 	insertInstance(t, s, "default_off", 9)
 	inst, err := s.R.GetInstance(ctx, "default_off")
@@ -327,4 +328,98 @@ func TestDaemonSettingsPersistence(t *testing.T) {
 	require.NoError(t, s.W.DeleteDaemonSetting(ctx, "mod_check_interval_sec"))
 	_, err = s.R.GetDaemonSetting(ctx, "mod_check_interval_sec")
 	require.ErrorIs(t, err, sql.ErrNoRows)
+}
+
+func TestValidatorPendingRulesPersistence(t *testing.T) {
+	ctx := context.Background()
+	s := openMigrated(t)
+	insertInstance(t, s, "chernarus_1", 0)
+	insertInstance(t, s, "livonia_1", 1)
+
+	all, err := s.R.ListValidatorPendingRules(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Empty(t, all)
+
+	require.NoError(t, s.W.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: "fp_aaa",
+		Rule:        "type_invalid",
+		FilePath:    "db/types.xml",
+		ItemKey:     "AKM:lifetime",
+		Reason:      "aguardando ajuste",
+		MarkedBy:    "pedro",
+		MarkedAt:    1000,
+	}))
+	require.NoError(t, s.W.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: "fp_bbb",
+		Rule:        "min_gt_nominal",
+		FilePath:    "custom/mod_types.xml",
+		ItemKey:     "ModRifle",
+		Reason:      "temporario",
+		MarkedBy:    "admin",
+		MarkedAt:    2000,
+	}))
+	require.NoError(t, s.W.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+		InstanceID:  "livonia_1",
+		Fingerprint: "fp_aaa",
+		Rule:        "type_invalid",
+		FilePath:    "db/types.xml",
+		ItemKey:     "AKM:lifetime",
+		Reason:      "outra instancia",
+		MarkedBy:    "admin",
+		MarkedAt:    1500,
+	}))
+
+	// Upsert atualiza motivo e metadados preservando chave primaria composta.
+	require.NoError(t, s.W.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: "fp_aaa",
+		Rule:        "type_invalid",
+		FilePath:    "db/types.xml",
+		ItemKey:     "AKM:lifetime",
+		Reason:      "motivo revisado",
+		MarkedBy:    "admin2",
+		MarkedAt:    3000,
+	}))
+
+	got, err := s.R.GetValidatorPendingRule(ctx, dbq.GetValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: "fp_aaa",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "motivo revisado", got.Reason)
+	assert.Equal(t, "admin2", got.MarkedBy)
+	assert.EqualValues(t, 3000, got.MarkedAt)
+
+	list, err := s.R.ListValidatorPendingRules(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	assert.Equal(t, "fp_aaa", list[0].Fingerprint, "ordenado por marked_at DESC")
+	assert.Equal(t, "fp_bbb", list[1].Fingerprint)
+
+	n, err := s.W.DeleteValidatorPendingRule(ctx, dbq.DeleteValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: "fp_aaa",
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, n)
+
+	n, err = s.W.DeleteValidatorPendingRule(ctx, dbq.DeleteValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: "fp_aaa",
+	})
+	require.NoError(t, err)
+	assert.Zero(t, n, "remocao repetida e idempotente")
+
+	// Isolamento entre instancias preservado; exclusao da instancia remove pendentes em cascata.
+	livList, err := s.R.ListValidatorPendingRules(ctx, "livonia_1")
+	require.NoError(t, err)
+	require.Len(t, livList, 1)
+
+	_, err = s.Write.ExecContext(ctx, `DELETE FROM instances WHERE id = 'livonia_1'`)
+	require.NoError(t, err)
+	livList, err = s.R.ListValidatorPendingRules(ctx, "livonia_1")
+	require.NoError(t, err)
+	assert.Empty(t, livList, "ON DELETE CASCADE limpa pendentes da instancia removida")
 }

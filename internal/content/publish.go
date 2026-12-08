@@ -46,24 +46,31 @@ type ProblemTarget struct {
 
 // Problem e um problema de validacao (spec §13.5).
 type Problem struct {
-	Rule     string         `json:"rule"`
-	Path     string         `json:"path"`
-	Line     int            `json:"line,omitempty"`
-	Severity string         `json:"severity"` // error, warning
-	Message  string         `json:"message"`
-	Fix      *Fix           `json:"fix,omitempty"`    // correcao automatica proposta (so altera o rascunho)
-	Remove   *Fix           `json:"remove,omitempty"` // remocao segura do item/elemento no rascunho (quando aplicavel)
-	Target   *ProblemTarget `json:"target,omitempty"` // metadados estruturados de deep-link na UI
+	Rule        string         `json:"rule"`
+	Path        string         `json:"path"`
+	Line        int            `json:"line,omitempty"`
+	Severity    string         `json:"severity"` // error, warning
+	Message     string         `json:"message"`
+	Fingerprint string         `json:"fingerprint,omitempty"`
+	ItemKey     string         `json:"item_key,omitempty"`
+	Deferred    bool           `json:"deferred,omitempty"`
+	DeferredBy  string         `json:"deferred_by,omitempty"`
+	DeferredAt  int64          `json:"deferred_at,omitempty"`
+	DeferReason string         `json:"defer_reason,omitempty"`
+	Fix         *Fix           `json:"fix,omitempty"`    // correcao automatica proposta (so altera o rascunho)
+	Remove      *Fix           `json:"remove,omitempty"` // remocao segura do item/elemento no rascunho (quando aplicavel)
+	Target      *ProblemTarget `json:"target,omitempty"` // metadados estruturados de deep-link na UI
 }
 
 // PublishResult descreve uma publicacao.
 type PublishResult struct {
-	BatchID   string    `json:"batch_id,omitempty"`
-	Files     []string  `json:"files"`
-	Pending   bool      `json:"pending"`   // instancia rodando: aplica no proximo boot
-	Restarted bool      `json:"restarted"` // publicado com restart
-	Conflicts []string  `json:"conflicts,omitempty"`
-	Problems  []Problem `json:"problems,omitempty"`
+	BatchID        string    `json:"batch_id,omitempty"`
+	Files          []string  `json:"files"`
+	Pending        bool      `json:"pending"`   // instancia rodando: aplica no proximo boot
+	Restarted      bool      `json:"restarted"` // publicado com restart
+	Conflicts      []string  `json:"conflicts,omitempty"`
+	Problems       []Problem `json:"problems,omitempty"`
+	DeferredErrors int       `json:"deferred_errors,omitempty"` // erros marcados como pendentes ignorados na publicacao
 }
 
 func gz(b []byte) []byte {
@@ -119,13 +126,18 @@ func readIfExists(p string) ([]byte, bool, error) {
 	return b, err == nil, err
 }
 
-func hasErrors(ps []Problem) bool {
+func countErrors(ps []Problem) (blocking, deferred int) {
 	for _, p := range ps {
-		if p.Severity == "error" {
-			return true
+		if p.Severity != "error" {
+			continue
 		}
+		if p.Deferred && p.Rule != RuleSyntax {
+			deferred++
+			continue
+		}
+		blocking++
 	}
-	return false
+	return blocking, deferred
 }
 
 func running(status string) bool {
@@ -166,7 +178,9 @@ func (s *Service) Publish(ctx context.Context, id, by string, restart bool) (Pub
 		return PublishResult{}, err
 	}
 	res.Problems = probs
-	if hasErrors(probs) {
+	blocking, deferred := countErrors(probs)
+	res.DeferredErrors = deferred
+	if blocking > 0 {
 		return res, cli.WithCode(cli.ExitPrecondition, ErrInvalid)
 	}
 	if s.Life == nil {

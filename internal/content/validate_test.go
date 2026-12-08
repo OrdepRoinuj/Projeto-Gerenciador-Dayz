@@ -876,3 +876,308 @@ func TestValidatorDeepLinksRemovalsAndSafeFixes(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, cli.ExitConflict, cli.Code(err), "ID obsoleto deve retornar ExitConflict (409)")
 }
+
+func TestLifetimeSuggestedFixAndBatchGroup(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	baseXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<types>
+    <!-- comentario preservado -->
+    <type name="BadZero">
+        <nominal>5</nominal>
+        <lifetime>0</lifetime>
+        <min>2</min>
+    </type>
+    <type name="BadNeg">
+        <nominal>3</nominal>
+        <lifetime>-120</lifetime>
+        <min>1</min>
+    </type>
+</types>
+`
+	ceXML := `<types>
+    <type name="BadText">
+        <nominal>1</nominal>
+        <lifetime>invalido</lifetime>
+        <min>1</min>
+    </type>
+</types>
+`
+	writeMission(t, e.mission, map[string]string{
+		"db/" + typesFile: baseXML,
+		"cfgeconomycore.xml": `<economycore>
+    <ce folder="custom">
+        <file name="mod_types.xml" type="types"/>
+    </ce>
+</economycore>
+`,
+		"custom/mod_types.xml": ceXML,
+	})
+
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, ps, 3)
+
+	for _, p := range ps {
+		assert.Equal(t, RuleTypeInvalid, p.Rule)
+		assert.Equal(t, "error", p.Severity)
+		require.NotNil(t, p.Fix, "lifetime invalido deve propor correcao")
+		assert.Equal(t, defaultSafeLifetime, p.Fix.SuggestedValue)
+		assert.Contains(t, p.Fix.Description, defaultSafeLifetime)
+		assert.Equal(t, RuleTypeInvalid+":lifetime", p.Fix.FixGroup)
+		assert.NotEmpty(t, p.Fingerprint)
+	}
+
+	st, err := e.s.Status(ctx, "chernarus_1")
+	require.NoError(t, err)
+	rev, changed, err := e.s.ApplyFixGroup(ctx, "chernarus_1", RuleTypeInvalid+":lifetime", st.DraftRev, "dono")
+	require.NoError(t, err)
+	assert.Equal(t, st.DraftRev+1, rev, "lote atomico incrementa draft_rev uma unica vez")
+	assert.ElementsMatch(t, []string{"custom/mod_types.xml", "db/types.xml"}, changed)
+
+	// Disco permanece intacto antes da publicacao
+	assert.Equal(t, baseXML, e.disk(t, "db/"+typesFile))
+	assert.Equal(t, ceXML, e.disk(t, "custom/mod_types.xml"))
+
+	fBase, err := e.s.Read(ctx, "chernarus_1", "db/types.xml")
+	require.NoError(t, err)
+	assert.Contains(t, string(fBase.Content), "<!-- comentario preservado -->")
+	assert.Equal(t, 2, strings.Count(string(fBase.Content), "<lifetime>3888000</lifetime>"))
+
+	fCE, err := e.s.Read(ctx, "chernarus_1", "custom/mod_types.xml")
+	require.NoError(t, err)
+	assert.Contains(t, string(fCE.Content), "<lifetime>3888000</lifetime>")
+
+	ps2, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Empty(t, ps2)
+
+	// Grupo sem correcoes disponiveis devolve conflito (409)
+	_, _, err = e.s.ApplyFixGroup(ctx, "chernarus_1", RuleTypeInvalid+":lifetime", rev, "dono")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+}
+
+func TestModItemsRegisteredXMLAutofixAndBatch(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	// XML do mod ja declarado em cfgeconomycore.xml (incluindo tag vazia <types/> para testar
+	// insercao em lote sem xmlpatch.ErrOverlap).
+	ecoRegistered := `<economycore>
+    <ce folder="custom">
+        <file name="1559212036_cf_types.xml" type="types"/>
+    </ce>
+</economycore>
+`
+	writeMission(t, e.mission, map[string]string{
+		"cfglimitsdefinition.xml":        limitsXML,
+		"cfgeconomycore.xml":             ecoRegistered,
+		"custom/1559212036_cf_types.xml": "<types/>\n",
+	})
+	typesBinPath := filepath.Join(e.mission, "storage_1", "data", "types.bin")
+	require.NoError(t, os.MkdirAll(filepath.Dir(typesBinPath), 0o750))
+	require.NoError(t, os.WriteFile(typesBinPath, []byte("BIN_OK"), 0o640))
+
+	modDir := filepath.Join(t.TempDir(), "depot", "mods", "1559212036", "1")
+	writeMission(t, modDir, map[string]string{
+		"Extras/CF_types.xml": `<types>
+    <type name="AKM"><nominal>1</nominal></type>
+    <type name="CF_Radio"><nominal>2</nominal><category name="desconhecida"/></type>
+    <type name="CF_Battery"><nominal>5</nominal><lifetime>0</lifetime></type>
+</types>
+`,
+	})
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('1559212036','Community Framework','steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('1559212036','1',?,1,'h',1)`, modDir)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('chernarus_1','1559212036','mod',1,1,'1')`)
+	require.NoError(t, err)
+
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	var modProbs []Problem
+	for _, p := range ps {
+		if p.Rule == RuleModNoEconomy {
+			modProbs = append(modProbs, p)
+		}
+	}
+	require.Len(t, modProbs, 2, "um achado por item ausente no XML ja registrado do mod")
+	wantGroup := RuleModNoEconomy + ":insert:custom/1559212036_cf_types.xml"
+	for _, p := range modProbs {
+		assert.Equal(t, "custom/1559212036_cf_types.xml", p.Path)
+		assert.Equal(t, "warning", p.Severity)
+		require.NotNil(t, p.Target)
+		assert.Equal(t, "types", p.Target.Screen)
+		assert.Equal(t, "custom/1559212036_cf_types.xml", p.Target.Params["file"])
+		assert.Equal(t, p.ItemKey, p.Target.Params["q"])
+		require.NotNil(t, p.Fix)
+		assert.Equal(t, wantGroup, p.Fix.FixGroup)
+		assert.NotContains(t, p.Fix.Description, "cfgeconomycore.xml")
+	}
+
+	// Aplicacao em lote no XML vazio <types/> sem xmlpatch.ErrOverlap e sem tocar cfgeconomycore.xml
+	st, err := e.s.Status(ctx, "chernarus_1")
+	require.NoError(t, err)
+	rev, changed, err := e.s.ApplyFixGroup(ctx, "chernarus_1", wantGroup, st.DraftRev, "dono")
+	require.NoError(t, err)
+	assert.Equal(t, st.DraftRev+1, rev)
+	assert.Equal(t, []string{"custom/1559212036_cf_types.xml"}, changed, "cfgeconomycore.xml nao e alterado quando ja declarado")
+
+	f, err := e.s.Read(ctx, "chernarus_1", "custom/1559212036_cf_types.xml")
+	require.NoError(t, err)
+	got := string(f.Content)
+	assert.Contains(t, got, `<type name="CF_Radio">`)
+	assert.Contains(t, got, `<type name="CF_Battery">`)
+	assert.Contains(t, got, `<nominal>0</nominal>`)
+	assert.Contains(t, got, `<lifetime>3888000</lifetime>`)
+	assert.Contains(t, got, `<flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/>`)
+
+	// Disco e storage_1/data/types.bin intactos
+	assert.Equal(t, "<types/>\n", e.disk(t, "custom/1559212036_cf_types.xml"))
+	binAfter, err := os.ReadFile(typesBinPath)
+	require.NoError(t, err)
+	assert.Equal(t, "BIN_OK", string(binAfter))
+
+	// Revalidacao completamente limpa (valores padrao seguros nao geram erros novos)
+	ps2, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Empty(t, ps2)
+}
+
+func TestValidatorPendingDeferUndeferAndPublish(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	xmlV1 := `<types>
+    <type name="BadLifeA">
+        <nominal>2</nominal>
+        <lifetime>0</lifetime>
+        <min>1</min>
+    </type>
+    <type name="BadLifeB">
+        <nominal>2</nominal>
+        <lifetime>-5</lifetime>
+        <min>1</min>
+    </type>
+</types>
+`
+	e.save(t, "db/types.xml", xmlV1)
+
+	ps1, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, ps1, 2)
+	var fpA, fpB string
+	for _, p := range ps1 {
+		switch p.ItemKey {
+		case "BadLifeA:lifetime":
+			fpA = p.Fingerprint
+		case "BadLifeB:lifetime":
+			fpB = p.Fingerprint
+		}
+	}
+	require.NotEmpty(t, fpA)
+	require.NotEmpty(t, fpB)
+	assert.NotEqual(t, fpA, fpB)
+
+	// Marca BadLifeA como pendente
+	defA, err := e.s.DeferProblem(ctx, "chernarus_1", DeferProblemRequest{
+		Fingerprint: fpA,
+		Reason:      "aguardando balanceamento",
+	}, "pedro")
+	require.NoError(t, err)
+	assert.Equal(t, fpA, defA.Fingerprint)
+	assert.Equal(t, RuleTypeInvalid, defA.Rule)
+	assert.Equal(t, "db/types.xml", defA.FilePath)
+	assert.Equal(t, "BadLifeA:lifetime", defA.ItemKey)
+	assert.Equal(t, "pedro", defA.MarkedBy)
+
+	// Desloca linhas no arquivo e confirma estabilidade do fingerprint (independente de linha)
+	xmlShifted := "<!-- linha 1 -->\n<!-- linha 2 -->\n<!-- linha 3 -->\n" + xmlV1
+	e.save(t, "db/types.xml", xmlShifted)
+
+	psShifted, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, psShifted, 2)
+	var probA, probB *Problem
+	for i := range psShifted {
+		switch psShifted[i].ItemKey {
+		case "BadLifeA:lifetime":
+			probA = &psShifted[i]
+		case "BadLifeB:lifetime":
+			probB = &psShifted[i]
+		}
+	}
+	require.NotNil(t, probA)
+	require.NotNil(t, probB)
+	assert.Equal(t, fpA, probA.Fingerprint, "fingerprint nao muda quando numero de linha muda")
+	assert.True(t, probA.Deferred, "marcacao pendente continua associada apos deslocamento de linha")
+	assert.Equal(t, "aguardando balanceamento", probA.DeferReason)
+	assert.False(t, probB.Deferred)
+
+	// Publicacao continua bloqueada enquanto existir erro nao pendente (BadLifeB)
+	resBlocked, err := e.s.Publish(ctx, "chernarus_1", "pedro", false)
+	require.ErrorIs(t, err, ErrInvalid)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	assert.Equal(t, 1, resBlocked.DeferredErrors)
+
+	// ApplyFixGroup corrige apenas BadLifeB (pula BadLifeA que esta pendente)
+	st, err := e.s.Status(ctx, "chernarus_1")
+	require.NoError(t, err)
+	_, _, err = e.s.ApplyFixGroup(ctx, "chernarus_1", RuleTypeInvalid+":lifetime", st.DraftRev, "pedro")
+	require.NoError(t, err)
+
+	// Agora so resta BadLifeA (pendente): Publish deve suceder e retornar DeferredErrors = 1
+	resOK, err := e.s.Publish(ctx, "chernarus_1", "pedro", false)
+	require.NoError(t, err)
+	assert.NotEmpty(t, resOK.BatchID)
+	assert.Equal(t, 1, resOK.DeferredErrors)
+	assert.Contains(t, e.disk(t, "db/"+typesFile), "<lifetime>3888000</lifetime>")
+	assert.Contains(t, e.disk(t, "db/"+typesFile), "<lifetime>0</lifetime>")
+
+	// Desmarcar pendente volta a bloquear publicacao
+	removed, err := e.s.UndeferProblem(ctx, "chernarus_1", fpA)
+	require.NoError(t, err)
+	assert.True(t, removed)
+
+	e.save(t, "db/types.xml", e.disk(t, "db/"+typesFile)+"<!-- novo toque -->\n")
+	_, err = e.s.Publish(ctx, "chernarus_1", "pedro", false)
+	require.ErrorIs(t, err, ErrInvalid)
+
+	// Erro de sintaxe XML nunca pode ser marcado como pendente (cli.ExitUsage)
+	e.save(t, "db/types.xml", "<types>\n<type name=\"Quebrado\">\n</types>\n")
+	psSyntax, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, psSyntax, 1)
+	assert.Equal(t, RuleSyntax, psSyntax[0].Rule)
+
+	_, err = e.s.DeferProblem(ctx, "chernarus_1", DeferProblemRequest{
+		Fingerprint: psSyntax[0].Fingerprint,
+		Rule:        RuleSyntax,
+	}, "pedro")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// Mesmo se o cliente tentar disfarcar a regra no payload, o backend bloqueia com ExitUsage
+	_, err = e.s.DeferProblem(ctx, "chernarus_1", DeferProblemRequest{
+		Fingerprint: psSyntax[0].Fingerprint,
+		Rule:        RuleTypeInvalid,
+	}, "pedro")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// Defesa em profundidade: mesmo inserindo manualmente no banco, syntax continua bloqueando Publish
+	require.NoError(t, e.st.W.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+		InstanceID:  "chernarus_1",
+		Fingerprint: psSyntax[0].Fingerprint,
+		Rule:        RuleSyntax,
+		FilePath:    "db/types.xml",
+		MarkedBy:    "tamper",
+		MarkedAt:    1,
+	}))
+	resSyn, err := e.s.Publish(ctx, "chernarus_1", "pedro", false)
+	require.ErrorIs(t, err, ErrInvalid)
+	assert.Zero(t, resSyn.DeferredErrors)
+}

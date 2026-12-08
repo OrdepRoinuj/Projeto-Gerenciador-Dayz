@@ -102,6 +102,24 @@ func (q *Queries) DeleteDraftFile(ctx context.Context, arg DeleteDraftFileParams
 	return result.RowsAffected()
 }
 
+const deleteValidatorPendingRule = `-- name: DeleteValidatorPendingRule :execrows
+DELETE FROM validator_pending_rules
+WHERE instance_id = ? AND fingerprint = ?
+`
+
+type DeleteValidatorPendingRuleParams struct {
+	InstanceID  string
+	Fingerprint string
+}
+
+func (q *Queries) DeleteValidatorPendingRule(ctx context.Context, arg DeleteValidatorPendingRuleParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteValidatorPendingRule, arg.InstanceID, arg.Fingerprint)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const ensureDraft = `-- name: EnsureDraft :exec
 INSERT INTO content_drafts (instance_id, updated_at) VALUES (?, ?) ON CONFLICT (instance_id) DO NOTHING
 `
@@ -221,6 +239,32 @@ func (q *Queries) GetRevision2(ctx context.Context, arg GetRevision2Params) (Con
 		&i.PublishedSha256,
 		&i.PublishedBy,
 		&i.PublishedAt,
+	)
+	return i, err
+}
+
+const getValidatorPendingRule = `-- name: GetValidatorPendingRule :one
+SELECT instance_id, fingerprint, rule, file_path, item_key, reason, marked_by, marked_at FROM validator_pending_rules
+WHERE instance_id = ? AND fingerprint = ?
+`
+
+type GetValidatorPendingRuleParams struct {
+	InstanceID  string
+	Fingerprint string
+}
+
+func (q *Queries) GetValidatorPendingRule(ctx context.Context, arg GetValidatorPendingRuleParams) (ValidatorPendingRule, error) {
+	row := q.db.QueryRowContext(ctx, getValidatorPendingRule, arg.InstanceID, arg.Fingerprint)
+	var i ValidatorPendingRule
+	err := row.Scan(
+		&i.InstanceID,
+		&i.Fingerprint,
+		&i.Rule,
+		&i.FilePath,
+		&i.ItemKey,
+		&i.Reason,
+		&i.MarkedBy,
+		&i.MarkedAt,
 	)
 	return i, err
 }
@@ -540,6 +584,44 @@ func (q *Queries) ListOldRolledBack(ctx context.Context, createdAt int64) ([]str
 	return items, nil
 }
 
+const listValidatorPendingRules = `-- name: ListValidatorPendingRules :many
+SELECT instance_id, fingerprint, rule, file_path, item_key, reason, marked_by, marked_at FROM validator_pending_rules
+WHERE instance_id = ?
+ORDER BY marked_at DESC, fingerprint ASC
+`
+
+func (q *Queries) ListValidatorPendingRules(ctx context.Context, instanceID string) ([]ValidatorPendingRule, error) {
+	rows, err := q.db.QueryContext(ctx, listValidatorPendingRules, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ValidatorPendingRule{}
+	for rows.Next() {
+		var i ValidatorPendingRule
+		if err := rows.Scan(
+			&i.InstanceID,
+			&i.Fingerprint,
+			&i.Rule,
+			&i.FilePath,
+			&i.ItemKey,
+			&i.Reason,
+			&i.MarkedBy,
+			&i.MarkedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setDraftGameplay = `-- name: SetDraftGameplay :exec
 UPDATE content_drafts SET enable_gameplay_file = ? WHERE instance_id = ?
 `
@@ -602,6 +684,43 @@ func (q *Queries) UpsertDraftFile(ctx context.Context, arg UpsertDraftFileParams
 		arg.NewContent,
 		arg.UpdatedBy,
 		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertValidatorPendingRule = `-- name: UpsertValidatorPendingRule :exec
+INSERT INTO validator_pending_rules (instance_id, fingerprint, rule, file_path, item_key, reason, marked_by, marked_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (instance_id, fingerprint) DO UPDATE SET
+    rule = excluded.rule,
+    file_path = excluded.file_path,
+    item_key = excluded.item_key,
+    reason = excluded.reason,
+    marked_by = excluded.marked_by,
+    marked_at = excluded.marked_at
+`
+
+type UpsertValidatorPendingRuleParams struct {
+	InstanceID  string
+	Fingerprint string
+	Rule        string
+	FilePath    string
+	ItemKey     string
+	Reason      string
+	MarkedBy    string
+	MarkedAt    int64
+}
+
+func (q *Queries) UpsertValidatorPendingRule(ctx context.Context, arg UpsertValidatorPendingRuleParams) error {
+	_, err := q.db.ExecContext(ctx, upsertValidatorPendingRule,
+		arg.InstanceID,
+		arg.Fingerprint,
+		arg.Rule,
+		arg.FilePath,
+		arg.ItemKey,
+		arg.Reason,
+		arg.MarkedBy,
+		arg.MarkedAt,
 	)
 	return err
 }

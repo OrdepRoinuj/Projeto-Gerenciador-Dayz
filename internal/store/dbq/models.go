@@ -259,6 +259,17 @@ type User struct {
 	TotpLastStep  int64
 }
 
+type ValidatorPendingRule struct {
+	InstanceID  string
+	Fingerprint string
+	Rule        string
+	FilePath    string
+	ItemKey     string
+	Reason      string
+	MarkedBy    string
+	MarkedAt    int64
+}
+
 type Wipe struct {
 	ID             string
 	InstanceID     string

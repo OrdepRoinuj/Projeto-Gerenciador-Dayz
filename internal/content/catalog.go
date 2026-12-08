@@ -170,39 +170,192 @@ func (s *Service) Catalog(ctx context.Context, id, q string) ([]Item, error) {
 	return out, nil
 }
 
-// checkModItems: itens de mods ativos sem nenhuma entrada na economia (spec §13.5). A correcao
-// importa o arquivo de tipos do mod para custom/ e o registra em cfgeconomycore.xml (rascunho).
-func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[string]bool, addFix func(*Problem, string, string, fixer)) error {
+// checkModItems: itens de mods ativos sem nenhuma entrada na economia (spec §13.5).
+// Quando o XML alvo do mod ja esta declarado na configuracao da economia/missao, propoe inserir
+// cada <type name="..."> ausente com valores seguros padrao diretamente nesse XML via xmlpatch.
+// Quando o arquivo ainda nao esta declarado, mantem a sugestao de importar e registrar em cfgeconomycore.xml.
+func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[string]bool, addFix fixAdder) error {
 	mfs, err := s.modTypesFiles(ctx, fs.inst)
 	if err != nil {
 		return err
 	}
+	if len(mfs) == 0 {
+		return nil
+	}
+
+	type ceCandidate struct {
+		path  string
+		doc   *xmlpatch.Doc
+		types map[string]bool
+	}
+	baseKey := fs.key(baseTypes)
+	baseNames := map[string]bool{}
+	if bd := fs.doc(baseTypes); bd != nil && bd.Root != nil {
+		for _, t := range bd.Root.ChildrenNamed("type") {
+			if n, _ := t.Attr("name"); n != "" {
+				baseNames[strings.ToLower(n)] = true
+			}
+		}
+	}
+	var ceTargets []ceCandidate
+	seenCE := map[string]bool{}
+	for _, r := range fs.registered() {
+		if lower(strings.TrimSpace(fileType(r.Node))) != "types" {
+			continue
+		}
+		k := fs.key(r.Path)
+		if k == baseKey || seenCE[k] {
+			continue
+		}
+		seenCE[k] = true
+		d := fs.doc(k)
+		if d == nil || d.Root == nil || d.Root.Name != "types" {
+			continue
+		}
+		tset := map[string]bool{}
+		for _, t := range d.Root.ChildrenNamed("type") {
+			if n, _ := t.Attr("name"); n != "" {
+				tset[strings.ToLower(n)] = true
+			}
+		}
+		ceTargets = append(ceTargets, ceCandidate{path: k, doc: d, types: tset})
+	}
+
+	findRegisteredTarget := func(mf modTypesFile) *ceCandidate {
+		if len(ceTargets) == 0 {
+			return nil
+		}
+		impName := importName(mf)
+		impPath := fs.key(path.Join("custom", impName))
+		relPath := fs.key(mf.Rel)
+		modBase := strings.ToLower(path.Base(mf.Rel))
+
+		for i := range ceTargets {
+			if ceTargets[i].path == impPath {
+				return &ceTargets[i]
+			}
+		}
+		for i := range ceTargets {
+			if strings.ToLower(path.Base(ceTargets[i].path)) == impName {
+				return &ceTargets[i]
+			}
+		}
+		for i := range ceTargets {
+			if ceTargets[i].path == relPath {
+				return &ceTargets[i]
+			}
+		}
+		if modBase != "types.xml" {
+			for i := range ceTargets {
+				if strings.ToLower(path.Base(ceTargets[i].path)) == modBase {
+					return &ceTargets[i]
+				}
+			}
+		} else if mf.ModID != "" {
+			mid := strings.ToLower(mf.ModID)
+			for i := range ceTargets {
+				if strings.Contains(strings.ToLower(ceTargets[i].path), mid) {
+					return &ceTargets[i]
+				}
+			}
+		}
+		var best *ceCandidate
+		bestOverlap := 0
+		for i := range ceTargets {
+			overlap := 0
+			for _, t := range mf.Doc.Root.ChildrenNamed("type") {
+				n, _ := t.Attr("name")
+				if n == "" {
+					continue
+				}
+				ln := strings.ToLower(n)
+				if baseNames[ln] {
+					continue
+				}
+				if ceTargets[i].types[ln] {
+					overlap++
+				}
+			}
+			if overlap > bestOverlap {
+				bestOverlap = overlap
+				best = &ceTargets[i]
+			}
+		}
+		return best
+	}
+
+	emittedInsert := map[string]bool{}
 	for _, mf := range mfs {
 		var missing []string
+		seenMissing := map[string]bool{}
 		for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-			if n, _ := t.Attr("name"); n != "" && !inMission[strings.ToLower(n)] {
-				missing = append(missing, n)
+			n, _ := t.Attr("name")
+			if n == "" {
+				continue
 			}
+			ln := strings.ToLower(n)
+			if inMission[ln] || seenMissing[ln] {
+				continue
+			}
+			seenMissing[ln] = true
+			missing = append(missing, n)
 		}
 		if len(missing) == 0 {
 			continue
-		}
-		sample := missing
-		if len(sample) > 5 {
-			sample = sample[:5]
 		}
 		label := mf.ModName
 		if label == "" {
 			label = "@" + mf.ModID
 		}
+		if reg := findRegisteredTarget(mf); reg != nil {
+			targetFile := reg.path
+			targetDoc := reg.doc
+			for _, itemName := range missing {
+				ik := targetFile + "|" + strings.ToLower(itemName)
+				if emittedInsert[ik] {
+					continue
+				}
+				emittedInsert[ik] = true
+				p := Problem{
+					Rule:     RuleModNoEconomy,
+					Path:     targetFile,
+					Severity: "warning",
+					ItemKey:  itemName,
+					Message:  fmt.Sprintf("item %q do mod %s ausente em %s", itemName, label, targetFile),
+					Target:   typeTarget(targetFile, itemName, 0),
+				}
+				nameCopy := itemName
+				addFix(&p, Fix{
+					ID:          fmt.Sprintf("%s:insert:%s:%s", RuleModNoEconomy, targetFile, strings.ToLower(nameCopy)),
+					Description: fmt.Sprintf("inserir <type name=%q> com valores padrao seguros em %s", nameCopy, targetFile),
+					FixGroup:    fmt.Sprintf("%s:insert:%s", RuleModNoEconomy, targetFile),
+				}, func(b *fixBatch) error {
+					return b.appendChild(targetFile, targetDoc.Root, safeModTypeXML(nameCopy))
+				})
+				fs.add(p)
+			}
+			continue
+		}
+
+		sample := missing
+		if len(sample) > 5 {
+			sample = sample[:5]
+		}
 		p := Problem{
-			Rule: RuleModNoEconomy, Path: "@" + mf.ModID + "/" + mf.Rel, Severity: "warning",
-			Message: fmt.Sprintf("%d item(ns) do mod %s sem entrada na economia (ex.: %s)", len(missing), label, strings.Join(sample, ", ")),
-			Target:  &ProblemTarget{Screen: "economy-core", Label: "Economy Core", Params: map[string]string{"section": "ce"}},
+			Rule:     RuleModNoEconomy,
+			Path:     "@" + mf.ModID + "/" + mf.Rel,
+			Severity: "warning",
+			ItemKey:  mf.ModID + ":" + strings.ToLower(mf.Rel),
+			Message:  fmt.Sprintf("%d item(ns) do mod %s sem entrada na economia (ex.: %s)", len(missing), label, strings.Join(sample, ", ")),
+			Target:   &ProblemTarget{Screen: "economy-core", Label: "Economy Core", Params: map[string]string{"section": "ce"}},
 		}
 		target := path.Join("custom", importName(mf))
 		src := mf.Doc.Src
-		addFix(&p, RuleModNoEconomy+":"+mf.ModID+":"+strings.ToLower(mf.Rel), "importar "+mf.Rel+" do mod como "+target+" e registrar", func(b *fixBatch) error {
+		addFix(&p, Fix{
+			ID:          RuleModNoEconomy + ":" + mf.ModID + ":" + strings.ToLower(mf.Rel),
+			Description: "importar " + mf.Rel + " do mod como " + target + " e registrar",
+			FixGroup:    RuleModNoEconomy + ":import",
+		}, func(b *fixBatch) error {
 			if b.fs.exists(target) {
 				return cli.Codef(cli.ExitConflict, "content: %s ja existe na missao", target)
 			}
@@ -212,6 +365,19 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 		fs.add(p)
 	}
 	return nil
+}
+
+func safeModTypeXML(name string) string {
+	return fmt.Sprintf(`<type name="%s">
+    <nominal>0</nominal>
+    <lifetime>%s</lifetime>
+    <restock>0</restock>
+    <min>0</min>
+    <quantmin>-1</quantmin>
+    <quantmax>-1</quantmax>
+    <cost>100</cost>
+    <flags count_in_cargo="0" count_in_hoarder="0" count_in_map="1" count_in_player="0" crafted="0" deloot="0"/>
+</type>`, xmlpatch.EscapeAttr(name, '"'), defaultSafeLifetime)
 }
 
 // importName gera o nome do arquivo importado: <id do mod>_<nome do arquivo>.
