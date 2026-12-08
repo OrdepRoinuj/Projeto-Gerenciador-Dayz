@@ -336,6 +336,11 @@ func (c *Client) DeleteMod(ctx context.Context, workshopID string) (mods.DeleteR
 	return out, c.do(ctx, http.MethodDelete, "/v1/mods/"+url.PathEscape(workshopID), nil, &out)
 }
 
+func (c *Client) DeleteModsBatch(ctx context.Context, req DeleteModsBatchRequest) (mods.DeleteBatchResult, error) {
+	var out mods.DeleteBatchResult
+	return out, c.do(ctx, http.MethodPost, "/v1/mods/delete-batch", req, &out)
+}
+
 func (c *Client) Collection(ctx context.Context, ref string) (CollectionResponse, error) {
 	var out CollectionResponse
 	return out, c.do(ctx, http.MethodGet, "/v1/workshop/"+url.PathEscape(ref)+"/collection", nil, &out)

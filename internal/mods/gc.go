@@ -2,6 +2,7 @@ package mods
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -160,12 +161,81 @@ type DeleteResult struct {
 	FreedBytes      int64  `json:"freed_bytes"`
 }
 
+// MaxDeleteBatchIDs e o limite maximo de workshop_ids aceitos por lote em DeleteModsBatch.
+const MaxDeleteBatchIDs = 100
+
+// Status individuais possiveis para cada mod em DeleteModsBatch.
+const (
+	DeleteStatusDeleted              = "deleted"
+	DeleteStatusRequiresConfirmation = "requires_confirmation"
+	DeleteStatusInstanceRunning      = "instance_running"
+	DeleteStatusJobActive            = "job_active"
+	DeleteStatusNotFound             = "not_found"
+	DeleteStatusError                = "error"
+)
+
+// AffectedInstance identifica uma instancia afetada (vinculada em instance_mods ou com junction residual).
+type AffectedInstance struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+// DeleteBatchItem descreve o desfecho individual de um mod dentro de DeleteModsBatch.
+type DeleteBatchItem struct {
+	WorkshopID        string             `json:"workshop_id"`
+	Name              string             `json:"name,omitempty"`
+	Source            string             `json:"source,omitempty"`
+	Status            string             `json:"status"`
+	VersionsRemoved   int                `json:"versions_removed,omitempty"`
+	FreedBytes        int64              `json:"freed_bytes,omitempty"`
+	UnlinkedInstances []string           `json:"unlinked_instances,omitempty"`
+	JunctionsRemoved  int                `json:"junctions_removed,omitempty"`
+	AffectedInstances []AffectedInstance `json:"affected_instances,omitempty"`
+	ActiveInstances   []AffectedInstance `json:"active_instances,omitempty"`
+	JobID             string             `json:"job_id,omitempty"`
+	Error             string             `json:"error,omitempty"`
+}
+
+// DeleteBatchSummary agrega as contagens de uma execucao de DeleteModsBatch.
+type DeleteBatchSummary struct {
+	Requested            int   `json:"requested"`
+	Deleted              int   `json:"deleted"`
+	RequiresConfirmation int   `json:"requires_confirmation"`
+	Blocked              int   `json:"blocked"`
+	NotFound             int   `json:"not_found"`
+	Errors               int   `json:"errors"`
+	VersionsRemoved      int   `json:"versions_removed"`
+	FreedBytes           int64 `json:"freed_bytes"`
+	UnlinkedLinks        int   `json:"unlinked_links"`
+	JunctionsRemoved     int   `json:"junctions_removed"`
+}
+
+// DeleteBatchResult e o resultado consolidado de Manager.DeleteModsBatch.
+type DeleteBatchResult struct {
+	ForceUnlink bool               `json:"force_unlink"`
+	Items       []DeleteBatchItem  `json:"items"`
+	Summary     DeleteBatchSummary `json:"summary"`
+}
+
+func isValidWorkshopID(id string) bool {
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") || strings.ContainsAny(id, `\/:`) {
+		return false
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
 // DeleteMod exclui manualmente um mod do deposito (todas as versoes em disco e registros no ord.db)
 // somente quando nenhuma instancia esta vinculada a ele, nao ha download/reparo pendente e nao ha
 // junction NTFS gerenciada apontando para o mod em server\ de nenhuma instancia.
 func (m *Manager) DeleteMod(ctx context.Context, workshopID string) (DeleteResult, error) {
 	workshopID = strings.TrimSpace(workshopID)
-	if workshopID == "" || workshopID == "." || workshopID == ".." || strings.Contains(workshopID, "..") || strings.ContainsAny(workshopID, `\/:`) {
+	if !isValidWorkshopID(workshopID) {
 		return DeleteResult{}, usage("workshop_id invalido")
 	}
 	if m.Cfg == nil || strings.TrimSpace(m.Cfg.DepotDir) == "" {
@@ -295,4 +365,471 @@ func (m *Manager) DeleteMod(ctx context.Context, workshopID string) (DeleteResul
 		VersionsRemoved: len(versions),
 		FreedBytes:      freedBytes,
 	}, nil
+}
+
+// DeleteModsBatch exclui em lote mods do deposito avaliando cada item de forma independente:
+//   - Valida entrada (nao vazia, deduplicada preservando ordem, maximo de 100 IDs).
+//   - Rejeita individualmente mods com job download_mod ativo (job_active).
+//   - Exclui imediatamente mods sem vinculo nem junction residual.
+//   - Para mods vinculados ou com junction residual:
+//   - forceUnlink=false -> retorna requires_confirmation + affected_instances sem apagar nada.
+//   - forceUnlink=true  -> bloqueia com instance_running se qualquer instancia afetada estiver ativa
+//     (ADR-03); se todas estiverem paradas (stopped/crashed/crash_loop), remove vinculos em
+//     instance_mods, remove junctions NTFS fisicas, apaga arquivos do deposito e remove registros no banco.
+func (m *Manager) DeleteModsBatch(ctx context.Context, workshopIDs []string, forceUnlink bool) (DeleteBatchResult, error) {
+	if m.Cfg == nil || strings.TrimSpace(m.Cfg.DepotDir) == "" {
+		return DeleteBatchResult{}, fmt.Errorf("depot: diretorio do deposito nao configurado")
+	}
+	if len(workshopIDs) == 0 {
+		return DeleteBatchResult{}, usage("informe ao menos um workshop_id")
+	}
+	if len(workshopIDs) > MaxDeleteBatchIDs {
+		return DeleteBatchResult{}, usage("maximo de %d mods por lote", MaxDeleteBatchIDs)
+	}
+
+	uniqueIDs := make([]string, 0, len(workshopIDs))
+	seen := make(map[string]struct{}, len(workshopIDs))
+	for _, raw := range workshopIDs {
+		id := strings.TrimSpace(raw)
+		if !isValidWorkshopID(id) {
+			return DeleteBatchResult{}, usage("workshop_id invalido: %q", raw)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+
+	res := DeleteBatchResult{
+		ForceUnlink: forceUnlink,
+		Items:       make([]DeleteBatchItem, 0, len(uniqueIDs)),
+		Summary: DeleteBatchSummary{
+			Requested: len(uniqueIDs),
+		},
+	}
+
+	for _, wid := range uniqueIDs {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		item := m.deleteBatchItem(ctx, wid, forceUnlink)
+		res.Items = append(res.Items, item)
+		switch item.Status {
+		case DeleteStatusDeleted:
+			res.Summary.Deleted++
+			res.Summary.VersionsRemoved += item.VersionsRemoved
+			res.Summary.FreedBytes += item.FreedBytes
+			res.Summary.UnlinkedLinks += len(item.UnlinkedInstances)
+			res.Summary.JunctionsRemoved += item.JunctionsRemoved
+		case DeleteStatusRequiresConfirmation:
+			res.Summary.RequiresConfirmation++
+		case DeleteStatusInstanceRunning, DeleteStatusJobActive:
+			res.Summary.Blocked++
+		case DeleteStatusNotFound:
+			res.Summary.NotFound++
+		default:
+			res.Summary.Errors++
+		}
+	}
+
+	return res, nil
+}
+
+type affectedInstInfo struct {
+	ID        string
+	Name      string
+	Status    string
+	RootPath  string
+	hasDBLink bool
+}
+
+var errBatchItemAbort = errors.New("batch item aborted")
+
+func toAffectedInstances(list []affectedInstInfo) []AffectedInstance {
+	out := make([]AffectedInstance, 0, len(list))
+	for _, a := range list {
+		out = append(out, AffectedInstance{
+			ID:     a.ID,
+			Name:   a.Name,
+			Status: a.Status,
+		})
+	}
+	return out
+}
+
+func activeAffectedInstances(list []affectedInstInfo) []AffectedInstance {
+	out := make([]AffectedInstance, 0)
+	for _, a := range list {
+		if !isStoppedStatus(a.Status) {
+			out = append(out, AffectedInstance{
+				ID:     a.ID,
+				Name:   a.Name,
+				Status: a.Status,
+			})
+		}
+	}
+	return out
+}
+
+func formatActiveInstances(active []AffectedInstance) string {
+	parts := make([]string, 0, len(active))
+	for _, a := range active {
+		parts = append(parts, fmt.Sprintf("%s (%s)", a.ID, a.Status))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (m *Manager) deleteBatchItem(ctx context.Context, workshopID string, forceUnlink bool) DeleteBatchItem {
+	var (
+		mod          dbq.Mod
+		linkedRows   []dbq.ListAffectedInstancesByModRow
+		allInstances []dbq.Instance
+		earlyItem    *DeleteBatchItem
+	)
+
+	// 1. Snapshot consistente no ord.db (sem I/O de disco durante a transacao).
+	err := m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		var qerr error
+		mod, qerr = q.GetMod(ctx, workshopID)
+		if qerr != nil {
+			if IsNotFound(qerr) {
+				earlyItem = &DeleteBatchItem{
+					WorkshopID: workshopID,
+					Status:     DeleteStatusNotFound,
+					Error:      fmt.Sprintf("mod %s nao esta cadastrado no deposito", workshopID),
+				}
+				return errBatchItemAbort
+			}
+			return qerr
+		}
+		if existing, jerr := q.PendingModDownloadJobByWorkshopID(ctx, workshopID); jerr == nil {
+			earlyItem = &DeleteBatchItem{
+				WorkshopID: mod.WorkshopID,
+				Name:       mod.Name,
+				Source:     mod.Source,
+				Status:     DeleteStatusJobActive,
+				JobID:      existing.ID,
+				Error:      fmt.Sprintf("mod %s possui download/reparo em andamento (job %s)", mod.WorkshopID, existing.ID),
+			}
+			return errBatchItemAbort
+		}
+		linkedRows, qerr = q.ListAffectedInstancesByMod(ctx, workshopID)
+		if qerr != nil {
+			return qerr
+		}
+		allInstances, qerr = q.ListInstances(ctx)
+		return qerr
+	})
+	if errors.Is(err, errBatchItemAbort) && earlyItem != nil {
+		return *earlyItem
+	}
+	if err != nil {
+		return DeleteBatchItem{
+			WorkshopID: workshopID,
+			Name:       mod.Name,
+			Source:     mod.Source,
+			Status:     DeleteStatusError,
+			Error:      err.Error(),
+		}
+	}
+
+	linkedByID := make(map[string]struct{}, len(linkedRows))
+	for _, r := range linkedRows {
+		linkedByID[r.ID] = struct{}{}
+	}
+
+	// 2. Verifica junctions NTFS gerenciadas em todas as instancias (fora da transacao SQLite).
+	affected := make([]affectedInstInfo, 0, len(linkedRows))
+	junctionOnlyIDs := make([]string, 0)
+	for _, inst := range allInstances {
+		_, hasLink := linkedByID[inst.ID]
+		juncs, jerr := depot.FindModJunctions(filepath.Join(inst.RootPath, "server"), m.Cfg.DepotDir, workshopID)
+		if jerr != nil {
+			return DeleteBatchItem{
+				WorkshopID: mod.WorkshopID,
+				Name:       mod.Name,
+				Source:     mod.Source,
+				Status:     DeleteStatusError,
+				Error:      jerr.Error(),
+			}
+		}
+		if hasLink || len(juncs) > 0 {
+			affected = append(affected, affectedInstInfo{
+				ID:        inst.ID,
+				Name:      inst.Name,
+				Status:    inst.Status,
+				RootPath:  inst.RootPath,
+				hasDBLink: hasLink,
+			})
+			if !hasLink {
+				junctionOnlyIDs = append(junctionOnlyIDs, inst.ID)
+			}
+		}
+	}
+
+	if len(affected) > 0 {
+		if !forceUnlink {
+			return DeleteBatchItem{
+				WorkshopID:        mod.WorkshopID,
+				Name:              mod.Name,
+				Source:            mod.Source,
+				Status:            DeleteStatusRequiresConfirmation,
+				AffectedInstances: toAffectedInstances(affected),
+				Error:             fmt.Sprintf("mod %s possui vinculo ou junction em %d instancia(s); confirme com force_unlink=true", mod.WorkshopID, len(affected)),
+			}
+		}
+		if active := activeAffectedInstances(affected); len(active) > 0 {
+			return DeleteBatchItem{
+				WorkshopID:        mod.WorkshopID,
+				Name:              mod.Name,
+				Source:            mod.Source,
+				Status:            DeleteStatusInstanceRunning,
+				AffectedInstances: toAffectedInstances(affected),
+				ActiveInstances:   active,
+				Error:             fmt.Sprintf("mod %s bloqueado: instancia(s) ativa(s): %s", mod.WorkshopID, formatActiveInstances(active)),
+			}
+		}
+	}
+
+	// 3. Revalidacao atomica (TOCTOU) + desvinculacao em instance_mods (se forceUnlink) + gc_pending.
+	var (
+		versions         []dbq.ModVersion
+		currentAffected  []affectedInstInfo
+		unlinkedInstIDs  []string
+		knownLinksByInst = map[string][]depot.ModLink{}
+	)
+	earlyItem = nil
+	err = m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		if _, qerr := q.GetMod(ctx, workshopID); qerr != nil {
+			if IsNotFound(qerr) {
+				earlyItem = &DeleteBatchItem{
+					WorkshopID: workshopID,
+					Status:     DeleteStatusNotFound,
+					Error:      fmt.Sprintf("mod %s nao esta cadastrado no deposito", workshopID),
+				}
+				return errBatchItemAbort
+			}
+			return qerr
+		}
+		if existing, jerr := q.PendingModDownloadJobByWorkshopID(ctx, workshopID); jerr == nil {
+			earlyItem = &DeleteBatchItem{
+				WorkshopID: mod.WorkshopID,
+				Name:       mod.Name,
+				Source:     mod.Source,
+				Status:     DeleteStatusJobActive,
+				JobID:      existing.ID,
+				Error:      fmt.Sprintf("mod %s possui download/reparo em andamento (job %s)", mod.WorkshopID, existing.ID),
+			}
+			return errBatchItemAbort
+		}
+
+		curLinked, qerr := q.ListAffectedInstancesByMod(ctx, workshopID)
+		if qerr != nil {
+			return qerr
+		}
+		seenAffected := make(map[string]struct{}, len(curLinked)+len(junctionOnlyIDs))
+		for _, r := range curLinked {
+			seenAffected[r.ID] = struct{}{}
+			currentAffected = append(currentAffected, affectedInstInfo{
+				ID:        r.ID,
+				Name:      r.Name,
+				Status:    r.Status,
+				RootPath:  r.RootPath,
+				hasDBLink: true,
+			})
+		}
+		for _, instID := range junctionOnlyIDs {
+			if _, ok := seenAffected[instID]; ok {
+				continue
+			}
+			inst, ierr := q.GetInstance(ctx, instID)
+			if ierr != nil {
+				if IsNotFound(ierr) {
+					continue
+				}
+				return ierr
+			}
+			seenAffected[inst.ID] = struct{}{}
+			currentAffected = append(currentAffected, affectedInstInfo{
+				ID:        inst.ID,
+				Name:      inst.Name,
+				Status:    inst.Status,
+				RootPath:  inst.RootPath,
+				hasDBLink: false,
+			})
+		}
+
+		if len(currentAffected) > 0 {
+			if !forceUnlink {
+				earlyItem = &DeleteBatchItem{
+					WorkshopID:        mod.WorkshopID,
+					Name:              mod.Name,
+					Source:            mod.Source,
+					Status:            DeleteStatusRequiresConfirmation,
+					AffectedInstances: toAffectedInstances(currentAffected),
+					Error:             fmt.Sprintf("mod %s possui vinculo ou junction em %d instancia(s); confirme com force_unlink=true", mod.WorkshopID, len(currentAffected)),
+				}
+				return errBatchItemAbort
+			}
+			if active := activeAffectedInstances(currentAffected); len(active) > 0 {
+				earlyItem = &DeleteBatchItem{
+					WorkshopID:        mod.WorkshopID,
+					Name:              mod.Name,
+					Source:            mod.Source,
+					Status:            DeleteStatusInstanceRunning,
+					AffectedInstances: toAffectedInstances(currentAffected),
+					ActiveInstances:   active,
+					Error:             fmt.Sprintf("mod %s bloqueado: instancia(s) ativa(s): %s", mod.WorkshopID, formatActiveInstances(active)),
+				}
+				return errBatchItemAbort
+			}
+
+			// Captura a lista de mods habilitados de cada instancia afetada antes de desvincular,
+			// permitindo resolver com precisao os nomes de junctions (@<NomeDoMod>) via ResolveLinkNames.
+			for _, a := range currentAffected {
+				enabledMods, lerr := q.ListEnabledMods(ctx, a.ID)
+				if lerr != nil {
+					return lerr
+				}
+				links := make([]depot.ModLink, 0, len(enabledMods))
+				for _, em := range enabledMods {
+					v := ""
+					if em.ActiveVersion != nil {
+						v = *em.ActiveVersion
+					}
+					links = append(links, depot.ModLink{
+						WorkshopID:    em.WorkshopID,
+						Name:          em.Name,
+						ActiveVersion: v,
+					})
+				}
+				knownLinksByInst[a.ID] = links
+				if a.hasDBLink {
+					unlinkedInstIDs = append(unlinkedInstIDs, a.ID)
+				}
+			}
+			if len(unlinkedInstIDs) > 0 {
+				if _, derr := q.DeleteInstanceModsByWorkshopID(ctx, workshopID); derr != nil {
+					return derr
+				}
+			}
+		}
+
+		versions, qerr = q.ListModVersions(ctx, workshopID)
+		if qerr != nil {
+			return qerr
+		}
+		for _, v := range versions {
+			if merr := q.MarkVersionGCPending(ctx, dbq.MarkVersionGCPendingParams{
+				WorkshopID: v.WorkshopID,
+				Version:    v.Version,
+			}); merr != nil {
+				return merr
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errBatchItemAbort) && earlyItem != nil {
+		return *earlyItem
+	}
+	if err != nil {
+		return DeleteBatchItem{
+			WorkshopID: mod.WorkshopID,
+			Name:       mod.Name,
+			Source:     mod.Source,
+			Status:     DeleteStatusError,
+			Error:      err.Error(),
+		}
+	}
+
+	// 4. Remove junctions NTFS fisicas nas instancias afetadas (todas paradas) via depot.RemoveJunction.
+	junctionsRemoved := 0
+	if forceUnlink {
+		for _, a := range currentAffected {
+			removedLinks, jerr := depot.RemoveModJunctions(filepath.Join(a.RootPath, "server"), m.Cfg.DepotDir, workshopID, knownLinksByInst[a.ID])
+			if jerr != nil {
+				return DeleteBatchItem{
+					WorkshopID:        mod.WorkshopID,
+					Name:              mod.Name,
+					Source:            mod.Source,
+					Status:            DeleteStatusError,
+					UnlinkedInstances: unlinkedInstIDs,
+					JunctionsRemoved:  junctionsRemoved,
+					Error:             fmt.Sprintf("removendo junction em %s: %v", a.ID, jerr),
+				}
+			}
+			junctionsRemoved += len(removedLinks)
+		}
+	}
+
+	// 5. Remove arquivos do deposito com seguranca via depot.RemoveModDir.
+	versionPaths := make([]string, 0, len(versions))
+	var freedBytes int64
+	for _, v := range versions {
+		versionPaths = append(versionPaths, v.Path)
+		freedBytes += v.SizeBytes
+	}
+	if err := depot.RemoveModDir(m.Cfg.DepotDir, workshopID, versionPaths); err != nil {
+		return DeleteBatchItem{
+			WorkshopID:        mod.WorkshopID,
+			Name:              mod.Name,
+			Source:            mod.Source,
+			Status:            DeleteStatusError,
+			UnlinkedInstances: unlinkedInstIDs,
+			JunctionsRemoved:  junctionsRemoved,
+			Error:             fmt.Sprintf("depot delete: %v", err),
+		}
+	}
+
+	// 6. Finaliza remocao de mod_versions e mods no ord.db.
+	if err := m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		using, qerr := q.ListInstancesUsingMod(ctx, workshopID)
+		if qerr != nil {
+			return qerr
+		}
+		if len(using) > 0 {
+			ids := make([]string, 0, len(using))
+			for _, u := range using {
+				ids = append(ids, u.InstanceID)
+			}
+			return cli.Codef(cli.ExitConflict, "mod %s voltou a ser vinculado a %d instancia(s): %s", workshopID, len(using), strings.Join(ids, ", "))
+		}
+		if qerr := q.DeleteModVersionsByWorkshopID(ctx, workshopID); qerr != nil {
+			return qerr
+		}
+		_, qerr = q.DeleteMod(ctx, workshopID)
+		return qerr
+	}); err != nil {
+		return DeleteBatchItem{
+			WorkshopID:        mod.WorkshopID,
+			Name:              mod.Name,
+			Source:            mod.Source,
+			Status:            DeleteStatusError,
+			UnlinkedInstances: unlinkedInstIDs,
+			JunctionsRemoved:  junctionsRemoved,
+			Error:             err.Error(),
+		}
+	}
+
+	m.log().Info("mod excluido em lote do deposito",
+		"workshop_id", mod.WorkshopID,
+		"source", mod.Source,
+		"force_unlink", forceUnlink,
+		"unlinked_instances", len(unlinkedInstIDs),
+		"junctions_removed", junctionsRemoved,
+		"versions_removed", len(versions),
+		"freed_bytes", freedBytes,
+	)
+
+	return DeleteBatchItem{
+		WorkshopID:        mod.WorkshopID,
+		Name:              mod.Name,
+		Source:            mod.Source,
+		Status:            DeleteStatusDeleted,
+		VersionsRemoved:   len(versions),
+		FreedBytes:        freedBytes,
+		UnlinkedInstances: unlinkedInstIDs,
+		JunctionsRemoved:  junctionsRemoved,
+	}
 }

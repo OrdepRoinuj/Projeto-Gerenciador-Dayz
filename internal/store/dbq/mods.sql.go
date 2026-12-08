@@ -63,6 +63,18 @@ func (q *Queries) DeleteInstanceMod(ctx context.Context, arg DeleteInstanceModPa
 	return result.RowsAffected()
 }
 
+const deleteInstanceModsByWorkshopID = `-- name: DeleteInstanceModsByWorkshopID :execrows
+DELETE FROM instance_mods WHERE workshop_id = ?
+`
+
+func (q *Queries) DeleteInstanceModsByWorkshopID(ctx context.Context, workshopID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteInstanceModsByWorkshopID, workshopID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteMod = `-- name: DeleteMod :execrows
 DELETE FROM mods WHERE workshop_id = ?
 `
@@ -268,6 +280,49 @@ func (q *Queries) LatestReadyVersion(ctx context.Context, workshopID string) (st
 	var version string
 	err := row.Scan(&version)
 	return version, err
+}
+
+const listAffectedInstancesByMod = `-- name: ListAffectedInstancesByMod :many
+SELECT i.id, i.name, i.status, i.root_path
+FROM instance_mods im
+JOIN instances i ON i.id = im.instance_id
+WHERE im.workshop_id = ?
+ORDER BY i.port_slot, i.id
+`
+
+type ListAffectedInstancesByModRow struct {
+	ID       string
+	Name     string
+	Status   string
+	RootPath string
+}
+
+func (q *Queries) ListAffectedInstancesByMod(ctx context.Context, workshopID string) ([]ListAffectedInstancesByModRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAffectedInstancesByMod, workshopID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAffectedInstancesByModRow{}
+	for rows.Next() {
+		var i ListAffectedInstancesByModRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Status,
+			&i.RootPath,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listAllModVersions = `-- name: ListAllModVersions :many

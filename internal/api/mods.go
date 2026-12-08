@@ -32,6 +32,7 @@ type ModControl interface {
 	EnqueueRepair(ctx context.Context, workshopID, requestedBy string) (mods.RepairResult, error)
 	ApplyInstanceMods(ctx context.Context, req mods.ApplyInstanceModsRequest) (mods.ApplyInstanceModsResult, error)
 	DeleteMod(ctx context.Context, workshopID string) (mods.DeleteResult, error)
+	DeleteModsBatch(ctx context.Context, workshopIDs []string, forceUnlink bool) (mods.DeleteBatchResult, error)
 }
 
 // UpdateControl e o que a API usa do servico de updates (ord mod check / sync e agendamento SteamCMD).
@@ -109,6 +110,7 @@ func (s *Server) routesMods(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/mods/update-pending", s.updatePendingMods)
 	mux.HandleFunc("POST /v1/mods/{mod}/repair", s.repairMod)
 	mux.HandleFunc("DELETE /v1/mods/{mod}", s.deleteDepotMod)
+	mux.HandleFunc("POST /v1/mods/delete-batch", s.deleteDepotModsBatch)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/check", s.modCheck)
 	mux.HandleFunc("POST /v1/instances/{id}/mods/sync", s.modSync)
 }
@@ -430,6 +432,105 @@ func (s *Server) deleteDepotMod(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// DeleteModsBatchRequest e o corpo de POST /v1/mods/delete-batch.
+type DeleteModsBatchRequest struct {
+	WorkshopIDs []string `json:"workshop_ids"`
+	ForceUnlink bool     `json:"force_unlink"`
+}
+
+// DeleteModsBatchConflictResponse e a resposta 409 quando todos os itens elegiveis do lote foram
+// bloqueados por conflito (instancia ativa ou job download_mod em andamento).
+type DeleteModsBatchConflictResponse struct {
+	Error    string `json:"error"`
+	ExitCode int    `json:"exit_code"`
+	mods.DeleteBatchResult
+}
+
+func (s *Server) deleteDepotModsBatch(w http.ResponseWriter, r *http.Request) {
+	var req DeleteModsBatchRequest
+	if !s.modsOrErr(w) || !decode(w, r, &req) {
+		return
+	}
+	res, err := s.Mods.DeleteModsBatch(s.opCtx(), req.WorkshopIDs, req.ForceUnlink)
+
+	deletedIDs := make([]string, 0, res.Summary.Deleted)
+	confirmIDs := make([]string, 0, res.Summary.RequiresConfirmation)
+	blockedIDs := make([]string, 0, res.Summary.Blocked)
+	notFoundIDs := make([]string, 0, res.Summary.NotFound)
+	errorIDs := make([]string, 0, res.Summary.Errors)
+	unlinkedSet := map[string]struct{}{}
+	unlinkedInstances := make([]string, 0)
+	firstBlockMsg := ""
+	for _, it := range res.Items {
+		switch it.Status {
+		case mods.DeleteStatusDeleted:
+			deletedIDs = append(deletedIDs, it.WorkshopID)
+			for _, instID := range it.UnlinkedInstances {
+				if _, ok := unlinkedSet[instID]; !ok {
+					unlinkedSet[instID] = struct{}{}
+					unlinkedInstances = append(unlinkedInstances, instID)
+				}
+			}
+		case mods.DeleteStatusRequiresConfirmation:
+			confirmIDs = append(confirmIDs, it.WorkshopID)
+		case mods.DeleteStatusInstanceRunning, mods.DeleteStatusJobActive:
+			blockedIDs = append(blockedIDs, it.WorkshopID)
+			if firstBlockMsg == "" && it.Error != "" {
+				firstBlockMsg = it.Error
+			}
+		case mods.DeleteStatusNotFound:
+			notFoundIDs = append(notFoundIDs, it.WorkshopID)
+		default:
+			errorIDs = append(errorIDs, it.WorkshopID)
+		}
+	}
+
+	requested := res.Summary.Requested
+	if err != nil {
+		requested = len(req.WorkshopIDs)
+	}
+	meta := map[string]any{
+		"force_unlink":              req.ForceUnlink,
+		"requested":                 requested,
+		"deleted_ids":               deletedIDs,
+		"unlinked_instances":        unlinkedInstances,
+		"requires_confirmation_ids": confirmIDs,
+		"blocked_ids":               blockedIDs,
+		"not_found_ids":             notFoundIDs,
+		"error_ids":                 errorIDs,
+		"versions_removed":          res.Summary.VersionsRemoved,
+		"freed_bytes":               res.Summary.FreedBytes,
+		"junctions_removed":         res.Summary.JunctionsRemoved,
+	}
+
+	if err != nil {
+		s.record(r, "", "mod.delete_batch", err, meta)
+		writeErr(w, err)
+		return
+	}
+
+	if res.Summary.Deleted == 0 && res.Summary.RequiresConfirmation == 0 && res.Summary.Blocked > 0 {
+		msg := firstBlockMsg
+		if len(blockedIDs) > 1 || msg == "" {
+			msg = fmt.Sprintf("exclusao em lote bloqueada por conflito em %d mod(s)", len(blockedIDs))
+		}
+		conflictErr := cli.Codef(cli.ExitConflict, "%s", msg)
+		s.record(r, "", "mod.delete_batch", conflictErr, meta)
+		writeJSON(w, http.StatusConflict, DeleteModsBatchConflictResponse{
+			Error:             msg,
+			ExitCode:          cli.ExitConflict,
+			DeleteBatchResult: res,
+		})
+		return
+	}
+
+	s.record(r, "", "mod.delete_batch", nil, meta)
+	for _, instID := range unlinkedInstances {
+		s.revision(r, instID, "mod delete-batch unlink")
 	}
 	writeJSON(w, http.StatusOK, res)
 }
