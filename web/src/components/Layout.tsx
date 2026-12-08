@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { ApiError, api, type ServiceStatus } from "../api";
+import { ApiError, api, getHealth, type ServiceStatus } from "../api";
 import { useAuth } from "../auth";
 import { atLeast } from "../roles";
 import { locate, screenPath, visibleAreas, type Area } from "../nav";
@@ -10,6 +10,7 @@ import { useLiveEvents } from "../live";
 import { Icon } from "./Icon";
 import { BrandLogo } from "./BrandLogo";
 import { AreaSwitcher } from "./AreaSwitcher";
+import { BRAND_SIGNATURE, resolveDisplayVersion } from "../version";
 
 export type DaemonHealthState = "loading" | "ok" | "restricted" | "unreachable";
 
@@ -121,6 +122,7 @@ export const Sidebar = memo(function Sidebar({
             <Icon name="logout" size={14} /> Sair
           </button>
         </div>
+        <div className="side-brand-signature">{BRAND_SIGNATURE}</div>
       </div>
     </aside>
   );
@@ -174,9 +176,10 @@ export function Layout() {
 
   const health = useQuery({
     queryKey: ["health"],
-    queryFn: () => api<{ version: string }>("/v1/health"),
+    queryFn: getHealth,
     refetchInterval: 15_000,
   });
+  const displayVersion = resolveDisplayVersion(health.data?.version);
 
   // Banner persistente de subsistemas pausados: consulta SOMENTE para Admin+ (evita 403/access.denied).
   const serviceStatus = useQuery({
@@ -212,7 +215,7 @@ export function Layout() {
         instanceIds={instanceIds}
         onSelectArea={onSelectArea}
         onChangeSlug={onChangeSlug}
-        version={health.data?.version}
+        version={displayVersion}
         healthState={healthState}
         live={live}
         isAdmin={isAdmin}
@@ -223,7 +226,7 @@ export function Layout() {
       <main className="content">
         {healthUnreachable && (
           <div className="card reconnect-banner" role="status">
-            <BrandLogo version={health.data?.version} compact />
+            <BrandLogo version={displayVersion} compact />
             <div>
               <strong>ToxicLoopZDaemon sem resposta</strong>
               <p className="muted small">Reconectando automaticamente… As instâncias DayZ em execução permanecem online.</p>

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -224,4 +226,38 @@ func TestDaemonUnreachableAndRemoteURL(t *testing.T) {
 	assert.Equal(t, cli.ExitUsage, cli.Code(err))
 	_, err = api.NewClient("https://ord.exemplo.com")
 	require.NoError(t, err)
+}
+
+func TestHealthVersionAndNoSecrets(t *testing.T) {
+	cases := []struct {
+		name    string
+		version string
+		want    string
+	}{
+		{name: "vazio_usa_fallback", version: "", want: api.DefaultVersion},
+		{name: "dev_minusculo_usa_fallback", version: "dev", want: api.DefaultVersion},
+		{name: "dev_capitalizado_usa_fallback", version: "Dev", want: api.DefaultVersion},
+		{name: "versao_injetada_preservada", version: "v1.0.0-alpha", want: "v1.0.0-alpha"},
+		{name: "semver_custom_preservado", version: "v2.3.4", want: "v2.3.4"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &api.Server{Version: tc.version}
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+			srv.Handler().ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+			assert.Equal(t, map[string]any{"version": tc.want}, payload, "GET /v1/health deve expor apenas version (ADR-05)")
+
+			raw := rec.Body.String()
+			for _, forbidden := range []string{"password", "secret", "token", "dpapi", "C:\\", "ord.db"} {
+				assert.NotContains(t, strings.ToLower(raw), strings.ToLower(forbidden))
+			}
+		})
+	}
 }

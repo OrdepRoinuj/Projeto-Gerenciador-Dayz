@@ -25,6 +25,30 @@ export interface Session {
   username: string;
 }
 
+export interface Health {
+  version: string;
+}
+
+export function getHealth(): Promise<Health> {
+  return api<Health>("/v1/health");
+}
+
+/** Consulta opcional de /v1/health (ex.: tela de Login) sem acionar refresh nem erros de sessao. */
+export async function fetchHealthVersionOptional(signal?: AbortSignal): Promise<string | null> {
+  try {
+    const resp = await fetch("/v1/health", {
+      credentials: "same-origin",
+      cache: "no-store",
+      signal,
+    });
+    if (!resp.ok) return null;
+    const body = (await resp.json()) as Partial<Health> | null;
+    return typeof body?.version === "string" ? body.version : null;
+  } catch {
+    return null;
+  }
+}
+
 export type RoleName = "none" | "viewer" | "moderator" | "admin" | "owner";
 
 export interface Me {
