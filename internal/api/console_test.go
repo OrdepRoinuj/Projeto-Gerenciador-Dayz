@@ -228,7 +228,7 @@ func TestConsoleWSModeratorViewerConcurrencyAndGoleak(t *testing.T) {
 
 	var gotOK, gotBad, gotRPT bool
 	deadline := time.After(3 * time.Second)
-	for !(gotOK && gotBad && gotRPT) {
+	for !gotOK || !gotBad || !gotRPT {
 		select {
 		case <-deadline:
 			t.Fatalf("timeout esperando mensagens (gotOK=%v gotBad=%v gotRPT=%v)", gotOK, gotBad, gotRPT)
@@ -266,7 +266,7 @@ func TestConsoleWSModeratorViewerConcurrencyAndGoleak(t *testing.T) {
 
 	var sawRedacted, sawDenied bool
 	deadline = time.After(3 * time.Second)
-	for !(sawRedacted && sawDenied) {
+	for !sawRedacted || !sawDenied {
 		select {
 		case <-deadline:
 			t.Fatalf("timeout viewer (sawRedacted=%v sawDenied=%v)", sawRedacted, sawDenied)

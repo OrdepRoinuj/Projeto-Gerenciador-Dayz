@@ -248,6 +248,7 @@ func (s *Server) consoleWS(w http.ResponseWriter, r *http.Request) {
 		fileWG.Add(1)
 		go func() {
 			defer fileWG.Done()
+			defer fcancel()
 			var path string
 			var offset int64
 			if newest, err := logtail.Newest(profilesDir, kind); err == nil {
