@@ -8,6 +8,7 @@ import (
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content/xmlpatch"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
 // Tipos de arquivo CE suportados em <ce><file type="..."/> do DayZ.
@@ -56,17 +57,39 @@ type EconomyCoreChainSummary struct {
 	Overrides      []TypeOverride  `json:"overrides"`
 }
 
+// EconomyCoreModPendingProblem descreve um achado RuleModNoEconomy do Validador associado
+// a um mod candidato, reutilizando exatamente o mesmo fingerprint de Validate/Publish.
+type EconomyCoreModPendingProblem struct {
+	Fingerprint string `json:"fingerprint"`
+	Rule        string `json:"rule"`
+	FilePath    string `json:"file_path"`
+	ItemKey     string `json:"item_key,omitempty"`
+	DeferGroup  string `json:"defer_group,omitempty"`
+	Deferred    bool   `json:"deferred"`
+	DeferredBy  string `json:"deferred_by,omitempty"`
+	DeferredAt  int64  `json:"deferred_at,omitempty"`
+	DeferReason string `json:"defer_reason,omitempty"`
+}
+
 // EconomyCoreModCandidate representa um mod ativo com arquivos *types*.xml disponiveis para
 // inclusao/consolidacao em um unico arquivo XML na Central Economy.
 type EconomyCoreModCandidate struct {
-	ModID          string   `json:"mod_id"`
-	ModName        string   `json:"mod_name"`
-	SourceFiles    []string `json:"source_files"`
-	TotalItems     int      `json:"total_items"`
-	MissingItems   int      `json:"missing_items"`
-	TargetFolder   string   `json:"target_folder"`
-	SuggestedFile  string   `json:"suggested_file"`
-	RegisteredPath string   `json:"registered_path,omitempty"`
+	ModID           string                         `json:"mod_id"`
+	ModName         string                         `json:"mod_name"`
+	SourceFiles     []string                       `json:"source_files"`
+	TotalItems      int                            `json:"total_items"`
+	MissingItems    int                            `json:"missing_items"`
+	TargetFolder    string                         `json:"target_folder"`
+	SuggestedFile   string                         `json:"suggested_file"`
+	RegisteredPath  string                         `json:"registered_path,omitempty"`
+	Deferred        bool                           `json:"deferred"`
+	DeferredCount   int                            `json:"deferred_count,omitempty"`
+	DeferredBy      string                         `json:"deferred_by,omitempty"`
+	DeferredAt      int64                          `json:"deferred_at,omitempty"`
+	DeferReason     string                         `json:"defer_reason,omitempty"`
+	DeferGroup      string                         `json:"defer_group,omitempty"`
+	Fingerprints    []string                       `json:"fingerprints,omitempty"`
+	PendingProblems []EconomyCoreModPendingProblem `json:"pending_problems,omitempty"`
 }
 
 // EconomyCoreView e a visao efetiva (disco + rascunho) de cfgeconomycore.xml.
@@ -248,6 +271,11 @@ func (s *Service) EconomyCore(ctx context.Context, id string) (EconomyCoreView, 
 		if fs.bad[fs.key(economyCore)] {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("%s esta malformado", economyCore))
 		}
+		cands, err := s.economyCoreModCandidates(ctx, fs, chain)
+		if err != nil {
+			return EconomyCoreView{}, err
+		}
+		out.ModCandidates = cands
 		return out, nil
 	}
 	out.Exists = true
@@ -298,18 +326,36 @@ func (s *Service) EconomyCore(ctx context.Context, id string) (EconomyCoreView, 
 		out.CEFolders = append(out.CEFolders, entry)
 	}
 
-	out.ModCandidates = s.economyCoreModCandidates(ctx, fs, chain)
+	cands, err := s.economyCoreModCandidates(ctx, fs, chain)
+	if err != nil {
+		return EconomyCoreView{}, err
+	}
+	out.ModCandidates = cands
 	return out, nil
 }
 
-func (s *Service) economyCoreModCandidates(ctx context.Context, fs *fileSet, chain CEChain) []EconomyCoreModCandidate {
+func (s *Service) economyCoreModCandidates(ctx context.Context, fs *fileSet, chain CEChain) ([]EconomyCoreModCandidate, error) {
 	mfs, err := s.modTypesFiles(ctx, fs.inst)
-	if err != nil || len(mfs) == 0 {
-		return nil
+	if err != nil {
+		return nil, fmt.Errorf("content: listando mods para economy core: %w", err)
 	}
+	if len(mfs) == 0 {
+		return nil, nil
+	}
+	pendingRows, err := s.Store.R.ListValidatorPendingRules(ctx, fs.inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("content: listando pendencias do validador: %w", err)
+	}
+	pendingByFP := make(map[string]dbq.ValidatorPendingRule, len(pendingRows))
+	for _, pr := range pendingRows {
+		pendingByFP[pr.Fingerprint] = pr
+	}
+
 	inMission := map[string]bool{}
 	for _, rt := range chain.Types {
-		inMission[strings.ToLower(rt.Name)] = true
+		if k := strings.ToLower(strings.TrimSpace(rt.Name)); k != "" {
+			inMission[k] = true
+		}
 	}
 	baseNames, ceTargets := fs.registeredCETypeTargets()
 	usedPaths := fs.usedCEPaths("custom")
@@ -317,28 +363,13 @@ func (s *Service) economyCoreModCandidates(ctx context.Context, fs *fileSet, cha
 	groups := groupModTypesFiles(mfs)
 	out := make([]EconomyCoreModCandidate, 0, len(groups))
 	for _, mg := range groups {
-		seenAll := map[string]bool{}
-		missing := 0
+		total, missing := collectModGroupItems(mg, inMission)
+		if total == 0 {
+			continue
+		}
 		srcFiles := make([]string, 0, len(mg.Files))
 		for _, mf := range mg.Files {
 			srcFiles = append(srcFiles, mf.Rel)
-			for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-				n, _ := t.Attr("name")
-				if n == "" {
-					continue
-				}
-				ln := strings.ToLower(n)
-				if seenAll[ln] {
-					continue
-				}
-				seenAll[ln] = true
-				if !inMission[ln] {
-					missing++
-				}
-			}
-		}
-		if len(seenAll) == 0 {
-			continue
 		}
 		label := mg.ModName
 		if label == "" {
@@ -348,11 +379,12 @@ func (s *Service) economyCoreModCandidates(ctx context.Context, fs *fileSet, cha
 			ModID:        mg.ModID,
 			ModName:      label,
 			SourceFiles:  srcFiles,
-			TotalItems:   len(seenAll),
-			MissingItems: missing,
+			TotalItems:   total,
+			MissingItems: len(missing),
 			TargetFolder: "custom",
 		}
-		if reg := findRegisteredModGroupTarget(fs, mg, baseNames, ceTargets); reg != nil {
+		reg := findRegisteredModGroupTarget(fs, mg, baseNames, ceTargets)
+		if reg != nil {
 			cand.RegisteredPath = reg.path
 			dir, base := path.Dir(reg.path), path.Base(reg.path)
 			if dir == "." {
@@ -363,9 +395,81 @@ func (s *Service) economyCoreModCandidates(ctx context.Context, fs *fileSet, cha
 		} else {
 			cand.SuggestedFile = resolveModFileName("custom", mg.ModName, mg.ModID, usedPaths)
 		}
+
+		// Enriquecimento de pendencias sincronizado com checkModItems / Validate / Publish.
+		if len(missing) > 0 {
+			var pendingProbs []EconomyCoreModPendingProblem
+			if reg != nil {
+				deferGroup := fmt.Sprintf("%s:insert:%s", RuleModNoEconomy, reg.path)
+				cand.DeferGroup = deferGroup
+				pendingProbs = make([]EconomyCoreModPendingProblem, 0, len(missing))
+				for _, item := range missing {
+					fp := problemFingerprint(RuleModNoEconomy, reg.path, item.name)
+					pp := EconomyCoreModPendingProblem{
+						Fingerprint: fp,
+						Rule:        RuleModNoEconomy,
+						FilePath:    reg.path,
+						ItemKey:     item.name,
+						DeferGroup:  deferGroup,
+					}
+					if pr, ok := pendingByFP[fp]; ok {
+						pp.Deferred = true
+						pp.DeferredBy = pr.MarkedBy
+						pp.DeferredAt = pr.MarkedAt
+						pp.DeferReason = pr.Reason
+					}
+					pendingProbs = append(pendingProbs, pp)
+				}
+			} else {
+				modPath := modGroupPath(mg)
+				deferGroup := RuleModNoEconomy + ":import"
+				fp := problemFingerprint(RuleModNoEconomy, modPath, mg.ModID)
+				cand.DeferGroup = deferGroup
+				pp := EconomyCoreModPendingProblem{
+					Fingerprint: fp,
+					Rule:        RuleModNoEconomy,
+					FilePath:    modPath,
+					ItemKey:     mg.ModID,
+					DeferGroup:  deferGroup,
+				}
+				if pr, ok := pendingByFP[fp]; ok {
+					pp.Deferred = true
+					pp.DeferredBy = pr.MarkedBy
+					pp.DeferredAt = pr.MarkedAt
+					pp.DeferReason = pr.Reason
+				}
+				pendingProbs = []EconomyCoreModPendingProblem{pp}
+			}
+
+			fps := make([]string, 0, len(pendingProbs))
+			deferredCount := 0
+			var latestAt int64
+			var latestBy, latestReason string
+			for _, pp := range pendingProbs {
+				fps = append(fps, pp.Fingerprint)
+				if pp.Deferred {
+					deferredCount++
+					if deferredCount == 1 || pp.DeferredAt >= latestAt {
+						latestAt = pp.DeferredAt
+						latestBy = pp.DeferredBy
+						latestReason = pp.DeferReason
+					}
+				}
+			}
+			cand.PendingProblems = pendingProbs
+			cand.Fingerprints = fps
+			cand.DeferredCount = deferredCount
+			cand.Deferred = len(pendingProbs) > 0 && deferredCount == len(pendingProbs)
+			if deferredCount > 0 {
+				cand.DeferredBy = latestBy
+				cand.DeferredAt = latestAt
+				cand.DeferReason = latestReason
+			}
+		}
+
 		out = append(out, cand)
 	}
-	return out
+	return out, nil
 }
 
 // SaveEconomyCoreCE adiciona ou remove um <file name="..." type="..."/> dentro de <ce folder="...">
@@ -877,7 +981,9 @@ func (s *Service) ImportModTypes(ctx context.Context, id string, req ImportModTy
 	chain := fs.resolveCE()
 	existingNames := map[string]bool{}
 	for _, rt := range chain.Types {
-		existingNames[strings.ToLower(rt.Name)] = true
+		if k := strings.ToLower(strings.TrimSpace(rt.Name)); k != "" {
+			existingNames[k] = true
+		}
 	}
 
 	var dstDoc *xmlpatch.Doc

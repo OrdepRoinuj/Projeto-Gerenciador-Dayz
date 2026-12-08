@@ -70,13 +70,53 @@ type ValidatorPendingRule struct {
 	MarkedAt    int64  `json:"marked_at"`
 }
 
-// DeferProblemRequest descreve a solicitacao para marcar um problema do validador como pendente.
+// DeferProblemRequest descreve a solicitacao unitaria para marcar um problema do validador como pendente.
 type DeferProblemRequest struct {
 	Fingerprint string `json:"fingerprint"`
 	Rule        string `json:"rule,omitempty"`
 	FilePath    string `json:"file_path,omitempty"`
 	ItemKey     string `json:"item_key,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+}
+
+// DeferProblemItem descreve um item explicito em uma marcacao em lote como pendente.
+type DeferProblemItem struct {
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Rule        string `json:"rule,omitempty"`
+	FilePath    string `json:"file_path,omitempty"`
+	ItemKey     string `json:"item_key,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// DeferProblemsRequest descreve a solicitacao em lote (por defer_group, fingerprints ou items)
+// para marcar problemas do validador como pendentes de forma atomica.
+type DeferProblemsRequest struct {
+	DeferGroup   string             `json:"defer_group,omitempty"`
+	Fingerprints []string           `json:"fingerprints,omitempty"`
+	Items        []DeferProblemItem `json:"items,omitempty"`
+	Reason       string             `json:"reason,omitempty"`
+}
+
+// DeferProblemsResult descreve o resultado atomico da marcacao em lote de regras pendentes.
+type DeferProblemsResult struct {
+	DeferGroup string                 `json:"defer_group,omitempty"`
+	Count      int                    `json:"count"`
+	Deferred   []ValidatorPendingRule `json:"deferred"`
+}
+
+// UndeferProblemsRequest descreve a solicitacao em lote (por defer_group, fingerprints ou fingerprint)
+// para remover a marcacao de pendente de problemas na instancia.
+type UndeferProblemsRequest struct {
+	Fingerprint  string   `json:"fingerprint,omitempty"`
+	DeferGroup   string   `json:"defer_group,omitempty"`
+	Fingerprints []string `json:"fingerprints,omitempty"`
+}
+
+// UndeferProblemsResult descreve o resultado atomico da desmarcacao em lote de regras pendentes.
+type UndeferProblemsResult struct {
+	DeferGroup          string   `json:"defer_group,omitempty"`
+	RemovedCount        int      `json:"removed_count"`
+	RemovedFingerprints []string `json:"removed_fingerprints"`
 }
 
 // problemFingerprint gera um identificador estavel e independente de numero de linha.
@@ -86,6 +126,49 @@ func problemFingerprint(rule, filePath, itemKey string) string {
 	normItem := lower(strings.TrimSpace(itemKey))
 	sum := sha256.Sum256([]byte(normRule + "\x00" + normPath + "\x00" + normItem))
 	return hex.EncodeToString(sum[:])
+}
+
+// problemDeferGroup gera uma chave deterministica de agrupamento para marcacao em lote
+// de problemas semelhantes como pendentes, independente de numero de linha.
+// Erros de sintaxe (RuleSyntax) nunca sao elegiveis e sempre retornam string vazia.
+func problemDeferGroup(p Problem) string {
+	rule := lower(strings.TrimSpace(p.Rule))
+	if rule == "" || rule == RuleSyntax {
+		return ""
+	}
+	if p.Fix != nil {
+		if fg := strings.TrimSpace(p.Fix.FixGroup); fg != "" {
+			return fg
+		}
+	}
+	switch rule {
+	case RuleTypeInvalid:
+		if _, rest, ok := strings.Cut(strings.TrimSpace(p.ItemKey), ":"); ok && rest != "" {
+			kind, _, _ := strings.Cut(rest, ":")
+			kind = lower(strings.TrimSpace(kind))
+			if kind != "" {
+				return RuleTypeInvalid + ":" + kind
+			}
+		}
+		return RuleTypeInvalid
+	case RuleLimits:
+		if parts := strings.Split(strings.TrimSpace(p.ItemKey), ":"); len(parts) >= 2 {
+			elem := lower(strings.TrimSpace(parts[0]))
+			if elem != "" {
+				if len(parts) >= 3 && strings.EqualFold(strings.TrimSpace(parts[1]), "user") {
+					return RuleLimits + ":" + elem + ":user"
+				}
+				return RuleLimits + ":" + elem
+			}
+		}
+		return RuleLimits
+	}
+	if p.Remove != nil {
+		if fg := strings.TrimSpace(p.Remove.FixGroup); fg != "" {
+			return fg
+		}
+	}
+	return rule
 }
 
 // fileSet e a visao efetiva da missao: o disco com o rascunho por cima.
@@ -361,6 +444,7 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 		}
 		for _, t := range d.Root.ChildrenNamed("type") {
 			name, _ := t.Attr("name")
+			name = strings.TrimSpace(name)
 			if name == "" {
 				continue
 			}
@@ -480,6 +564,9 @@ func (s *Service) validate(ctx context.Context, fs *fileSet) (map[string]fixer, 
 			fs.probs[i].Fingerprint = problemFingerprint(fs.probs[i].Rule, fs.probs[i].Path, fs.probs[i].ItemKey)
 		}
 		if fs.probs[i].Rule != RuleSyntax {
+			if fs.probs[i].DeferGroup == "" {
+				fs.probs[i].DeferGroup = problemDeferGroup(fs.probs[i])
+			}
 			if pr, ok := pendingByFP[fs.probs[i].Fingerprint]; ok {
 				fs.probs[i].Deferred = true
 				fs.probs[i].DeferredBy = pr.MarkedBy
@@ -1840,6 +1927,193 @@ func (s *Service) DeferProblem(ctx context.Context, id string, req DeferProblemR
 	}, nil
 }
 
+// DeferProblems marca um lote de problemas atuais do validador como pendentes na instancia,
+// de forma 100% atomica (por defer_group, lista de fingerprints ou lista explicita de itens).
+// Se qualquer item do lote for erro de sintaxe XML/JSON (RuleSyntax), todo o lote e rejeitado
+// com ExitUsage (HTTP 400) sem persistir nenhuma linha.
+func (s *Service) DeferProblems(ctx context.Context, id string, req DeferProblemsRequest, by string) (DeferProblemsResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return DeferProblemsResult{}, err
+	}
+	defer leave()
+
+	inst, err := s.instance(ctx, id)
+	if err != nil {
+		return DeferProblemsResult{}, err
+	}
+
+	deferGroup := strings.TrimSpace(req.DeferGroup)
+	hasGroup := deferGroup != ""
+	hasFPs := len(req.Fingerprints) > 0
+	hasItems := len(req.Items) > 0
+	selectors := 0
+	for _, has := range []bool{hasGroup, hasFPs, hasItems} {
+		if has {
+			selectors++
+		}
+	}
+	if selectors == 0 {
+		return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "informe defer_group, fingerprints ou items")
+	}
+	if selectors > 1 {
+		return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "informe apenas um seletor: defer_group, fingerprints ou items")
+	}
+
+	batchReason := strings.TrimSpace(req.Reason)
+	if len(batchReason) > 500 {
+		return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "motivo excede 500 caracteres")
+	}
+	if hasGroup && strings.EqualFold(deferGroup, RuleSyntax) {
+		return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "erros de sintaxe (%s) nao podem ser marcados como pendentes", RuleSyntax)
+	}
+
+	type requestedEntry struct {
+		fp     string
+		reason string
+	}
+	var requested []requestedEntry
+	if hasFPs {
+		seen := map[string]bool{}
+		for _, raw := range req.Fingerprints {
+			fp := strings.TrimSpace(raw)
+			if fp == "" {
+				return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "fingerprint vazio na lista de pendencias")
+			}
+			if seen[fp] {
+				continue
+			}
+			seen[fp] = true
+			requested = append(requested, requestedEntry{fp: fp, reason: batchReason})
+		}
+	} else if hasItems {
+		seen := map[string]bool{}
+		for _, it := range req.Items {
+			if strings.EqualFold(strings.TrimSpace(it.Rule), RuleSyntax) {
+				return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "erros de sintaxe (%s) nao podem ser marcados como pendentes", RuleSyntax)
+			}
+			r := strings.TrimSpace(it.Reason)
+			if len(r) > 500 {
+				return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "motivo excede 500 caracteres")
+			}
+			if r == "" {
+				r = batchReason
+			}
+			fp := strings.TrimSpace(it.Fingerprint)
+			if fp == "" {
+				rule := strings.TrimSpace(it.Rule)
+				filePath := strings.TrimSpace(it.FilePath)
+				if rule == "" || filePath == "" {
+					return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "item de pendencia exige fingerprint ou rule e file_path")
+				}
+				fp = problemFingerprint(rule, filePath, it.ItemKey)
+			}
+			if seen[fp] {
+				continue
+			}
+			seen[fp] = true
+			requested = append(requested, requestedEntry{fp: fp, reason: r})
+		}
+	}
+
+	fs, err := s.newFileSet(ctx, inst)
+	if err != nil {
+		return DeferProblemsResult{}, err
+	}
+	_, probs, err := s.validate(ctx, fs)
+	if err != nil {
+		return DeferProblemsResult{}, err
+	}
+
+	type targetEntry struct {
+		prob   Problem
+		reason string
+	}
+	var targets []targetEntry
+	if hasGroup {
+		seen := map[string]bool{}
+		for _, p := range probs {
+			if p.Rule == RuleSyntax || p.DeferGroup != deferGroup {
+				continue
+			}
+			if seen[p.Fingerprint] {
+				continue
+			}
+			seen[p.Fingerprint] = true
+			r := batchReason
+			if r == "" && p.Deferred && p.DeferReason != "" {
+				r = p.DeferReason
+			}
+			targets = append(targets, targetEntry{prob: p, reason: r})
+		}
+		if len(targets) == 0 {
+			return DeferProblemsResult{}, cli.Codef(cli.ExitConflict, "content: nenhum problema disponivel para o grupo %q (revalide)", deferGroup)
+		}
+	} else {
+		probsByFP := make(map[string]Problem, len(probs))
+		for _, p := range probs {
+			if _, exists := probsByFP[p.Fingerprint]; !exists {
+				probsByFP[p.Fingerprint] = p
+			}
+		}
+		// Primeiro passo: rejeita com 400 (ExitUsage) se QUALQUER item do lote for erro de sintaxe.
+		for _, item := range requested {
+			if p, ok := probsByFP[item.fp]; ok && p.Rule == RuleSyntax {
+				return DeferProblemsResult{}, cli.Codef(cli.ExitUsage, "erros de sintaxe (%s) nao podem ser marcados como pendentes", RuleSyntax)
+			}
+		}
+		targets = make([]targetEntry, 0, len(requested))
+		for _, item := range requested {
+			p, ok := probsByFP[item.fp]
+			if !ok {
+				return DeferProblemsResult{}, cli.Codef(cli.ExitConflict, "content: problema %q nao encontrado na validacao atual (revalide)", item.fp)
+			}
+			r := item.reason
+			if r == "" && p.Deferred && p.DeferReason != "" {
+				r = p.DeferReason
+			}
+			targets = append(targets, targetEntry{prob: p, reason: r})
+		}
+	}
+
+	now := s.now().UnixMilli()
+	deferred := make([]ValidatorPendingRule, 0, len(targets))
+	err = s.Store.InTx(ctx, func(q *dbq.Queries) error {
+		for _, t := range targets {
+			if err := q.UpsertValidatorPendingRule(ctx, dbq.UpsertValidatorPendingRuleParams{
+				InstanceID:  id,
+				Fingerprint: t.prob.Fingerprint,
+				Rule:        t.prob.Rule,
+				FilePath:    t.prob.Path,
+				ItemKey:     t.prob.ItemKey,
+				Reason:      t.reason,
+				MarkedBy:    by,
+				MarkedAt:    now,
+			}); err != nil {
+				return err
+			}
+			deferred = append(deferred, ValidatorPendingRule{
+				Fingerprint: t.prob.Fingerprint,
+				Rule:        t.prob.Rule,
+				FilePath:    t.prob.Path,
+				ItemKey:     t.prob.ItemKey,
+				Reason:      t.reason,
+				MarkedBy:    by,
+				MarkedAt:    now,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return DeferProblemsResult{}, fmt.Errorf("content: marcando regras pendentes em lote: %w", err)
+	}
+	return DeferProblemsResult{
+		DeferGroup: deferGroup,
+		Count:      len(deferred),
+		Deferred:   deferred,
+	}, nil
+}
+
 // UndeferProblem remove a marcacao de pendente de um problema na instancia.
 func (s *Service) UndeferProblem(ctx context.Context, id, fingerprint string) (bool, error) {
 	leave, err := s.enterMutation(id)
@@ -1863,4 +2137,103 @@ func (s *Service) UndeferProblem(ctx context.Context, id, fingerprint string) (b
 		return false, fmt.Errorf("content: desmarcando regra pendente: %w", err)
 	}
 	return n > 0, nil
+}
+
+// UndeferProblems remove atomicamente a marcacao de pendente para um conjunto de problemas
+// selecionados por defer_group, fingerprints ou fingerprint unitario.
+func (s *Service) UndeferProblems(ctx context.Context, id string, req UndeferProblemsRequest) (UndeferProblemsResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return UndeferProblemsResult{}, err
+	}
+	defer leave()
+
+	inst, err := s.instance(ctx, id)
+	if err != nil {
+		return UndeferProblemsResult{}, err
+	}
+
+	singleFP := strings.TrimSpace(req.Fingerprint)
+	deferGroup := strings.TrimSpace(req.DeferGroup)
+	hasSingle := singleFP != ""
+	hasGroup := deferGroup != ""
+	hasFPs := len(req.Fingerprints) > 0
+	selectors := 0
+	for _, has := range []bool{hasSingle, hasGroup, hasFPs} {
+		if has {
+			selectors++
+		}
+	}
+	if selectors == 0 {
+		return UndeferProblemsResult{}, cli.Codef(cli.ExitUsage, "informe defer_group ou fingerprints")
+	}
+	if selectors > 1 {
+		return UndeferProblemsResult{}, cli.Codef(cli.ExitUsage, "informe apenas um seletor: defer_group, fingerprints ou fingerprint")
+	}
+
+	var targetFPs []string
+	switch {
+	case hasSingle:
+		targetFPs = []string{singleFP}
+	case hasFPs:
+		seen := map[string]bool{}
+		for _, raw := range req.Fingerprints {
+			fp := strings.TrimSpace(raw)
+			if fp == "" {
+				return UndeferProblemsResult{}, cli.Codef(cli.ExitUsage, "fingerprint vazio na lista de desmarcacao")
+			}
+			if seen[fp] {
+				continue
+			}
+			seen[fp] = true
+			targetFPs = append(targetFPs, fp)
+		}
+	case hasGroup:
+		fs, err := s.newFileSet(ctx, inst)
+		if err != nil {
+			return UndeferProblemsResult{}, err
+		}
+		_, probs, err := s.validate(ctx, fs)
+		if err != nil {
+			return UndeferProblemsResult{}, err
+		}
+		seen := map[string]bool{}
+		for _, p := range probs {
+			if p.Rule == RuleSyntax || !p.Deferred || p.DeferGroup != deferGroup {
+				continue
+			}
+			if seen[p.Fingerprint] {
+				continue
+			}
+			seen[p.Fingerprint] = true
+			targetFPs = append(targetFPs, p.Fingerprint)
+		}
+	}
+
+	removed := []string{}
+	if len(targetFPs) > 0 {
+		err = s.Store.InTx(ctx, func(q *dbq.Queries) error {
+			for _, fp := range targetFPs {
+				n, err := q.DeleteValidatorPendingRule(ctx, dbq.DeleteValidatorPendingRuleParams{
+					InstanceID:  id,
+					Fingerprint: fp,
+				})
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					removed = append(removed, fp)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return UndeferProblemsResult{}, fmt.Errorf("content: desmarcando regras pendentes em lote: %w", err)
+		}
+	}
+	return UndeferProblemsResult{
+		DeferGroup:          deferGroup,
+		RemovedCount:        len(removed),
+		RemovedFingerprints: removed,
+	}, nil
 }

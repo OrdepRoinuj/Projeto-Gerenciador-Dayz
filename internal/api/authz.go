@@ -102,6 +102,7 @@ var policies = map[string]policy{
 	"DELETE /v1/instances/{id}/content/file":                         inst(auth.RoleAdmin),
 	"GET /v1/instances/{id}/content/validate":                        inst(auth.RoleViewer),
 	"POST /v1/instances/{id}/content/validate/defer":                 inst(auth.RoleAdmin),
+	"POST /v1/instances/{id}/content/validate/undefer":               inst(auth.RoleAdmin),
 	"DELETE /v1/instances/{id}/content/validate/defer/{fingerprint}": inst(auth.RoleAdmin),
 	"GET /v1/instances/{id}/content/health":                          inst(auth.RoleViewer),
 	"GET /v1/instances/{id}/content/definitions":                     inst(auth.RoleViewer),

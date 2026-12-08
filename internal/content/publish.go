@@ -53,6 +53,7 @@ type Problem struct {
 	Message     string         `json:"message"`
 	Fingerprint string         `json:"fingerprint,omitempty"`
 	ItemKey     string         `json:"item_key,omitempty"`
+	DeferGroup  string         `json:"defer_group,omitempty"`
 	Deferred    bool           `json:"deferred,omitempty"`
 	DeferredBy  string         `json:"deferred_by,omitempty"`
 	DeferredAt  int64          `json:"deferred_at,omitempty"`

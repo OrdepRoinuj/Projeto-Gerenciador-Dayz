@@ -542,9 +542,19 @@ func (c *Client) ContentValidateDefer(ctx context.Context, id string, req conten
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/validate/defer", req, &out)
 }
 
+func (c *Client) ContentValidateDeferBatch(ctx context.Context, id string, req content.DeferProblemsRequest) (content.DeferProblemsResult, error) {
+	var out content.DeferProblemsResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/validate/defer", req, &out)
+}
+
 func (c *Client) ContentValidateUndefer(ctx context.Context, id, fingerprint string) (ValidatorUndeferResponse, error) {
 	var out ValidatorUndeferResponse
 	return out, c.do(ctx, http.MethodDelete, "/v1/instances/"+id+"/content/validate/defer/"+url.PathEscape(fingerprint), nil, &out)
+}
+
+func (c *Client) ContentValidateUndeferBatch(ctx context.Context, id string, req content.UndeferProblemsRequest) (content.UndeferProblemsResult, error) {
+	var out content.UndeferProblemsResult
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/content/validate/undefer", req, &out)
 }
 
 func (c *Client) ServiceStatus(ctx context.Context) (servicecontrol.Status, error) {
