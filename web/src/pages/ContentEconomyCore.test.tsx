@@ -158,4 +158,74 @@ describe("ContentEconomyCore (/content/:slug/economy-core)", () => {
     expect(screen.queryByRole("button", { name: /Registrar arquivo CE/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Mover .* no rascunho/ })).toBeNull();
   });
+
+  it("permite editar o nome do arquivo consolidado por mod com preview do caminho final", async () => {
+    const user = userEvent.setup();
+    let importPayload: unknown = null;
+    const coreWithMods: EconomyCoreView = {
+      ...sampleCore,
+      mod_candidates: [
+        {
+          mod_id: "1559212036",
+          mod_name: "Community Framework",
+          source_files: ["Extras/rifles_types.xml", "Extras/ammo_types.xml"],
+          total_items: 5,
+          missing_items: 3,
+          target_folder: "custom",
+          suggested_file: "community_framework.xml",
+        },
+      ],
+    };
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-admin",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/economy-core/mod-types") && init?.method === "POST") {
+        importPayload = JSON.parse(String(init.body ?? "{}"));
+        return jsonResp({
+          draft_rev: 2,
+          files: ["cfgeconomycore.xml", "custom/cf_custom.xml"],
+          target_path: "custom/cf_custom.xml",
+          added_count: 3,
+          skipped_count: 2,
+          merged: false,
+        });
+      }
+      if (url.includes("/content/economy-core")) return jsonResp(coreWithMods);
+      if (url.includes("/content/types")) return jsonResp(sampleTypes);
+      return jsonResp({});
+    });
+
+    renderPage();
+
+    const fileInput = await screen.findByLabelText("Nome do arquivo para Community Framework");
+    expect((fileInput as HTMLInputElement).value).toBe("community_framework.xml");
+    expect(screen.getByText("custom/community_framework.xml")).toBeTruthy();
+
+    await user.clear(fileInput);
+    await user.type(fileInput, "cf_custom.xml");
+    expect(screen.getByText("custom/cf_custom.xml")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Incluir no rascunho" }));
+    expect(importPayload).toEqual({
+      mod_id: "1559212036",
+      target_folder: "custom",
+      target_file: "cf_custom.xml",
+      draft_rev: 1,
+    });
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("custom/cf_custom.xml");
+    expect(status.textContent).toContain("3 item(ns)");
+  });
 });

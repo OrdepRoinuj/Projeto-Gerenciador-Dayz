@@ -802,6 +802,17 @@ export interface EconomyCoreChainSummary {
   overrides: Array<{ name: string; previous_file: string; previous_line: number; file: string; line: number }>;
 }
 
+export interface EconomyCoreModCandidate {
+  mod_id: string;
+  mod_name: string;
+  source_files: string[];
+  total_items: number;
+  missing_items: number;
+  target_folder: string;
+  suggested_file: string;
+  registered_path?: string;
+}
+
 export interface EconomyCoreView {
   draft_rev: number;
   exists: boolean;
@@ -809,6 +820,7 @@ export interface EconomyCoreView {
   rootclasses: RootClassEntry[];
   ce_folders: EconomyCoreFolder[];
   chain: EconomyCoreChainSummary;
+  mod_candidates?: EconomyCoreModCandidate[];
   warnings: string[];
 }
 
@@ -850,6 +862,22 @@ export interface SplitTypesResult {
   count: number;
 }
 
+export interface ImportModTypesRequest {
+  mod_id: string;
+  target_folder: string;
+  target_file: string;
+  draft_rev: number;
+}
+
+export interface ImportModTypesResult {
+  draft_rev: number;
+  files: string[];
+  target_path: string;
+  added_count: number;
+  skipped_count: number;
+  merged: boolean;
+}
+
 export function getEconomyCore(slug: string): Promise<EconomyCoreView> {
   return api<EconomyCoreView>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core`);
 }
@@ -864,6 +892,10 @@ export function saveRootClass(slug: string, req: RootClassRequest): Promise<Econ
 
 export function splitTypes(slug: string, req: SplitTypesRequest): Promise<SplitTypesResult> {
   return api<SplitTypesResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/split`, { method: "POST", body: req });
+}
+
+export function importModTypes(slug: string, req: ImportModTypesRequest): Promise<ImportModTypesResult> {
+  return api<ImportModTypesResult>(`/v1/instances/${encodeURIComponent(slug)}/content/economy-core/mod-types`, { method: "POST", body: req });
 }
 
 export interface MissionConfigEntry {

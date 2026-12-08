@@ -190,4 +190,53 @@ describe("ContentPublish (/content/:slug/publish)", () => {
     expect(alert.textContent).toContain("Serviço indisponível (503)");
     expect(screen.getByText(/db\/types\.xml/)).toBeTruthy();
   });
+
+  it("exibe textos coerentes para rascunho vazio, com alterações pendentes e pós-publicação", async () => {
+    const user = userEvent.setup();
+    let currentDraft: DraftStatus = {
+      draft_rev: 0,
+      status: "editing",
+      updated_by: null,
+      updated_at: 0,
+      files: [],
+    };
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate")) return jsonResp([]);
+      if (url.includes("/content/history")) return jsonResp([]);
+      if (url.includes("/content/publish") && init?.method === "POST") {
+        currentDraft = { draft_rev: 0, status: "editing", updated_by: null, updated_at: 0, files: [] };
+        return jsonResp({
+          batch_id: "01PUBEMPTY",
+          files: ["db/types.xml"],
+          pending: false,
+          restarted: false,
+        });
+      }
+      if (url.endsWith("/content")) return jsonResp(currentDraft);
+      if (url.endsWith("/instances/chernarus_1")) return jsonResp(sampleInstance);
+      return jsonResp({});
+    });
+
+    // 1. Rascunho vazio inicial: não exibe "rev 0 · editando" e cita todo o Editor de Conteúdo
+    renderPublish();
+    expect(await screen.findByText("chernarus_1 · sem alterações pendentes")).toBeTruthy();
+    expect(screen.queryByText(/rev 0 · editando/)).toBeNull();
+    expect(screen.getByText(/qualquer tela do Editor de Conteúdo/)).toBeTruthy();
+    cleanup();
+
+    // 2. Com alterações pendentes: exibe "rev 2 · editando"; após publicar, indica rascunho esvaziado pós-publicação
+    currentDraft = sampleDraft;
+    renderPublish();
+    expect(await screen.findByText("chernarus_1 · rev 2 · editando")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Publicar" }));
+    const dialog = await screen.findByRole("dialog", { name: "Publicar o rascunho?" });
+    await user.click(within(dialog).getByRole("button", { name: "Publicar" }));
+
+    expect(await screen.findByText("chernarus_1 · publicação concluída · sem alterações pendentes")).toBeTruthy();
+    expect(screen.getByText(/Publicação concluída: o rascunho foi esvaziado/)).toBeTruthy();
+  });
 });

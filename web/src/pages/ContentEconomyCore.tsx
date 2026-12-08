@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   getEconomyCore,
+  importModTypes,
   saveEconomyCoreCE,
   saveRootClass,
   splitTypes,
@@ -17,13 +18,23 @@ import { atLeast, roleFor } from "../roles";
 const ceTypes: CEFileType[] = ["types", "spawnabletypes", "globals", "economy", "events", "messages"];
 
 const errText = (e: unknown) => {
+  if (!e) return null;
   if (e instanceof ApiError) {
     if (e.status === 401) return `Não autenticado (401): ${e.message}`;
     if (e.status === 403) return `Acesso restrito (403): ${e.message}`;
+    if (e.status === 409) return `Conflito (409): ${e.message}`;
+    if (e.status >= 500) return `Serviço indisponível (${e.status}): ${e.message}`;
     return e.message;
   }
-  return e ? "falha de rede" : null;
+  return "Serviço indisponível: falha de rede ao comunicar com o servidor.";
 };
+
+function previewRelPath(folder: string, file: string): string {
+  const f = folder.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const n = file.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!n) return f ? `${f}/` : "";
+  return f ? `${f}/${n}` : n;
+}
 
 export function ContentEconomyCore() {
   const { slug = "" } = useParams();
@@ -69,6 +80,10 @@ export function ContentEconomyCore() {
   const [targetFolder, setTargetFolder] = useState("custom");
   const [targetFile, setTargetFile] = useState("");
   const [splitMode, setSplitMode] = useState<"move" | "copy">("move");
+
+  // Seção 1B: nomes/pastas editáveis por mod para consolidação em arquivo único
+  const [modFolders, setModFolders] = useState<Record<string, string>>({});
+  const [modFiles, setModFiles] = useState<Record<string, string>>({});
 
   const [feedback, setFeedback] = useState<{ text: string; files: string[] } | null>(null);
 
@@ -136,6 +151,28 @@ export function ContentEconomyCore() {
     },
   });
 
+  const modImportMut = useMutation({
+    mutationFn: (vars: { mod_id: string; mod_name: string; target_folder: string; target_file: string }) =>
+      importModTypes(slug, {
+        mod_id: vars.mod_id,
+        target_folder: vars.target_folder.trim(),
+        target_file: vars.target_file.trim(),
+        draft_rev: draftRev,
+      }),
+    onSuccess: (res, vars) => {
+      const actionLabel = res.merged ? "mesclado(s)" : "consolidado(s)";
+      const skippedPart = res.skipped_count > 0 ? ` (${res.skipped_count} já existente(s) preservado(s))` : "";
+      setFeedback({
+        text: `Mod ${vars.mod_name}: ${res.added_count} item(ns) ${actionLabel} em ${res.target_path}${skippedPart}`,
+        files: res.files,
+      });
+      invalidate();
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) invalidate();
+    },
+  });
+
   const sourceFiles = useMemo(() => {
     const list = (typesQ.data?.files ?? []).map((f) => f.path);
     return list.length > 0 ? list : ["db/types.xml"];
@@ -172,7 +209,7 @@ export function ContentEconomyCore() {
     splitMut.mutate();
   };
 
-  const mutErr = ceMut.error ?? rcMut.error ?? splitMut.error;
+  const mutErr = ceMut.error ?? rcMut.error ?? splitMut.error ?? modImportMut.error;
 
   return (
     <>
@@ -314,6 +351,84 @@ export function ContentEconomyCore() {
               </form>
             )}
           </section>
+
+          {/* Seção 1B: Importação consolidada de types de mods ativos (1 arquivo por mod com nome editável) */}
+          {(coreQ.data.mod_candidates?.length ?? 0) > 0 && (
+            <section className="card stack" aria-label="Types de mods ativos">
+              <h2>Types de Mods Ativos (1 arquivo por mod)</h2>
+              <p className="small muted">
+                Todos os arquivos <code>*types*.xml</code> de um mesmo mod são consolidados em um único arquivo XML no rascunho (sem duplicar itens já
+                presentes e sem alterar <code>mpmissions/</code> até publicar). Você pode editar livremente o nome do arquivo antes de incluir.
+              </p>
+              <div className="stack">
+                {(coreQ.data.mod_candidates ?? []).map((m) => {
+                  const folderVal = modFolders[m.mod_id] ?? m.target_folder;
+                  const fileVal = modFiles[m.mod_id] ?? m.suggested_file;
+                  const preview = previewRelPath(folderVal, fileVal);
+                  return (
+                    <div key={m.mod_id} className="eco-folder-card stack">
+                      <div className="eco-folder-head">
+                        <span className="strong">{m.mod_name}</span>
+                        <span className="small muted">
+                          {m.source_files.length} XML(s) no mod · {m.total_items} item(ns) ·{" "}
+                          {m.missing_items > 0 ? `${m.missing_items} ausente(s)` : "todos já na economia"}
+                        </span>
+                      </div>
+                      <div className="small muted">
+                        Caminho final: <code className="mono">{preview || "—"}</code>
+                        {m.registered_path && (
+                          <>
+                            {" "}
+                            · <span className="badge ok">registrado: {m.registered_path}</span>
+                          </>
+                        )}
+                      </div>
+                      {canEdit && (
+                        <form
+                          className="inline-form"
+                          aria-label={`Consolidar types do mod ${m.mod_name}`}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            modImportMut.mutate({
+                              mod_id: m.mod_id,
+                              mod_name: m.mod_name,
+                              target_folder: folderVal,
+                              target_file: fileVal,
+                            });
+                          }}
+                        >
+                          <input
+                            aria-label={`Pasta destino para ${m.mod_name}`}
+                            placeholder="custom"
+                            value={folderVal}
+                            onChange={(e) => setModFolders((prev) => ({ ...prev, [m.mod_id]: e.target.value }))}
+                          />
+                          <input
+                            aria-label={`Nome do arquivo para ${m.mod_name}`}
+                            placeholder="nome_do_mod.xml"
+                            value={fileVal}
+                            onChange={(e) => setModFiles((prev) => ({ ...prev, [m.mod_id]: e.target.value }))}
+                            required
+                          />
+                          <button
+                            type="submit"
+                            className="btn primary-btn"
+                            disabled={modImportMut.isPending || !fileVal.trim()}
+                          >
+                            {modImportMut.isPending
+                              ? "Consolidando…"
+                              : m.registered_path
+                                ? "Mesclar no rascunho"
+                                : "Incluir no rascunho"}
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {/* Seção 2: CE Managed Classes (<classes>) */}
           <section className="card stack" aria-label="CE Managed Classes">

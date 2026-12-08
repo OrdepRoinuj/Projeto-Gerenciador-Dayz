@@ -118,7 +118,11 @@ export function ContentPublish() {
         <div>
           <h1>Rascunho e publicação</h1>
           <p className="muted">
-            {slug} · rev {st.data?.draft_rev ?? 0} · {statusText[st.data?.status ?? "editing"]}
+            {files.length > 0
+              ? `${slug} · rev ${st.data?.draft_rev ?? 0} · ${statusText[st.data?.status ?? "editing"]}`
+              : result
+                ? `${slug} · publicação concluída · sem alterações pendentes`
+                : `${slug} · sem alterações pendentes`}
           </p>
         </div>
         {canEdit && files.length > 0 && (
@@ -193,7 +197,13 @@ export function ContentPublish() {
 
       <section className="card table-card">
         <h2>Arquivos no rascunho</h2>
-        {files.length === 0 && <p className="muted">O rascunho está vazio. Edite na tela Loot ou aplique correções do Validador.</p>}
+        {files.length === 0 && (
+          <p className="muted">
+            {result
+              ? "Publicação concluída: o rascunho foi esvaziado e não há alterações pendentes. Novas edições feitas em qualquer tela do Editor de Conteúdo aparecerão aqui antes de ir para o disco."
+              : "Nenhuma alteração pendente no rascunho. Edições feitas em qualquer tela do Editor de Conteúdo (Loot, Economy Core, Eventos, Definições, Clima, Gameplay, Configs, Territórios ou Validador) aparecerão aqui para revisão antes de publicar."}
+          </p>
+        )}
         <ul className="draft-files">
           {files.map((f) => (
             <li key={f.path}>
