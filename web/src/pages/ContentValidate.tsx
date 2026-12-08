@@ -1,15 +1,24 @@
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError, type DraftStatus, type Problem, type ProblemTarget } from "../api";
+import {
+  api,
+  ApiError,
+  deferValidatorProblem,
+  undeferValidatorProblem,
+  type DraftStatus,
+  type Problem,
+  type ProblemFix,
+  type ProblemTarget,
+} from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { useDialogs } from "../components/Dialogs";
 
-type SeverityFilter = "all" | "error" | "warning";
+type FilterTab = "all" | "error" | "warning" | "pending";
 
 interface MutationFeedback {
-  kind: "fix" | "remove";
+  kind: "fix" | "fix_group" | "remove" | "defer" | "undefer";
   count: number;
   files: string[];
   detail?: string;
@@ -21,10 +30,18 @@ function errText(e: unknown): string | null {
     if (e.status === 401) return `Não autenticado (401): ${e.message}`;
     if (e.status === 403) return `Acesso restrito (403): ${e.message}`;
     if (e.status === 409) return `Conflito (409): ${e.message}`;
-    if (e.status >= 500) return `Erro do servidor (${e.status}): ${e.message}`;
+    if (e.status >= 500) return `Serviço indisponível (${e.status}): ${e.message}`;
     return e.message;
   }
-  return "Falha de rede ao comunicar com o servidor.";
+  return "Serviço indisponível: falha de rede ao comunicar com o servidor.";
+}
+
+function isDeferred(p: Problem): boolean {
+  return Boolean(p.deferred) && p.rule !== "syntax";
+}
+
+function isBlockingError(p: Problem): boolean {
+  return p.severity === "error" && !isDeferred(p);
 }
 
 function fallbackTarget(p: Problem): ProblemTarget | null {
@@ -88,29 +105,52 @@ export function ContentValidate() {
     enabled: !!slug,
   });
 
-  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
+  const [filterTab, setFilterTab] = useState<FilterTab>("all");
   const [search, setSearch] = useState("");
   const [pickedRemove, setPickedRemove] = useState<Set<string>>(new Set());
-  const [activeFixId, setActiveFixId] = useState<string | null>(null);
+  const [activeActionKey, setActiveActionKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<MutationFeedback | null>(null);
 
   const applyMutation = useMutation({
-    mutationFn: async (vars: { ids: string[]; kind: "fix" | "remove"; detail?: string }) => {
+    mutationFn: async (vars: {
+      ids?: string[];
+      fixGroup?: string;
+      kind: "fix" | "fix_group" | "remove";
+      count: number;
+      detail?: string;
+    }) => {
       const st = await api<DraftStatus>(`/v1/instances/${encodeURIComponent(slug)}/content`);
+      const body = vars.fixGroup
+        ? { fix_group: vars.fixGroup, draft_rev: st.draft_rev }
+        : { fix_ids: vars.ids ?? [], draft_rev: st.draft_rev };
       const res = await api<{ draft_rev: number; files: string[] }>(`/v1/instances/${encodeURIComponent(slug)}/content/fix`, {
         method: "POST",
-        body: { fix_ids: vars.ids, draft_rev: st.draft_rev },
+        body,
       });
-      return { ...res, kind: vars.kind, count: vars.ids.length, detail: vars.detail };
+      return { ...res, vars };
     },
-    onSuccess: (res) => {
-      setActiveFixId(null);
+    onSuccess: ({ files, vars }) => {
+      setActiveActionKey(null);
       setPickedRemove(new Set());
-      setFeedback({ kind: res.kind, count: res.count, files: res.files, detail: res.detail });
+      // Remove imediatamente da lista os achados resolvidos (inclusive semelhantes do mesmo fix_group)
+      qc.setQueryData<Problem[]>(["content", slug, "validate"], (prev) => {
+        if (!prev) return prev;
+        if (vars.fixGroup) {
+          return prev.filter((p) => {
+            if (isDeferred(p)) return true;
+            if (p.fix?.fix_group === vars.fixGroup) return false;
+            if (p.remove?.fix_group === vars.fixGroup) return false;
+            return true;
+          });
+        }
+        const idSet = new Set(vars.ids ?? []);
+        return prev.filter((p) => !(p.fix && idSet.has(p.fix.id)) && !(p.remove && idSet.has(p.remove.id)));
+      });
+      setFeedback({ kind: vars.kind, count: vars.count, files, detail: vars.detail });
       void qc.invalidateQueries({ queryKey: ["content", slug] });
     },
     onError: (e) => {
-      setActiveFixId(null);
+      setActiveActionKey(null);
       if (e instanceof ApiError && e.status === 409) {
         setPickedRemove(new Set());
         void qc.invalidateQueries({ queryKey: ["content", slug] });
@@ -118,14 +158,85 @@ export function ContentValidate() {
     },
   });
 
+  const deferMutation = useMutation({
+    mutationFn: async (vars: { fingerprint: string; rule: string; detail: string }) => {
+      const res = await deferValidatorProblem(slug, { fingerprint: vars.fingerprint, rule: vars.rule });
+      return { res, detail: vars.detail };
+    },
+    onSuccess: ({ res, detail }) => {
+      setActiveActionKey(null);
+      qc.setQueryData<Problem[]>(["content", slug, "validate"], (prev) =>
+        prev?.map((p) =>
+          p.fingerprint === res.fingerprint
+            ? {
+                ...p,
+                deferred: true,
+                deferred_by: res.marked_by,
+                deferred_at: res.marked_at,
+                defer_reason: res.reason,
+              }
+            : p,
+        ),
+      );
+      setFeedback({ kind: "defer", count: 1, files: [], detail });
+      void qc.invalidateQueries({ queryKey: ["content", slug] });
+    },
+    onError: (e) => {
+      setActiveActionKey(null);
+      if (e instanceof ApiError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: ["content", slug] });
+      }
+    },
+  });
+
+  const undeferMutation = useMutation({
+    mutationFn: async (vars: { fingerprint: string; detail: string }) => {
+      const res = await undeferValidatorProblem(slug, vars.fingerprint);
+      return { res, detail: vars.detail };
+    },
+    onSuccess: ({ res, detail }) => {
+      setActiveActionKey(null);
+      qc.setQueryData<Problem[]>(["content", slug, "validate"], (prev) =>
+        prev?.map((p) =>
+          p.fingerprint === res.fingerprint
+            ? {
+                ...p,
+                deferred: false,
+                deferred_by: undefined,
+                deferred_at: undefined,
+                defer_reason: undefined,
+              }
+            : p,
+        ),
+      );
+      setFeedback({ kind: "undefer", count: 1, files: [], detail });
+      void qc.invalidateQueries({ queryKey: ["content", slug] });
+    },
+    onError: () => {
+      setActiveActionKey(null);
+    },
+  });
+
   const ps = q.data ?? [];
-  const errorCount = useMemo(() => ps.filter((p) => p.severity === "error").length, [ps]);
-  const warnCount = ps.length - errorCount;
+  const blockingErrorCount = useMemo(() => ps.filter(isBlockingError).length, [ps]);
+  const deferredCount = useMemo(() => ps.filter(isDeferred).length, [ps]);
+  const deferredErrorCount = useMemo(() => ps.filter((p) => p.severity === "error" && isDeferred(p)).length, [ps]);
+  const activeWarnCount = useMemo(() => ps.filter((p) => p.severity === "warning" && !isDeferred(p)).length, [ps]);
+
+  const fixGroupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of ps) {
+      if (isDeferred(p) || !p.fix?.fix_group) continue;
+      counts.set(p.fix.fix_group, (counts.get(p.fix.fix_group) ?? 0) + 1);
+    }
+    return counts;
+  }, [ps]);
 
   const uniqueFixIds = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const p of ps) {
+      if (isDeferred(p)) continue;
       if (p.fix && !seen.has(p.fix.id)) {
         seen.add(p.fix.id);
         out.push(p.fix.id);
@@ -138,6 +249,7 @@ export function ContentValidate() {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const p of ps) {
+      if (isDeferred(p)) continue;
       if (p.remove && !seen.has(p.remove.id)) {
         seen.add(p.remove.id);
         out.push(p.remove.id);
@@ -149,21 +261,25 @@ export function ContentValidate() {
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
     return ps.filter((p) => {
-      if (severityFilter !== "all" && p.severity !== severityFilter) return false;
+      if (filterTab === "error" && !isBlockingError(p)) return false;
+      if (filterTab === "warning" && !(p.severity === "warning" && !isDeferred(p))) return false;
+      if (filterTab === "pending" && !isDeferred(p)) return false;
       if (!term) return true;
       return (
         p.path.toLowerCase().includes(term) ||
         p.message.toLowerCase().includes(term) ||
         (p.fix?.description.toLowerCase().includes(term) ?? false) ||
+        (p.fix?.suggested_value?.toLowerCase().includes(term) ?? false) ||
         (p.target?.label.toLowerCase().includes(term) ?? false)
       );
     });
-  }, [ps, severityFilter, search]);
+  }, [ps, filterTab, search]);
 
   const visibleRemovableIds = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const p of filtered) {
+      if (isDeferred(p)) continue;
       if (p.remove && !seen.has(p.remove.id)) {
         seen.add(p.remove.id);
         out.push(p.remove.id);
@@ -202,17 +318,30 @@ export function ContentValidate() {
     setPickedRemove(next);
   };
 
-  const applyOneFix = (fix: NonNullable<Problem["fix"]>) => {
+  const resetMutationErrors = () => {
+    applyMutation.reset();
+    deferMutation.reset();
+    undeferMutation.reset();
     setFeedback(null);
-    setActiveFixId(fix.id);
-    applyMutation.mutate({ ids: [fix.id], kind: "fix", detail: fix.description });
+  };
+
+  const applyOneFix = (fix: ProblemFix) => {
+    resetMutationErrors();
+    setActiveActionKey(`fix:${fix.id}`);
+    applyMutation.mutate({ ids: [fix.id], kind: "fix", count: 1, detail: fix.description });
+  };
+
+  const applySimilarGroup = (fixGroup: string, count: number, detail: string) => {
+    resetMutationErrors();
+    setActiveActionKey(`group:${fixGroup}`);
+    applyMutation.mutate({ fixGroup, kind: "fix_group", count, detail });
   };
 
   const applyAllFixes = () => {
     if (uniqueFixIds.length === 0) return;
-    setFeedback(null);
-    setActiveFixId("__all__");
-    applyMutation.mutate({ ids: uniqueFixIds, kind: "fix" });
+    resetMutationErrors();
+    setActiveActionKey("__all__");
+    applyMutation.mutate({ ids: uniqueFixIds, kind: "fix", count: uniqueFixIds.length });
   };
 
   const removeSelected = async () => {
@@ -226,12 +355,27 @@ export function ContentValidate() {
       confirmLabel: `Remover ${ids.length} no rascunho`,
     });
     if (!ok) return;
-    setFeedback(null);
-    setActiveFixId("__remove__");
-    applyMutation.mutate({ ids, kind: "remove" });
+    resetMutationErrors();
+    setActiveActionKey("__remove__");
+    applyMutation.mutate({ ids, kind: "remove", count: ids.length });
   };
 
-  const busy = applyMutation.isPending;
+  const markPending = (p: Problem) => {
+    if (!p.fingerprint || p.rule === "syntax") return;
+    resetMutationErrors();
+    setActiveActionKey(`defer:${p.fingerprint}`);
+    deferMutation.mutate({ fingerprint: p.fingerprint, rule: p.rule, detail: p.message });
+  };
+
+  const unmarkPending = (p: Problem) => {
+    if (!p.fingerprint) return;
+    resetMutationErrors();
+    setActiveActionKey(`undefer:${p.fingerprint}`);
+    undeferMutation.mutate({ fingerprint: p.fingerprint, detail: p.message });
+  };
+
+  const busy = applyMutation.isPending || deferMutation.isPending || undeferMutation.isPending;
+  const mutationError = applyMutation.error ?? deferMutation.error ?? undeferMutation.error;
 
   return (
     <>
@@ -239,7 +383,7 @@ export function ContentValidate() {
         <div>
           <h1>Validador</h1>
           <p className="muted">
-            {slug} · disco com o rascunho por cima (spec §13.5) · erros bloqueiam a publicação, avisos não · clique em um achado para abrir a aba correspondente
+            {slug} · disco com o rascunho por cima (spec §13.5) · erros bloqueiam a publicação (exceto marcados como pendente; sintaxe nunca pode ser pendente)
           </p>
         </div>
         <div className="head-actions">
@@ -253,7 +397,7 @@ export function ContentValidate() {
               disabled={activePickedRemove.size === 0 || busy}
               onClick={() => void removeSelected()}
             >
-              {activeFixId === "__remove__"
+              {activeActionKey === "__remove__"
                 ? "Removendo…"
                 : `Remover ${activePickedRemove.size} selecionado(s) no rascunho`}
             </button>
@@ -265,7 +409,7 @@ export function ContentValidate() {
               disabled={busy}
               onClick={applyAllFixes}
             >
-              {activeFixId === "__all__"
+              {activeActionKey === "__all__"
                 ? "Aplicando correções…"
                 : `Aplicar todas as correções (${uniqueFixIds.length})`}
             </button>
@@ -279,34 +423,44 @@ export function ContentValidate() {
         </div>
       )}
 
-      {applyMutation.isError && (
+      {mutationError && (
         <div className="card alert" role="alert">
-          {errText(applyMutation.error)}
+          {errText(mutationError)}
         </div>
       )}
 
       {feedback && (
         <div className="card notice" role="status">
-          {feedback.kind === "remove" ? (
+          {feedback.kind === "defer" ? (
             <>
-              <strong>{feedback.count} item(ns) removido(s) no rascunho</strong>
+              <strong>Achado marcado como pendente:</strong> {feedback.detail}. Ele não bloqueará a publicação até ser desmarcado.
             </>
-          ) : feedback.detail ? (
+          ) : feedback.kind === "undefer" ? (
             <>
-              <strong>Correção aplicada no rascunho:</strong> {feedback.detail}
+              <strong>Pendência removida:</strong> {feedback.detail}.
             </>
           ) : (
             <>
-              <strong>{feedback.count} correção(ões) aplicada(s) no rascunho</strong>
-            </>
-          )}{" "}
-          {feedback.files.length > 0 && (
-            <>
-              (<span className="mono">{feedback.files.join(", ")}</span>)
+              {feedback.kind === "remove" ? (
+                <strong>{feedback.count} item(ns) removido(s) no rascunho</strong>
+              ) : feedback.kind === "fix_group" ? (
+                <strong>{feedback.count} correção(ões) semelhante(s) aplicada(s) no rascunho</strong>
+              ) : feedback.detail ? (
+                <>
+                  <strong>Correção aplicada no rascunho:</strong> {feedback.detail}
+                </>
+              ) : (
+                <strong>{feedback.count} correção(ões) aplicada(s) no rascunho</strong>
+              )}{" "}
+              {feedback.files.length > 0 && (
+                <>
+                  (<span className="mono">{feedback.files.join(", ")}</span>)
+                </>
+              )}
+              . Validação atualizada; nada mudou em <code>mpmissions/</code> nem em <code>storage_1/data/types.bin</code>. Revise e publique em{" "}
+              <Link to={`/content/${encodeURIComponent(slug)}/publish`}>Rascunho e publicação</Link>.
             </>
           )}
-          . Validação atualizada; nada mudou em <code>mpmissions/</code> nem em <code>storage_1/data/types.bin</code>. Revise e publique em{" "}
-          <Link to={`/content/${encodeURIComponent(slug)}/publish`}>Rascunho e publicação</Link>.
         </div>
       )}
 
@@ -314,12 +468,23 @@ export function ContentValidate() {
         <div className="stats">
           <div className="card stat">
             <div className="kicker">Erros</div>
-            <div className={errorCount ? "big bad" : "big ok"}>{errorCount}</div>
-            <div className="sub">{errorCount ? "a publicação está bloqueada" : "nada bloqueia a publicação"}</div>
+            <div className={blockingErrorCount ? "big bad" : "big ok"}>{blockingErrorCount}</div>
+            <div className="sub">
+              {blockingErrorCount
+                ? "a publicação está bloqueada"
+                : deferredErrorCount > 0
+                  ? `publicação liberada (${deferredErrorCount} pendente(s))`
+                  : "nada bloqueia a publicação"}
+            </div>
+          </div>
+          <div className="card stat">
+            <div className="kicker">Pendentes</div>
+            <div className={deferredCount ? "big warn" : "big"}>{deferredCount}</div>
+            <div className="sub">{deferredCount ? "ignorados na publicação" : "nenhum pendente"}</div>
           </div>
           <div className="card stat">
             <div className="kicker">Avisos</div>
-            <div className="big">{warnCount}</div>
+            <div className="big">{activeWarnCount}</div>
             <div className="sub">não bloqueiam</div>
           </div>
           <div className="card stat">
@@ -339,18 +504,19 @@ export function ContentValidate() {
         <div className="chips console-chips" role="tablist" aria-label="Filtrar por severidade">
           {(
             [
-              { id: "all" as SeverityFilter, label: "Todos", count: ps.length },
-              { id: "error" as SeverityFilter, label: "Erros", count: errorCount },
-              { id: "warning" as SeverityFilter, label: "Avisos", count: warnCount },
+              { id: "all" as FilterTab, label: "Todos", count: ps.length },
+              { id: "error" as FilterTab, label: "Erros", count: blockingErrorCount },
+              { id: "warning" as FilterTab, label: "Avisos", count: activeWarnCount },
+              { id: "pending" as FilterTab, label: "Pendentes", count: deferredCount },
             ] as const
           ).map((tab) => (
             <button
               key={tab.id}
               type="button"
               role="tab"
-              aria-selected={severityFilter === tab.id}
-              className={severityFilter === tab.id ? "chip active clickable" : "chip clickable"}
-              onClick={() => setSeverityFilter(tab.id)}
+              aria-selected={filterTab === tab.id}
+              className={filterTab === tab.id ? "chip active clickable" : "chip clickable"}
+              onClick={() => setFilterTab(tab.id)}
             >
               {tab.label} ({tab.count})
             </button>
@@ -369,7 +535,7 @@ export function ContentValidate() {
               Limpar seleção ({activePickedRemove.size})
             </button>
           )}
-          {!canEdit && <span className="chip">Somente leitura (Admin+ para corrigir ou remover)</span>}
+          {!canEdit && <span className="chip">Somente leitura (Admin+ para corrigir, remover ou marcar pendente)</span>}
         </div>
       </div>
 
@@ -394,19 +560,30 @@ export function ContentValidate() {
               <th>Severidade</th>
               <th>Arquivo / Destino</th>
               <th>Problema</th>
-              <th>Correção proposta</th>
+              <th>Correção proposta / Ações</th>
             </tr>
           </thead>
           <tbody>
             {filtered.map((p, i) => {
               const link = problemLink(slug, p);
+              const pending = isDeferred(p);
+              const isSyntax = p.rule === "syntax";
               const isRemovingThis = p.remove ? activePickedRemove.has(p.remove.id) : false;
-              const isApplyingThis = p.fix ? activeFixId === p.fix.id && busy : false;
+              const isApplyingThis = p.fix ? activeActionKey === `fix:${p.fix.id}` && busy : false;
+              const groupCount = p.fix?.fix_group && !pending ? (fixGroupCounts.get(p.fix.fix_group) ?? 0) : 0;
+              const isApplyingGroup = p.fix?.fix_group ? activeActionKey === `group:${p.fix.fix_group}` && busy : false;
+              const isDeferringThis = p.fingerprint ? activeActionKey === `defer:${p.fingerprint}` && busy : false;
+              const isUndeferringThis = p.fingerprint ? activeActionKey === `undefer:${p.fingerprint}` && busy : false;
+              const isModDirectInsert = p.rule === "mod_items_not_in_economy" && !p.path.startsWith("@");
+
               return (
-                <tr key={`${p.rule}|${p.path}|${p.line ?? 0}|${i}`} className={isRemovingThis ? "selected-row" : undefined}>
+                <tr
+                  key={p.fingerprint || `${p.rule}|${p.path}|${p.line ?? 0}|${i}`}
+                  className={isRemovingThis ? "selected-row" : pending ? "validate-pending-row" : undefined}
+                >
                   {canEdit && (
                     <td className="validate-check-col">
-                      {p.remove ? (
+                      {p.remove && !pending ? (
                         <input
                           type="checkbox"
                           className="validate-checkbox"
@@ -424,9 +601,12 @@ export function ContentValidate() {
                     </td>
                   )}
                   <td>
-                    <span className={`badge ${p.severity === "error" ? "bad" : "warn"}`}>
-                      {p.severity === "error" ? "erro" : "aviso"}
-                    </span>
+                    <div className="validate-sev-cell">
+                      <span className={`badge ${p.severity === "error" ? "bad" : "warn"}`}>
+                        {p.severity === "error" ? "erro" : "aviso"}
+                      </span>
+                      {pending && <span className="badge pending">pendente</span>}
+                    </div>
                   </td>
                   <td>
                     <div className="validate-file-cell">
@@ -449,33 +629,95 @@ export function ContentValidate() {
                     </div>
                   </td>
                   <td>
-                    {link ? (
-                      <Link className="validate-problem-link" to={link.href}>
-                        {p.message}
-                      </Link>
-                    ) : (
-                      p.message
-                    )}
+                    <div className="validate-problem-cell">
+                      {link ? (
+                        <Link className="validate-problem-link" to={link.href}>
+                          {p.message}
+                        </Link>
+                      ) : (
+                        p.message
+                      )}
+                      {pending && (p.deferred_by || p.defer_reason) && (
+                        <span className="muted small">
+                          Pendente{p.deferred_by ? ` por ${p.deferred_by}` : ""}
+                          {p.defer_reason ? ` · ${p.defer_reason}` : ""}
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td>
-                    {p.fix ? (
-                      <div className="validate-fix-cell">
-                        <span className="small">{p.fix.description}</span>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            className="btn defs-add-btn primary-btn validate-apply-btn"
-                            aria-label={`Aplicar correção: ${p.fix.description}`}
-                            disabled={busy}
-                            onClick={() => applyOneFix(p.fix!)}
-                          >
-                            {isApplyingThis ? "Aplicando…" : "Aplicar"}
-                          </button>
+                    <div className="validate-fix-cell">
+                      <div className="validate-fix-info">
+                        {p.fix ? (
+                          <span className="small">{p.fix.description}</span>
+                        ) : (
+                          <span className="muted">—</span>
                         )}
+                        <div className="validate-detail-chips">
+                          {p.fix?.suggested_value && (
+                            <span className="validate-detail-chip">
+                              Valor sugerido: <code>{p.fix.suggested_value}</code>
+                            </span>
+                          )}
+                          {isModDirectInsert && (
+                            <span className="validate-detail-chip">
+                              Inserção direta no XML do mod: <code>{p.path}</code>
+                            </span>
+                          )}
+                          {isSyntax && (
+                            <span className="validate-syntax-note small">Sintaxe XML/JSON não pode ser pendente</span>
+                          )}
+                        </div>
                       </div>
-                    ) : (
-                      <span className="muted">—</span>
-                    )}
+                      {canEdit && (
+                        <div className="validate-action-btns">
+                          {p.fix && !pending && (
+                            <button
+                              type="button"
+                              className="btn defs-add-btn primary-btn validate-apply-btn"
+                              aria-label={`Aplicar correção: ${p.fix.description}`}
+                              disabled={busy}
+                              onClick={() => applyOneFix(p.fix!)}
+                            >
+                              {isApplyingThis ? "Aplicando…" : "Aplicar"}
+                            </button>
+                          )}
+                          {p.fix?.fix_group && !pending && groupCount > 1 && (
+                            <button
+                              type="button"
+                              className="btn defs-add-btn validate-apply-btn"
+                              aria-label={`Aplicar ${groupCount} semelhantes: ${p.fix.description}`}
+                              disabled={busy}
+                              onClick={() => applySimilarGroup(p.fix!.fix_group!, groupCount, p.fix!.description)}
+                            >
+                              {isApplyingGroup ? "Aplicando…" : `Aplicar semelhantes (${groupCount})`}
+                            </button>
+                          )}
+                          {pending && p.fingerprint && (
+                            <button
+                              type="button"
+                              className="btn defs-add-btn validate-apply-btn"
+                              aria-label={`Desmarcar pendente: ${p.message}`}
+                              disabled={busy}
+                              onClick={() => unmarkPending(p)}
+                            >
+                              {isUndeferringThis ? "Desmarcando…" : "Desmarcar pendente"}
+                            </button>
+                          )}
+                          {!pending && !isSyntax && p.fingerprint && (
+                            <button
+                              type="button"
+                              className="btn defs-add-btn validate-apply-btn"
+                              aria-label={`Marcar como pendente: ${p.message}`}
+                              disabled={busy}
+                              onClick={() => markPending(p)}
+                            >
+                              {isDeferringThis ? "Marcando…" : "Marcar como pendente"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );

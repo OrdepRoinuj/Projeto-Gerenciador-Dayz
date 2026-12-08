@@ -1256,6 +1256,61 @@ input.invalid { border-color: var(--red); }
   gap: 10px;
   flex-wrap: wrap;
 }
+.validate-fix-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.validate-detail-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.validate-detail-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  font-size: 11px;
+  color: var(--muted);
+}
+.validate-detail-chip code {
+  color: var(--text);
+  font-weight: 600;
+}
+.validate-action-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.validate-sev-cell,
+.validate-problem-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.validate-syntax-note {
+  color: var(--muted);
+}
+.badge.pending {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+.validate-pending-row {
+  opacity: 0.85;
+}
+.card.warn-notice {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--text);
+}
 .validate-apply-btn {
   flex: none;
   white-space: nowrap;

@@ -8,10 +8,20 @@ import { hhmm } from "../format";
 import { useDialogs } from "../components/Dialogs";
 import { DiffView } from "../components/DiffView";
 
-const err = (e: unknown) => {
-  const m = e instanceof ApiError ? e.message : e ? "falha de rede" : null;
-  return m === "cancelado" ? null : m;
-};
+function errText(e: unknown): string | null {
+  if (!e) return null;
+  if (e instanceof ApiError) {
+    if (e.message === "cancelado") return null;
+    if (e.status === 401) return `Não autenticado (401): ${e.message}`;
+    if (e.status === 403) return `Acesso restrito (403): ${e.message}`;
+    if (e.status === 409) return `Conflito (409): ${e.message}`;
+    if (e.status >= 500) return `Serviço indisponível (${e.status}): ${e.message}`;
+    return e.message;
+  }
+  return "Serviço indisponível: falha de rede ao comunicar com o servidor.";
+}
+
+const isDeferred = (p: Problem) => Boolean(p.deferred) && p.rule !== "syntax";
 const when = (ms: number) => `${new Date(ms).toLocaleDateString("pt-BR")} ${hhmm(ms)}`;
 const statusText: Record<string, string> = {
   editing: "editando",
@@ -25,9 +35,11 @@ export function ContentPublish() {
   const qc = useQueryClient();
   const { confirm } = useDialogs();
   const canEdit = atLeast(roleFor(me, slug), "admin");
-  const st = useQuery({ queryKey: ["content", slug, "status"], queryFn: () => api<DraftStatus>(`/v1/instances/${slug}/content`), enabled: !!slug });
-  const inst = useQuery({ queryKey: ["instance", slug], queryFn: () => api<Instance>(`/v1/instances/${slug}`), enabled: !!slug });
-  const hist = useQuery({ queryKey: ["content", slug, "history"], queryFn: () => api<ContentRevision[]>(`/v1/instances/${slug}/content/history`), enabled: !!slug });
+  const encSlug = encodeURIComponent(slug);
+  const st = useQuery({ queryKey: ["content", slug, "status"], queryFn: () => api<DraftStatus>(`/v1/instances/${encSlug}/content`), enabled: !!slug });
+  const inst = useQuery({ queryKey: ["instance", slug], queryFn: () => api<Instance>(`/v1/instances/${encSlug}`), enabled: !!slug });
+  const hist = useQuery({ queryKey: ["content", slug, "history"], queryFn: () => api<ContentRevision[]>(`/v1/instances/${encSlug}/content/history`), enabled: !!slug });
+  const val = useQuery({ queryKey: ["content", slug, "validate"], queryFn: () => api<Problem[]>(`/v1/instances/${encSlug}/content/validate`), enabled: !!slug });
   const [open, setOpen] = useState<string | null>(null);
   const [result, setResult] = useState<PublishResult | null>(null);
   const [problems, setProblems] = useState<Problem[]>([]);
@@ -35,7 +47,7 @@ export function ContentPublish() {
   const running = inst.data && !["stopped", "crashed", "crash_loop"].includes(inst.data.runtime.status);
 
   const publish = useMutation({
-    mutationFn: (restart: boolean) => api<PublishResult>(`/v1/instances/${slug}/content/publish`, { method: "POST", body: { restart } }),
+    mutationFn: (restart: boolean) => api<PublishResult>(`/v1/instances/${encSlug}/content/publish`, { method: "POST", body: { restart } }),
     onSuccess: (r) => {
       setResult(r);
       setProblems(r.problems ?? []);
@@ -46,29 +58,42 @@ export function ContentPublish() {
       setResult(null);
       setProblems([]);
       if (e instanceof ApiError && e.exitCode === 9) {
-        setProblems(await api<Problem[]>(`/v1/instances/${slug}/content/validate`).catch(() => []));
+        setProblems(await api<Problem[]>(`/v1/instances/${encSlug}/content/validate`).catch(() => []));
       }
-      refresh();
+      if (e instanceof ApiError && e.status === 409) {
+        refresh();
+      }
     },
   });
   const drop = useMutation({
-    mutationFn: (path: string) => api(`/v1/instances/${slug}/content/file?path=${encodeURIComponent(path)}&draft_rev=${st.data?.draft_rev ?? 0}`, { method: "DELETE" }),
+    mutationFn: (path: string) => api(`/v1/instances/${encSlug}/content/file?path=${encodeURIComponent(path)}&draft_rev=${st.data?.draft_rev ?? 0}`, { method: "DELETE" }),
     onSuccess: refresh,
   });
-  const discard = useMutation({ mutationFn: () => api(`/v1/instances/${slug}/content`, { method: "DELETE" }), onSuccess: refresh });
+  const discard = useMutation({ mutationFn: () => api(`/v1/instances/${encSlug}/content`, { method: "DELETE" }), onSuccess: refresh });
   const revert = useMutation({
-    mutationFn: (batch: string) => api<{ files: string[] }>(`/v1/instances/${slug}/content/revert`, { method: "POST", body: { batch_id: batch } }),
+    mutationFn: (batch: string) => api<{ files: string[] }>(`/v1/instances/${encSlug}/content/revert`, { method: "POST", body: { batch_id: batch } }),
     onSuccess: refresh,
   });
 
+  const activeProblems = problems.length > 0 ? problems : (val.data ?? []);
+  const blockingErrors = activeProblems.filter((p) => p.severity === "error" && !isDeferred(p));
+  const syntaxErrors = activeProblems.filter((p) => p.rule === "syntax");
+  const deferredErrors = activeProblems.filter((p) => p.severity === "error" && isDeferred(p));
+  const publishBlocked = blockingErrors.length > 0;
+
   const askPublish = async (restart: boolean) => {
+    const baseMsg = restart
+      ? "Confere conflitos antes de parar; os jogadores recebem os avisos e a instância volta com os arquivos novos."
+      : running
+        ? "A instância está rodando: os arquivos mudam no próximo boot (restart programado, atualização ou manual)."
+        : "Os arquivos da missão são trocados de forma atômica, com revisão para reverter.";
+    const pendingNote =
+      deferredErrors.length > 0
+        ? ` Atenção: ${deferredErrors.length} erro(s) marcado(s) como Pendente serão ignorados nesta publicação.`
+        : "";
     const ok = await confirm({
       title: restart ? "Publicar e reiniciar?" : running ? "Agendar a publicação?" : "Publicar o rascunho?",
-      message: restart
-        ? "Confere conflitos antes de parar; os jogadores recebem os avisos e a instância volta com os arquivos novos."
-        : running
-          ? "A instância está rodando: os arquivos mudam no próximo boot (restart programado, atualização ou manual)."
-          : "Os arquivos da missão são trocados de forma atômica, com revisão para reverter.",
+      message: baseMsg + pendingNote,
       confirmLabel: restart ? "Publicar e reiniciar" : "Publicar",
     });
     if (ok) publish.mutate(restart);
@@ -84,7 +109,8 @@ export function ContentPublish() {
 
   const files = st.data?.files ?? [];
   const batches = [...new Map((hist.data ?? []).map((h) => [h.batch_id, h])).values()];
-  const failure = err(publish.error) ?? err(drop.error) ?? err(discard.error) ?? err(revert.error);
+  const failure = errText(publish.error) ?? errText(drop.error) ?? errText(discard.error) ?? errText(revert.error);
+  const queryError = errText(st.error) ?? errText(val.error);
 
   return (
     <>
@@ -97,11 +123,21 @@ export function ContentPublish() {
         </div>
         {canEdit && files.length > 0 && (
           <div className="head-actions">
-            <button type="button" className="btn primary-btn" disabled={publish.isPending} onClick={() => void askPublish(false)}>
+            <button
+              type="button"
+              className="btn primary-btn"
+              disabled={publish.isPending || publishBlocked}
+              onClick={() => void askPublish(false)}
+            >
               {running ? "Publicar no próximo boot" : "Publicar"}
             </button>
             {running && (
-              <button type="button" className="btn" disabled={publish.isPending} onClick={() => void askPublish(true)}>
+              <button
+                type="button"
+                className="btn"
+                disabled={publish.isPending || publishBlocked}
+                onClick={() => void askPublish(true)}
+              >
                 Publicar e reiniciar com aviso
               </button>
             )}
@@ -111,7 +147,16 @@ export function ContentPublish() {
           </div>
         )}
       </header>
-      {failure && <div className="card alert">{failure}</div>}
+      {queryError && (
+        <div className="card alert" role="alert">
+          {queryError}
+        </div>
+      )}
+      {failure && (
+        <div className="card alert" role="alert">
+          {failure}
+        </div>
+      )}
       {result && (
         <div className="card notice" role="status">
           {result.pending
@@ -119,16 +164,31 @@ export function ContentPublish() {
             : result.restarted
               ? `Publicado e reiniciado (lote ${result.batch_id}): ${result.files.join(", ")}.`
               : `Publicado (lote ${result.batch_id}): ${result.files.join(", ")}. Reinicie a instância DayZServer_x64 para que as alterações na Central Economy entrem em vigor (storage_1/data/types.bin não é apagado automaticamente).`}
+          {(result.deferred_errors ?? 0) > 0 && (
+            <>
+              {" "}
+              <strong>({result.deferred_errors} erro(s) pendente(s) ignorado(s) na publicação)</strong>
+            </>
+          )}
         </div>
       )}
-      {problems.some((p) => p.severity === "error") && (
-        <div className="card alert">
-          A publicação foi bloqueada por {problems.filter((p) => p.severity === "error").length} erro(s) de validação. Veja o{" "}
-          <Link to={`/content/${slug}/validate`}>Validador</Link>.
+      {publishBlocked && (
+        <div className="card alert" role="alert">
+          A publicação está bloqueada por {blockingErrors.length} erro(s) de validação
+          {syntaxErrors.length > 0 ? ` (incluindo ${syntaxErrors.length} erro(s) de sintaxe XML/JSON que não podem ser marcados como pendentes)` : ""}. Veja o{" "}
+          <Link to={`/content/${encSlug}/validate`}>Validador</Link>.
+        </div>
+      )}
+      {!publishBlocked && deferredErrors.length > 0 && !result && (
+        <div className="card warn-notice" role="status">
+          Atenção: há <strong>{deferredErrors.length} erro(s) marcado(s) como Pendente</strong>. A publicação está liberada e esses itens pendentes serão ignorados. Revise no{" "}
+          <Link to={`/content/${encSlug}/validate`}>Validador</Link>.
         </div>
       )}
       {st.data?.status === "conflict" && (
-        <div className="card alert">Conflito: algum arquivo mudou no disco por fora depois que a edição começou. Abra o arquivo para ver base, disco e rascunho.</div>
+        <div className="card alert" role="alert">
+          Conflito: algum arquivo mudou no disco por fora depois que a edição começou. Abra o arquivo para ver base, disco e rascunho.
+        </div>
       )}
 
       <section className="card table-card">
@@ -201,8 +261,8 @@ export function ContentPublish() {
 }
 
 function FileDiff({ slug, path }: { slug: string; path: string }) {
-  const q = useQuery({ queryKey: ["content", slug, "diff", path], queryFn: () => api<ThreeWay>(`/v1/instances/${slug}/content/diff?path=${encodeURIComponent(path)}`) });
-  if (q.isError) return <p className="form-error">{err(q.error)}</p>;
+  const q = useQuery({ queryKey: ["content", slug, "diff", path], queryFn: () => api<ThreeWay>(`/v1/instances/${encodeURIComponent(slug)}/content/diff?path=${encodeURIComponent(path)}`) });
+  if (q.isError) return <p className="form-error">{errText(q.error)}</p>;
   if (!q.data) return <p className="muted small">Carregando…</p>;
   return (
     <div className="stack">

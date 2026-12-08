@@ -286,4 +286,213 @@ describe("ContentValidate (/content/:slug/validate)", () => {
     expect(alert.textContent).toContain("Conflito (409)");
     expect(alert.textContent).toContain("rascunho mudou");
   });
+
+  it("exibe valor sugerido de lifetime, inserção no XML do mod e remove semelhantes imediatamente ao aplicar grupo", async () => {
+    const user = userEvent.setup();
+    let problems: Problem[] = [
+      {
+        rule: "type_invalid",
+        path: "db/types.xml",
+        line: 10,
+        severity: "error",
+        fingerprint: "fp-life-1",
+        item_key: "BadZero:lifetime",
+        message: 'BadZero: lifetime invalido "0" (precisa ser > 0)',
+        fix: {
+          id: "type_invalid:lifetime:db/types.xml:8",
+          description: "definir lifetime=3888000 (padrao seguro) em BadZero",
+          fix_group: "type_invalid:lifetime",
+          suggested_value: "3888000",
+        },
+        target: { screen: "types", label: "Loot (types.xml)", params: { q: "BadZero", file: "db/types.xml" } },
+      },
+      {
+        rule: "type_invalid",
+        path: "custom/ce_types.xml",
+        line: 5,
+        severity: "error",
+        fingerprint: "fp-life-2",
+        item_key: "BadNeg:lifetime",
+        message: 'BadNeg: lifetime invalido "-10" (precisa ser > 0)',
+        fix: {
+          id: "type_invalid:lifetime:custom/ce_types.xml:3",
+          description: "definir lifetime=3888000 (padrao seguro) em BadNeg",
+          fix_group: "type_invalid:lifetime",
+          suggested_value: "3888000",
+        },
+        target: { screen: "types", label: "Loot (types.xml)", params: { q: "BadNeg", file: "custom/ce_types.xml" } },
+      },
+      {
+        rule: "mod_items_not_in_economy",
+        path: "custom/1559212036_cf_types.xml",
+        severity: "warning",
+        fingerprint: "fp-mod-1",
+        item_key: "CF_Radio",
+        message: 'item "CF_Radio" do mod Community Framework ausente em custom/1559212036_cf_types.xml',
+        fix: {
+          id: "mod_items_not_in_economy:insert:custom/1559212036_cf_types.xml:cf_radio",
+          description: 'inserir <type name="CF_Radio"> com valores padrao seguros em custom/1559212036_cf_types.xml',
+          fix_group: "mod_items_not_in_economy:insert:custom/1559212036_cf_types.xml",
+        },
+        target: { screen: "types", label: "Loot (types.xml)", params: { q: "CF_Radio", file: "custom/1559212036_cf_types.xml" } },
+      },
+    ];
+    let fixPayload: unknown = null;
+    let validateCalls = 0;
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate")) {
+        validateCalls++;
+        return jsonResp(problems);
+      }
+      if (url.endsWith("/content")) return jsonResp({ draft_rev: 4, status: "editing", updated_by: null, updated_at: 0, files: [] });
+      if (url.includes("/content/fix") && init?.method === "POST") {
+        fixPayload = JSON.parse(String(init.body ?? "{}"));
+        problems = problems.filter((p) => p.fix?.fix_group !== "type_invalid:lifetime");
+        return jsonResp({ draft_rev: 5, files: ["custom/ce_types.xml", "db/types.xml"] });
+      }
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    expect(await screen.findAllByText("3888000")).toHaveLength(2);
+    expect(screen.getByText(/Inserção direta no XML do mod:/)).toBeTruthy();
+
+    const applyGroupBtn = screen.getByRole("button", {
+      name: "Aplicar 2 semelhantes: definir lifetime=3888000 (padrao seguro) em BadZero",
+    });
+    await user.click(applyGroupBtn);
+
+    await waitFor(() => {
+      expect(fixPayload).toEqual({
+        fix_group: "type_invalid:lifetime",
+        draft_rev: 4,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/BadZero: lifetime/)).toBeNull();
+      expect(screen.queryByText(/BadNeg: lifetime/)).toBeNull();
+    });
+    expect(screen.getByRole("link", { name: /item "CF_Radio"/ })).toBeTruthy();
+    expect(validateCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("permite marcar e desmarcar pendente, filtra aba Pendentes e bloqueia sintaxe XML", async () => {
+    const user = userEvent.setup();
+    let problems: Problem[] = [
+      {
+        rule: "type_invalid",
+        path: "db/types.xml",
+        line: 10,
+        severity: "error",
+        fingerprint: "fp-life-1",
+        item_key: "BadZero:lifetime",
+        message: 'BadZero: lifetime invalido "0" (precisa ser > 0)',
+      },
+      {
+        rule: "syntax",
+        path: "db/events.xml",
+        line: 4,
+        severity: "error",
+        fingerprint: "fp-syntax-1",
+        message: "XML malformado: unexpected EOF",
+      },
+    ];
+    let deferCalled = false;
+    let undeferCalled = false;
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate/defer/fp-life-1") && init?.method === "DELETE") {
+        undeferCalled = true;
+        problems = problems.map((p) => (p.fingerprint === "fp-life-1" ? { ...p, deferred: false, deferred_by: undefined } : p));
+        return jsonResp({ fingerprint: "fp-life-1", removed: true });
+      }
+      if (url.includes("/content/validate/defer") && init?.method === "POST") {
+        deferCalled = true;
+        problems = problems.map((p) => (p.fingerprint === "fp-life-1" ? { ...p, deferred: true, deferred_by: "admin", deferred_at: 100 } : p));
+        return jsonResp({
+          fingerprint: "fp-life-1",
+          rule: "type_invalid",
+          file_path: "db/types.xml",
+          item_key: "BadZero:lifetime",
+          marked_by: "admin",
+          marked_at: 100,
+        });
+      }
+      if (url.includes("/content/validate")) return jsonResp(problems);
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    // Erro de sintaxe nunca exibe botão de marcar como pendente
+    expect(await screen.findByText(/Sintaxe XML\/JSON não pode ser pendente/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Marcar como pendente: XML malformado/ })).toBeNull();
+
+    // Marca erro elegível como pendente
+    await user.click(screen.getByRole("button", { name: /Marcar como pendente: BadZero/ }));
+    await waitFor(() => expect(deferCalled).toBe(true));
+
+    // Filtra aba Pendentes
+    const pendingTab = await screen.findByRole("tab", { name: "Pendentes (1)" });
+    await user.click(pendingTab);
+    expect(screen.getByRole("link", { name: /BadZero: lifetime/ })).toBeTruthy();
+    expect(screen.queryByText(/XML malformado/)).toBeNull();
+
+    // Desmarca pendente
+    await user.click(screen.getByRole("button", { name: /Desmarcar pendente: BadZero/ }));
+    await waitFor(() => expect(undeferCalled).toBe(true));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Pendentes (0)" })).toBeTruthy();
+    });
+  });
+
+  it("diferencia 403 (acesso restrito) e 503 (serviço indisponível) preservando os achados na tela", async () => {
+    const user = userEvent.setup();
+    const problems: Problem[] = [
+      {
+        rule: "type_invalid",
+        path: "db/types.xml",
+        line: 10,
+        severity: "error",
+        fingerprint: "fp-life-1",
+        message: 'BadZero: lifetime invalido "0" (precisa ser > 0)',
+        fix: { id: "type_invalid:lifetime:db/types.xml:8", description: "definir lifetime=3888000 (padrao seguro) em BadZero", suggested_value: "3888000" },
+      },
+    ];
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) return jsonResp(mockMe("admin"));
+      if (url.includes("/content/validate/defer") && init?.method === "POST") {
+        return jsonResp({ error: "permissao insuficiente: exige admin", exit_code: 3 }, 403);
+      }
+      if (url.includes("/content/validate")) return jsonResp(problems);
+      if (url.endsWith("/content")) return jsonResp({ draft_rev: 4, status: "editing", updated_by: null, updated_at: 0, files: [] });
+      if (url.includes("/content/fix") && init?.method === "POST") {
+        return jsonResp({ error: "daemon sobrecarregado" }, 503);
+      }
+      return jsonResp({});
+    });
+
+    renderApp();
+
+    // 403 ao marcar pendente
+    await user.click(await screen.findByRole("button", { name: /Marcar como pendente: BadZero/ }));
+    let alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Acesso restrito (403)");
+    expect(screen.getByRole("link", { name: /BadZero: lifetime/ })).toBeTruthy();
+
+    // 503 ao aplicar correção
+    await user.click(screen.getByRole("button", { name: /Aplicar correção: definir lifetime=3888000/ }));
+    alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Serviço indisponível (503)");
+    expect(screen.getByRole("link", { name: /BadZero: lifetime/ })).toBeTruthy();
+  });
 });

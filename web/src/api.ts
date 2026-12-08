@@ -528,15 +528,60 @@ export interface ProblemTarget {
   params?: Record<string, string>;
 }
 
+export interface ProblemFix {
+  id: string;
+  description: string;
+  fix_group?: string;
+  suggested_value?: string;
+}
+
 export interface Problem {
   rule: string;
   path: string;
   line?: number;
   severity: "error" | "warning";
   message: string;
-  fix?: { id: string; description: string };
-  remove?: { id: string; description: string };
+  fingerprint?: string;
+  item_key?: string;
+  deferred?: boolean;
+  deferred_by?: string;
+  deferred_at?: number;
+  defer_reason?: string;
+  fix?: ProblemFix;
+  remove?: ProblemFix;
   target?: ProblemTarget;
+}
+
+export interface ValidatorPendingRule {
+  fingerprint: string;
+  rule: string;
+  file_path: string;
+  item_key?: string;
+  reason?: string;
+  marked_by: string;
+  marked_at: number;
+}
+
+export interface ValidatorUndeferResponse {
+  fingerprint: string;
+  removed: boolean;
+}
+
+export function deferValidatorProblem(
+  slug: string,
+  body: { fingerprint: string; rule?: string; reason?: string },
+): Promise<ValidatorPendingRule> {
+  return api<ValidatorPendingRule>(`/v1/instances/${encodeURIComponent(slug)}/content/validate/defer`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function undeferValidatorProblem(slug: string, fingerprint: string): Promise<ValidatorUndeferResponse> {
+  return api<ValidatorUndeferResponse>(
+    `/v1/instances/${encodeURIComponent(slug)}/content/validate/defer/${encodeURIComponent(fingerprint)}`,
+    { method: "DELETE" },
+  );
 }
 
 export interface DraftStatus {
@@ -564,6 +609,7 @@ export interface PublishResult {
   restarted: boolean;
   conflicts?: string[];
   problems?: Problem[];
+  deferred_errors?: number;
 }
 
 export interface ContentRevision {
