@@ -6,12 +6,17 @@ import {
   ApiError,
   checkAllMods,
   deleteDepotMod,
+  deleteDepotModsBatch,
   importLocalMod,
   repairMod,
   updateMod,
   updatePendingMods,
+  type AffectedInstance,
   type DepotVersion,
+  type Instance,
   type Job,
+  type ModDeleteBatchItem,
+  type ModDeleteBatchRequest,
   type ModUpdateResult,
 } from "../api";
 import { useAuth } from "../auth";
@@ -26,11 +31,59 @@ interface Group {
   name: string;
   source: string;
   versions: DepotVersion[];
+  usedBy: string[];
   size: number;
   remoteStatus: string;
   remoteUpdatedAt: number;
   lastCheckedAt: number | null;
   updateAvailable: boolean;
+}
+
+interface BatchConfirmItem {
+  workshopId: string;
+  name: string;
+  affectedInstances: AffectedInstance[];
+}
+
+interface BatchConfirmState {
+  workshopIds: string[];
+  linkedItems: BatchConfirmItem[];
+  unlinkedCount: number;
+}
+
+function isStoppedStatus(status: string): boolean {
+  return status === "stopped" || status === "crashed" || status === "crash_loop";
+}
+
+function formatBlockedItem(item: ModDeleteBatchItem): string {
+  const label = item.name ? `${item.name} (@${item.workshop_id})` : `@${item.workshop_id}`;
+  if (item.status === "instance_running") {
+    const active = item.active_instances ?? [];
+    if (active.length > 0) {
+      const insts = active.map((i) => `${i.name || i.id} (${i.status})`).join(", ");
+      return `${label}: instância(s) em execução (${insts})`;
+    }
+    return `${label}: instância vinculada em execução`;
+  }
+  if (item.status === "job_active") {
+    return item.job_id ? `${label}: job ativo (${item.job_id})` : `${label}: job ativo na fila`;
+  }
+  return item.error ? `${label}: ${item.error}` : label;
+}
+
+function classifyBatchError(err: unknown): UiError {
+  const base = classifyError(err);
+  if (err instanceof ApiError && err.status === 409 && err.body && Array.isArray(err.body.items)) {
+    const items = err.body.items as ModDeleteBatchItem[];
+    const blocked = items.filter((it) => it.status === "instance_running" || it.status === "job_active");
+    if (blocked.length > 0) {
+      return {
+        kind: "conflict",
+        message: `Conflito: ${blocked.map(formatBlockedItem).join("; ")}.`,
+      };
+    }
+  }
+  return base;
 }
 
 interface UiError {
@@ -90,6 +143,8 @@ export function Depot() {
   const [localPath, setLocalPath] = useState("");
   const [localName, setLocalName] = useState("");
   const [localModalErr, setLocalModalErr] = useState<UiError | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchConfirm, setBatchConfirm] = useState<BatchConfirmState | null>(null);
 
   const q = useQuery({ queryKey: ["depot"], queryFn: () => api<DepotVersion[]>("/v1/depot"), refetchInterval: 30_000 });
   const jobsQ = useQuery({
@@ -98,6 +153,20 @@ export function Depot() {
     refetchInterval: 15_000,
   });
   const canAdmin = atLeast(me?.global_role, "admin");
+  const instancesQ = useQuery({
+    queryKey: ["instances"],
+    queryFn: () => api<Instance[]>("/v1/instances"),
+    enabled: canAdmin,
+    retry: false,
+  });
+
+  const instanceById = useMemo(() => {
+    const map = new Map<string, Instance>();
+    for (const inst of instancesQ.data ?? []) {
+      map.set(inst.id, inst);
+    }
+    return map;
+  }, [instancesQ.data]);
 
   const { activeJobByMod, terminalJobIds } = useMemo(() => {
     const active = new Map<string, Job>();
@@ -281,6 +350,12 @@ export function Depot() {
     mutationFn: (workshopId: string) => deleteDepotMod(workshopId),
     onSuccess: (res) => {
       setUiErr(null);
+      setSelectedIds((prev) => {
+        if (!prev.has(res.workshop_id)) return prev;
+        const next = new Set(prev);
+        next.delete(res.workshop_id);
+        return next;
+      });
       setBanner({
         text: `${res.name || res.workshop_id} excluído do depósito (${res.versions_removed} versão(ões), ${mb(res.freed_bytes)} liberados).`,
       });
@@ -289,6 +364,89 @@ export function Depot() {
     onError: (err) => {
       setBanner(null);
       setUiErr(classifyError(err));
+    },
+  });
+
+  const deleteBatchMut = useMutation({
+    mutationFn: (req: ModDeleteBatchRequest) => deleteDepotModsBatch(req),
+    onSuccess: (res) => {
+      const deletedSet = new Set(res.items.filter((it) => it.status === "deleted").map((it) => it.workshop_id));
+      if (deletedSet.size > 0) {
+        setSelectedIds((prev) => {
+          let changed = false;
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (deletedSet.has(id)) {
+              changed = true;
+              continue;
+            }
+            next.add(id);
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      const blockedItems = res.items.filter((it) => it.status === "instance_running" || it.status === "job_active");
+      const errorItems = res.items.filter((it) => it.status === "error");
+      const confirmItems = res.items.filter((it) => it.status === "requires_confirmation");
+
+      if (res.summary.deleted > 0) {
+        const parts: string[] = [
+          `${res.summary.deleted} mod(s) excluído(s) (${res.summary.versions_removed} versão(ões), ${mb(res.summary.freed_bytes)} liberados)`,
+        ];
+        if (res.summary.unlinked_links > 0) {
+          parts.push(`${res.summary.unlinked_links} vínculo(s) removido(s)`);
+        }
+        if (res.summary.junctions_removed > 0) {
+          parts.push(`${res.summary.junctions_removed} junction(s) removida(s)`);
+        }
+        if (res.summary.not_found > 0) {
+          parts.push(`${res.summary.not_found} não encontrado(s)`);
+        }
+        setBanner({ text: `Exclusão em lote: ${parts.join(" · ")}.` });
+      } else if (confirmItems.length > 0 && blockedItems.length === 0 && errorItems.length === 0) {
+        setBanner({
+          text: `${confirmItems.length} mod(s) possuem vínculo ou junction residual e exigem confirmação antes da exclusão.`,
+        });
+      } else if (res.summary.not_found > 0 && blockedItems.length === 0 && errorItems.length === 0) {
+        setBanner({ text: `${res.summary.not_found} mod(s) não encontrado(s) no depósito.` });
+      } else {
+        setBanner(null);
+      }
+
+      if (blockedItems.length > 0) {
+        setUiErr({
+          kind: "conflict",
+          message: `Conflito: ${blockedItems.length} mod(s) bloqueado(s) — ${blockedItems.map(formatBlockedItem).join("; ")}.`,
+        });
+      } else if (errorItems.length > 0) {
+        setUiErr({
+          kind: "validation",
+          message: `Falha em ${errorItems.length} mod(s): ${errorItems.map(formatBlockedItem).join("; ")}.`,
+        });
+      } else {
+        setUiErr(null);
+      }
+
+      // Caso o backend detecte vinculo ou junction residual em um envio com force_unlink=false,
+      // abre o dialogo de confirmacao com as instancias afetadas retornadas pela API.
+      if (confirmItems.length > 0) {
+        setBatchConfirm({
+          workshopIds: confirmItems.map((it) => it.workshop_id),
+          linkedItems: confirmItems.map((it) => ({
+            workshopId: it.workshop_id,
+            name: it.name || it.workshop_id,
+            affectedInstances: it.affected_instances ?? [],
+          })),
+          unlinkedCount: 0,
+        });
+      }
+
+      void qc.invalidateQueries({ queryKey: ["depot"] });
+    },
+    onError: (err) => {
+      setBanner(null);
+      setUiErr(classifyBatchError(err));
     },
   });
 
@@ -332,7 +490,7 @@ export function Depot() {
     },
   });
 
-  const groups = useMemo(() => {
+  const allGroups = useMemo(() => {
     const m = new Map<string, Group>();
     for (const v of q.data ?? []) {
       const g = m.get(v.workshop_id) ?? {
@@ -340,6 +498,7 @@ export function Depot() {
         name: v.name,
         source: v.source,
         versions: [],
+        usedBy: [],
         size: 0,
         remoteStatus: v.remote_status ?? "ok",
         remoteUpdatedAt: v.remote_updated_at ?? 0,
@@ -352,15 +511,114 @@ export function Depot() {
       if ((v.last_checked_at ?? 0) > (g.lastCheckedAt ?? 0)) g.lastCheckedAt = v.last_checked_at ?? null;
       m.set(v.workshop_id, g);
     }
+    for (const g of m.values()) {
+      g.usedBy = [...new Set(g.versions.flatMap((v) => v.used_by ?? []))];
+    }
+    return [...m.values()].sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable) || b.size - a.size);
+  }, [q.data]);
+
+  const groups = useMemo(() => {
     const f = filter.trim().toLowerCase();
-    return [...m.values()]
-      .filter((g) => !f || g.name.toLowerCase().includes(f) || g.id.includes(f))
-      .sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable) || b.size - a.size);
-  }, [q.data, filter]);
+    return allGroups.filter((g) => !f || g.name.toLowerCase().includes(f) || g.id.includes(f));
+  }, [allGroups, filter]);
+
+  // Remove da selecao mods que sairam do deposito ou entraram em job ativo na fila.
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(allGroups.filter((g) => !activeJobByMod.has(g.id)).map((g) => g.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [allGroups, activeJobByMod]);
 
   const total = (q.data ?? []).reduce((n, v) => n + v.size_bytes, 0);
   const reclaim = (q.data ?? []).filter((v) => v.collect);
   const pendingGroups = groups.filter((g) => g.source === "steam" && g.updateAvailable);
+  const selectableUnlinkedGroups = groups.filter((g) => g.usedBy.length === 0 && !activeJobByMod.has(g.id));
+  const selectedGroups = allGroups.filter((g) => selectedIds.has(g.id) && !activeJobByMod.has(g.id));
+  const selectedCount = selectedGroups.length;
+
+  const toggleSelectMod = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const selectAllUnlinked = () => {
+    setSelectedIds(new Set(selectableUnlinkedGroups.map((g) => g.id)));
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+  };
+
+  const runBulkDelete = () => {
+    if (selectedGroups.length === 0 || deleteBatchMut.isPending) return;
+    const workshopIds = selectedGroups.map((g) => g.id);
+    const linked = selectedGroups.filter((g) => g.usedBy.length > 0);
+    // Caminho A: nenhum mod selecionado possui vinculo -> exclusao direta sem modal de confirmacao.
+    if (linked.length === 0) {
+      deleteBatchMut.mutate({ workshop_ids: workshopIds, force_unlink: false });
+      return;
+    }
+    // Caminho B: pelo menos 1 mod selecionado possui vinculo -> exige confirmacao listando instancias afetadas.
+    setBatchConfirm({
+      workshopIds,
+      linkedItems: linked.map((g) => ({
+        workshopId: g.id,
+        name: g.name || g.id,
+        affectedInstances: g.usedBy.map((instId) => {
+          const inst = instanceById.get(instId);
+          return {
+            id: instId,
+            name: inst?.name ?? instId,
+            status: inst?.runtime.status ?? "",
+          };
+        }),
+      })),
+      unlinkedCount: selectedGroups.length - linked.length,
+    });
+  };
+
+  const closeBatchConfirm = () => {
+    if (deleteBatchMut.isPending) return;
+    setBatchConfirm(null);
+  };
+
+  const confirmBulkDeleteWithUnlink = () => {
+    if (!batchConfirm || deleteBatchMut.isPending) return;
+    const ids = batchConfirm.workshopIds;
+    setBatchConfirm(null);
+    deleteBatchMut.mutate({ workshop_ids: ids, force_unlink: true });
+  };
+
+  const batchConfirmActiveInstances = useMemo(() => {
+    if (!batchConfirm) return [];
+    const map = new Map<string, AffectedInstance>();
+    for (const item of batchConfirm.linkedItems) {
+      for (const inst of item.affectedInstances) {
+        if (inst.status && !isStoppedStatus(inst.status) && !map.has(inst.id)) {
+          map.set(inst.id, inst);
+        }
+      }
+    }
+    return [...map.values()];
+  }, [batchConfirm]);
 
   const runGC = async () => {
     const ok = await confirm({
@@ -451,10 +709,49 @@ export function Depot() {
           )}
         </div>
       )}
+      {canAdmin && (
+        <div className="card depot-bulk-bar" role="region" aria-label="Ações em lote do depósito">
+          <div className="depot-bulk-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={selectableUnlinkedGroups.length === 0 || deleteBatchMut.isPending}
+              onClick={selectAllUnlinked}
+            >
+              Selecionar todos sem vínculo
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={selectedCount === 0 || deleteBatchMut.isPending}
+              onClick={clearSelection}
+            >
+              Limpar seleção
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              disabled={selectedCount === 0 || deleteBatchMut.isPending}
+              onClick={runBulkDelete}
+            >
+              {deleteBatchMut.isPending ? "Excluindo…" : `Excluir selecionados (${selectedCount})`}
+            </button>
+          </div>
+          {selectedCount > 0 && (
+            <span className="small muted">
+              {selectedCount} mod(s) selecionado(s)
+              {selectedGroups.some((g) => g.usedBy.length > 0)
+                ? " · contém mod(s) vinculado(s) (exigirá confirmação)"
+                : " · sem vínculos (exclusão direta)"}
+            </span>
+          )}
+        </div>
+      )}
       <div className="card table-card">
         <table className="table">
           <thead>
             <tr>
+              {canAdmin && <th aria-label="Selecionar" className="select-col" />}
               <th>Mod</th>
               <th>Origem</th>
               <th>Situação</th>
@@ -472,7 +769,7 @@ export function Depot() {
               const isUpdatingThis = updateOneMut.isPending && updateOneMut.variables === g.id;
               const isRepairingThis = repairMut.isPending && repairMut.variables === g.id;
               const isDeletingThis = deleteMut.isPending && deleteMut.variables === g.id;
-              const usedBy = [...new Set(g.versions.flatMap((v) => v.used_by ?? []))];
+              const usedBy = g.usedBy;
               const unlinked = usedBy.length === 0;
               const steamUnavailable = g.remoteStatus === "removed" || g.remoteStatus === "private";
               const wsUrl = workshopItemUrl(g.id, g.source);
@@ -488,6 +785,19 @@ export function Depot() {
               const jobDisplay = activeJob ? `job ${activeJob.id}` : queued?.label;
               return (
                 <tr key={g.id}>
+                  {canAdmin && (
+                    <td className="select-col">
+                      <input
+                        type="checkbox"
+                        className="validate-checkbox"
+                        aria-label={`Selecionar ${g.name || g.id}`}
+                        checked={selectedIds.has(g.id)}
+                        disabled={Boolean(activeJob) || deleteBatchMut.isPending || isDeletingThis}
+                        title={activeJob ? "Mod com job ativo na fila SteamCMD" : "Selecionar mod para exclusão em lote"}
+                        onChange={() => toggleSelectMod(g.id)}
+                      />
+                    </td>
+                  )}
                   <td>
                     {wsUrl ? (
                       <strong>
@@ -574,7 +884,7 @@ export function Depot() {
             })}
             {q.isSuccess && groups.length === 0 && (
               <tr>
-                <td colSpan={canAdmin ? 7 : 6} className="muted">
+                <td colSpan={canAdmin ? 8 : 6} className="muted">
                   Depósito vazio. Adicione mods pela aba Mods de uma instância.
                 </td>
               </tr>
@@ -582,6 +892,69 @@ export function Depot() {
           </tbody>
         </table>
       </div>
+      {batchConfirm && (
+        <div className="menu-backdrop" onMouseDown={(e) => e.target === e.currentTarget && closeBatchConfirm()}>
+          <div
+            className="dialog wide"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirmar exclusão em lote de mods vinculados"
+            onKeyDown={(e) => e.key === "Escape" && closeBatchConfirm()}
+          >
+            <h2>Confirmar exclusão em lote de mods vinculados</h2>
+            <p className="muted small">
+              Os mods abaixo possuem vínculo ou junction NTFS em uma ou mais instâncias. Ao confirmar, os vínculos em{" "}
+              <code className="mono">instance_mods</code> e as junctions físicas (<code className="mono">server\@&lt;Mod&gt;</code>) serão removidos nas
+              instâncias paradas, junto com os arquivos do depósito. Nenhuma missão (<code className="mono">mpmissions/</code>) será alterada e processos{" "}
+              <code className="mono">DayZServer_x64.exe</code> em execução nunca são interrompidos.
+            </p>
+            {batchConfirmActiveInstances.length > 0 ? (
+              <p className="dialog-error" role="alert">
+                Atenção: instância(s) em execução detectada(s) —{" "}
+                {batchConfirmActiveInstances.map((i) => `${i.name || i.id} (${i.status})`).join(", ")}. Mods vinculados a instâncias ativas serão
+                bloqueados pelo daemon até que a instância seja parada.
+              </p>
+            ) : (
+              <p className="small muted">
+                Caso alguma instância afetada esteja em execução no momento da exclusão, o mod correspondente será bloqueado sem interromper o servidor.
+              </p>
+            )}
+            <ul className="bulk-confirm-list">
+              {batchConfirm.linkedItems.map((item) => (
+                <li key={item.workshopId}>
+                  <div>
+                    <strong>{item.name}</strong> <span className="mono small muted">@{item.workshopId}</span>
+                  </div>
+                  <div className="bulk-confirm-instances">
+                    {item.affectedInstances.map((inst) => (
+                      <span
+                        key={inst.id}
+                        className={inst.status && !isStoppedStatus(inst.status) ? "badge bad" : "badge idle"}
+                      >
+                        {inst.name !== inst.id ? `${inst.name} (${inst.id})` : inst.id}
+                        {inst.status ? ` · ${inst.status}` : ""}
+                      </span>
+                    ))}
+                  </div>
+                </li>
+              ))}
+            </ul>
+            {batchConfirm.unlinkedCount > 0 && (
+              <p className="small muted">
+                Além dos mods acima, {batchConfirm.unlinkedCount} mod(s) sem vínculo selecionado(s) também serão excluído(s).
+              </p>
+            )}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={closeBatchConfirm} disabled={deleteBatchMut.isPending}>
+                Cancelar
+              </button>
+              <button type="button" className="btn danger" onClick={confirmBulkDeleteWithUnlink} disabled={deleteBatchMut.isPending}>
+                Confirmar exclusão
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {localModalOpen && (
         <div className="menu-backdrop" onMouseDown={(e) => e.target === e.currentTarget && closeLocalModal()}>
           <form

@@ -1211,6 +1211,63 @@ export function deleteDepotMod(workshopId: string): Promise<ModDeleteResult> {
   return api<ModDeleteResult>(`/v1/mods/${encodeURIComponent(workshopId)}`, { method: "DELETE" });
 }
 
+export type ModDeleteBatchItemStatus =
+  | "deleted"
+  | "requires_confirmation"
+  | "instance_running"
+  | "job_active"
+  | "not_found"
+  | "error";
+
+export interface AffectedInstance {
+  id: string;
+  name: string;
+  status: string;
+}
+
+export interface ModDeleteBatchItem {
+  workshop_id: string;
+  name?: string;
+  source?: string;
+  status: ModDeleteBatchItemStatus;
+  versions_removed?: number;
+  freed_bytes?: number;
+  unlinked_instances?: string[];
+  junctions_removed?: number;
+  affected_instances?: AffectedInstance[];
+  active_instances?: AffectedInstance[];
+  job_id?: string;
+  error?: string;
+}
+
+export interface ModDeleteBatchSummary {
+  requested: number;
+  deleted: number;
+  requires_confirmation: number;
+  blocked: number;
+  not_found: number;
+  errors: number;
+  versions_removed: number;
+  freed_bytes: number;
+  unlinked_links: number;
+  junctions_removed: number;
+}
+
+export interface ModDeleteBatchResult {
+  force_unlink: boolean;
+  items: ModDeleteBatchItem[];
+  summary: ModDeleteBatchSummary;
+}
+
+export interface ModDeleteBatchRequest {
+  workshop_ids: string[];
+  force_unlink: boolean;
+}
+
+export function deleteDepotModsBatch(req: ModDeleteBatchRequest): Promise<ModDeleteBatchResult> {
+  return api<ModDeleteBatchResult>("/v1/mods/delete-batch", { method: "POST", body: req });
+}
+
 export interface LocalModImportRequest {
   slug: string;
   path: string;

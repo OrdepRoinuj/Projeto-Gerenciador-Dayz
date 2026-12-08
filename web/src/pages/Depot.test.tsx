@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "../auth";
 import { DialogsProvider } from "../components/Dialogs";
 import { Depot } from "./Depot";
-import type { DepotVersion, Job, RoleName } from "../api";
+import type { DepotVersion, Instance, Job, ModDeleteBatchRequest, RoleName } from "../api";
 
 function jsonResp(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
@@ -58,13 +58,16 @@ function makeVersions(): DepotVersion[] {
 
 interface RenderOpts {
   globalRole?: RoleName;
+  instanceRoles?: Record<string, RoleName>;
   versions?: DepotVersion[] | (() => DepotVersion[]);
+  instances?: Partial<Instance>[] | (() => Partial<Instance>[]);
   jobs?: Job[] | (() => Job[]);
   onCheck?: () => Promise<Response>;
   onUpdateOne?: (id: string) => Promise<Response>;
   onUpdatePending?: () => Promise<Response>;
   onRepair?: (id: string) => Promise<Response>;
   onDelete?: (id: string) => Promise<Response>;
+  onDeleteBatch?: (body: ModDeleteBatchRequest) => Promise<Response>;
   onImportLocal?: (body: { slug: string; path: string; name?: string }) => Promise<Response>;
 }
 
@@ -80,11 +83,15 @@ function renderDepot(opts: RenderOpts = {}) {
         has_totp: true,
         global_role: globalRole,
         max_role: globalRole,
-        instance_roles: {},
+        instance_roles: opts.instanceRoles ?? {},
       });
     }
     if (url.endsWith("/v1/depot") && (!init?.method || init.method === "GET")) {
       const list = typeof opts.versions === "function" ? opts.versions() : (opts.versions ?? makeVersions());
+      return jsonResp(list);
+    }
+    if (url.endsWith("/v1/instances") && (!init?.method || init.method === "GET")) {
+      const list = typeof opts.instances === "function" ? opts.instances() : (opts.instances ?? []);
       return jsonResp(list);
     }
     if (url.includes("/v1/jobs") && (!init?.method || init.method === "GET")) {
@@ -112,6 +119,27 @@ function renderDepot(opts: RenderOpts = {}) {
             deduplicated: [],
             skipped: {},
           }, 202);
+    }
+    if (url.endsWith("/v1/mods/delete-batch") && init?.method === "POST") {
+      const parsed = init.body ? (JSON.parse(String(init.body)) as ModDeleteBatchRequest) : { workshop_ids: [], force_unlink: false };
+      return opts.onDeleteBatch
+        ? opts.onDeleteBatch(parsed)
+        : jsonResp({
+            force_unlink: parsed.force_unlink,
+            items: parsed.workshop_ids.map((id) => ({ workshop_id: id, status: "deleted", versions_removed: 1, freed_bytes: 1024 * 1024 })),
+            summary: {
+              requested: parsed.workshop_ids.length,
+              deleted: parsed.workshop_ids.length,
+              requires_confirmation: 0,
+              blocked: 0,
+              not_found: 0,
+              errors: 0,
+              versions_removed: parsed.workshop_ids.length,
+              freed_bytes: parsed.workshop_ids.length * 1024 * 1024,
+              unlinked_links: 0,
+              junctions_removed: 0,
+            },
+          });
     }
     const repOne = url.match(/\/v1\/mods\/([^/]+)\/repair$/);
     if (repOne && init?.method === "POST") {
@@ -489,6 +517,355 @@ describe("Depot — Atualizar Mod (individual e em lote)", () => {
     // 503 -> network
     await user.click(delBtn);
     await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Excluir mod" }));
+    const e503 = await screen.findByRole("alert");
+    expect(e503.getAttribute("data-error-kind")).toBe("network");
+    expect(e503.textContent).toMatch(/Serviço indisponível/);
+  });
+
+  it("exclui em lote mods sem vinculo diretamente sem modal de confirmacao", async () => {
+    const user = userEvent.setup();
+    let currentVersions: DepotVersion[] = [
+      ...makeVersions(),
+      {
+        workshop_id: "2000001",
+        name: "Unused Steam Mod",
+        source: "steam",
+        version: "1760000000",
+        path: "C:\\ToxicLoopZ\\depot\\mods\\2000001\\1760000000",
+        size_bytes: 5 * 1024 * 1024,
+        used_by: [],
+        collect: false,
+        remote_status: "ok",
+        update_available: false,
+      },
+    ];
+    const batchCalls: ModDeleteBatchRequest[] = [];
+
+    renderDepot({
+      globalRole: "admin",
+      versions: () => currentVersions,
+      onDeleteBatch: async (body) => {
+        batchCalls.push(body);
+        currentVersions = currentVersions.filter((v) => !body.workshop_ids.includes(v.workshop_id));
+        return jsonResp({
+          force_unlink: body.force_unlink,
+          items: body.workshop_ids.map((id) => ({
+            workshop_id: id,
+            status: "deleted",
+            versions_removed: 1,
+            freed_bytes: 3 * 1024 * 1024,
+          })),
+          summary: {
+            requested: body.workshop_ids.length,
+            deleted: body.workshop_ids.length,
+            requires_confirmation: 0,
+            blocked: 0,
+            not_found: 0,
+            errors: 0,
+            versions_removed: body.workshop_ids.length,
+            freed_bytes: body.workshop_ids.length * 3 * 1024 * 1024,
+            unlinked_links: 0,
+            junctions_removed: 0,
+          },
+        });
+      },
+    });
+
+    expect(await screen.findByText("Unused Steam Mod")).toBeTruthy();
+
+    // Atalho "Selecionar todos sem vinculo" marca apenas os 2 mods sem vinculo.
+    await user.click(screen.getByRole("button", { name: "Selecionar todos sem vínculo" }));
+    expect(screen.getByRole("button", { name: "Excluir selecionados (2)" })).toBeTruthy();
+
+    // Limpar selecao zera a contagem.
+    await user.click(screen.getByRole("button", { name: "Limpar seleção" }));
+    expect((screen.getByRole("button", { name: "Excluir selecionados (0)" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Seleciona novamente os sem vinculo e dispara exclusao direta (sem modal).
+    await user.click(screen.getByRole("button", { name: "Selecionar todos sem vínculo" }));
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (2)" }));
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0].force_unlink).toBe(false);
+    expect(batchCalls[0].workshop_ids).toEqual(expect.arrayContaining(["local_custom", "2000001"]));
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/2 mod\(s\) excluído\(s\)/);
+    expect(screen.queryByText("Unused Steam Mod")).toBeNull();
+    expect(screen.queryByText("Custom Local")).toBeNull();
+    expect((screen.getByRole("button", { name: "Excluir selecionados (0)" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("abre confirmacao listando instancias afetadas quando ha mod vinculado e envia force_unlink=true ao confirmar", async () => {
+    const user = userEvent.setup();
+    let currentVersions = makeVersions();
+    const batchCalls: ModDeleteBatchRequest[] = [];
+
+    renderDepot({
+      globalRole: "admin",
+      versions: () => currentVersions,
+      instances: [
+        {
+          id: "chernarus_1",
+          name: "Chernarus Principal",
+          runtime: {
+            status: "stopped",
+            desired_state: "stopped",
+            restart_paused: false,
+            crash_count: 0,
+            config_pending_restart: false,
+            last_boot_failure: null,
+            pid: null,
+            pid_started_at: null,
+            last_ready_ms: null,
+            server_branch: "stable",
+            server_build_id: null,
+            live: null,
+            next_restart_at: null,
+          },
+        },
+      ],
+      onDeleteBatch: async (body) => {
+        batchCalls.push(body);
+        currentVersions = currentVersions.filter((v) => !body.workshop_ids.includes(v.workshop_id));
+        return jsonResp({
+          force_unlink: body.force_unlink,
+          items: [
+            {
+              workshop_id: "1559212036",
+              name: "CF",
+              status: "deleted",
+              versions_removed: 1,
+              freed_bytes: 12 * 1024 * 1024,
+              unlinked_instances: ["chernarus_1"],
+              junctions_removed: 1,
+            },
+            {
+              workshop_id: "local_custom",
+              name: "Custom Local",
+              status: "deleted",
+              versions_removed: 1,
+              freed_bytes: 2 * 1024 * 1024,
+            },
+          ],
+          summary: {
+            requested: 2,
+            deleted: 2,
+            requires_confirmation: 0,
+            blocked: 0,
+            not_found: 0,
+            errors: 0,
+            versions_removed: 2,
+            freed_bytes: 14 * 1024 * 1024,
+            unlinked_links: 1,
+            junctions_removed: 1,
+          },
+        });
+      },
+    });
+
+    expect(await screen.findByText("CF")).toBeTruthy();
+
+    await user.click(screen.getByRole("checkbox", { name: "Selecionar CF" }));
+    await user.click(screen.getByRole("checkbox", { name: "Selecionar Custom Local" }));
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (2)" }));
+
+    // Deve abrir dialogo listando o mod vinculado e o nome da instancia afetada antes de chamar API.
+    const dlg = await screen.findByRole("dialog", { name: "Confirmar exclusão em lote de mods vinculados" });
+    expect(dlg.textContent).toContain("CF");
+    expect(dlg.textContent).toContain("Chernarus Principal");
+    expect(dlg.textContent).toContain("chernarus_1");
+    expect(dlg.textContent).toMatch(/junctions físicas/i);
+    expect(batchCalls).toHaveLength(0);
+
+    // Cancelar nao chama API.
+    await user.click(within(dlg).getByRole("button", { name: "Cancelar" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(batchCalls).toHaveLength(0);
+
+    // Confirmar chama POST /v1/mods/delete-batch com force_unlink=true.
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (2)" }));
+    const dlg2 = await screen.findByRole("dialog", { name: "Confirmar exclusão em lote de mods vinculados" });
+    await user.click(within(dlg2).getByRole("button", { name: "Confirmar exclusão" }));
+
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0].force_unlink).toBe(true);
+    expect(batchCalls[0].workshop_ids).toEqual(expect.arrayContaining(["1559212036", "local_custom"]));
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/2 mod\(s\) excluído\(s\)/);
+    expect(status.textContent).toMatch(/1 vínculo\(s\) removido\(s\)/);
+    expect(status.textContent).toMatch(/1 junction\(s\) removida\(s\)/);
+  });
+
+  it("trata resultado parcial com mod bloqueado (instance_running) e erro 409 de instancia rodando", async () => {
+    const user = userEvent.setup();
+    let currentVersions = makeVersions();
+    let call = 0;
+
+    renderDepot({
+      globalRole: "admin",
+      versions: () => currentVersions,
+      instances: [
+        {
+          id: "chernarus_1",
+          name: "Chernarus Live",
+          runtime: {
+            status: "running",
+            desired_state: "running",
+            restart_paused: false,
+            crash_count: 0,
+            config_pending_restart: false,
+            last_boot_failure: null,
+            pid: 4321,
+            pid_started_at: 1,
+            last_ready_ms: 1000,
+            server_branch: "stable",
+            server_build_id: null,
+            live: null,
+            next_restart_at: null,
+          },
+        },
+      ],
+      onDeleteBatch: async () => {
+        call += 1;
+        if (call === 1) {
+          currentVersions = currentVersions.filter((v) => v.workshop_id !== "local_custom");
+          return jsonResp({
+            force_unlink: true,
+            items: [
+              {
+                workshop_id: "local_custom",
+                name: "Custom Local",
+                status: "deleted",
+                versions_removed: 1,
+                freed_bytes: 2 * 1024 * 1024,
+              },
+              {
+                workshop_id: "1559212036",
+                name: "CF",
+                status: "instance_running",
+                active_instances: [{ id: "chernarus_1", name: "Chernarus Live", status: "running" }],
+                error: "mod 1559212036 bloqueado: instancia ativa chernarus_1",
+              },
+            ],
+            summary: {
+              requested: 2,
+              deleted: 1,
+              requires_confirmation: 0,
+              blocked: 1,
+              not_found: 0,
+              errors: 0,
+              versions_removed: 1,
+              freed_bytes: 2 * 1024 * 1024,
+              unlinked_links: 0,
+              junctions_removed: 0,
+            },
+          });
+        }
+        return jsonResp(
+          {
+            error: "mod 1559212036 bloqueado: instancia(s) ativa(s): chernarus_1 (running)",
+            exit_code: 4,
+            force_unlink: true,
+            items: [
+              {
+                workshop_id: "1559212036",
+                name: "CF",
+                status: "instance_running",
+                active_instances: [{ id: "chernarus_1", name: "Chernarus Live", status: "running" }],
+                error: "mod 1559212036 bloqueado: instancia(s) ativa(s): chernarus_1 (running)",
+              },
+            ],
+            summary: {
+              requested: 1,
+              deleted: 0,
+              requires_confirmation: 0,
+              blocked: 1,
+              not_found: 0,
+              errors: 0,
+              versions_removed: 0,
+              freed_bytes: 0,
+              unlinked_links: 0,
+              junctions_removed: 0,
+            },
+          },
+          409,
+        );
+      },
+    });
+
+    expect(await screen.findByText("CF")).toBeTruthy();
+
+    // 1. Lote misto: 1 excluido + 1 bloqueado por instancia rodando (200 parcial).
+    await user.click(screen.getByRole("checkbox", { name: "Selecionar CF" }));
+    await user.click(screen.getByRole("checkbox", { name: "Selecionar Custom Local" }));
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (2)" }));
+
+    const dlg = await screen.findByRole("dialog", { name: "Confirmar exclusão em lote de mods vinculados" });
+    expect(dlg.textContent).toMatch(/instância\(s\) em execução detectada\(s\)/i);
+    expect(dlg.textContent).toContain("Chernarus Live");
+    await user.click(within(dlg).getByRole("button", { name: "Confirmar exclusão" }));
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toMatch(/1 mod\(s\) excluído\(s\)/);
+    const conflictAlert = await screen.findByRole("alert");
+    expect(conflictAlert.getAttribute("data-error-kind")).toBe("conflict");
+    expect(conflictAlert.textContent).toMatch(/Conflito/);
+    expect(conflictAlert.textContent).toContain("Chernarus Live");
+
+    // Apenas o mod removido saiu da selecao; CF segue selecionado para nova tentativa (1).
+    expect(screen.getByRole("button", { name: "Excluir selecionados (1)" })).toBeTruthy();
+
+    // 2. Nova tentativa so com CF -> 409 Conflict do backend.
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (1)" }));
+    const dlg409 = await screen.findByRole("dialog", { name: "Confirmar exclusão em lote de mods vinculados" });
+    await user.click(within(dlg409).getByRole("button", { name: "Confirmar exclusão" }));
+
+    const alert409 = await screen.findByRole("alert");
+    expect(alert409.getAttribute("data-error-kind")).toBe("conflict");
+    expect(alert409.textContent).toMatch(/Conflito/);
+    expect(alert409.textContent).toContain("Chernarus Live");
+  });
+
+  it("oculta selecao em lote para Viewer/Moderator/Admin de instancia e trata 403 e 503 (ADR-08)", async () => {
+    const user = userEvent.setup();
+
+    for (const opts of [
+      { globalRole: "viewer" as RoleName },
+      { globalRole: "moderator" as RoleName },
+      { globalRole: "none" as RoleName, instanceRoles: { chernarus_1: "admin" as RoleName } },
+    ]) {
+      renderDepot(opts);
+      expect(await screen.findByText("CF")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Selecionar todos sem vínculo" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Excluir selecionados/ })).toBeNull();
+      expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+      cleanup();
+    }
+
+    let attempt = 0;
+    renderDepot({
+      globalRole: "admin",
+      onDeleteBatch: async () => {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "permissao insuficiente" }, 403);
+        return jsonResp({ error: "daemon indisponivel" }, 503);
+      },
+    });
+
+    expect(await screen.findByText("Custom Local")).toBeTruthy();
+    await user.click(screen.getByRole("checkbox", { name: "Selecionar Custom Local" }));
+
+    // 403 -> Acesso restrito
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (1)" }));
+    const e403 = await screen.findByRole("alert");
+    expect(e403.getAttribute("data-error-kind")).toBe("auth");
+    expect(e403.textContent).toMatch(/Acesso restrito/);
+
+    // 503 -> Servico indisponivel
+    await user.click(screen.getByRole("button", { name: "Excluir selecionados (1)" }));
     const e503 = await screen.findByRole("alert");
     expect(e503.getAttribute("data-error-kind")).toBe("network");
     expect(e503.textContent).toMatch(/Serviço indisponível/);
