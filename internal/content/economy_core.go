@@ -3,6 +3,7 @@ package content
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
@@ -55,15 +56,29 @@ type EconomyCoreChainSummary struct {
 	Overrides      []TypeOverride  `json:"overrides"`
 }
 
+// EconomyCoreModCandidate representa um mod ativo com arquivos *types*.xml disponiveis para
+// inclusao/consolidacao em um unico arquivo XML na Central Economy.
+type EconomyCoreModCandidate struct {
+	ModID          string   `json:"mod_id"`
+	ModName        string   `json:"mod_name"`
+	SourceFiles    []string `json:"source_files"`
+	TotalItems     int      `json:"total_items"`
+	MissingItems   int      `json:"missing_items"`
+	TargetFolder   string   `json:"target_folder"`
+	SuggestedFile  string   `json:"suggested_file"`
+	RegisteredPath string   `json:"registered_path,omitempty"`
+}
+
 // EconomyCoreView e a visao efetiva (disco + rascunho) de cfgeconomycore.xml.
 type EconomyCoreView struct {
-	DraftRev    int64                   `json:"draft_rev"`
-	Exists      bool                    `json:"exists"`
-	InDraft     bool                    `json:"in_draft"`
-	RootClasses []RootClassEntry        `json:"rootclasses"`
-	CEFolders   []EconomyCoreFolder     `json:"ce_folders"`
-	Chain       EconomyCoreChainSummary `json:"chain"`
-	Warnings    []string                `json:"warnings"`
+	DraftRev      int64                     `json:"draft_rev"`
+	Exists        bool                      `json:"exists"`
+	InDraft       bool                      `json:"in_draft"`
+	RootClasses   []RootClassEntry          `json:"rootclasses"`
+	CEFolders     []EconomyCoreFolder       `json:"ce_folders"`
+	Chain         EconomyCoreChainSummary   `json:"chain"`
+	ModCandidates []EconomyCoreModCandidate `json:"mod_candidates,omitempty"`
+	Warnings      []string                  `json:"warnings"`
 }
 
 // EconomyCoreCERequest adiciona ou remove um <file> em <ce folder="..."> no rascunho.
@@ -107,6 +122,44 @@ type SplitTypesResult struct {
 	TargetPath string   `json:"target_path"`
 	Mode       string   `json:"mode"`
 	Count      int      `json:"count"`
+}
+
+// ImportModTypesRequest consolida os <type> de um mod ativo em um unico arquivo XML no rascunho
+// e garante seu registro em cfgeconomycore.xml.
+type ImportModTypesRequest struct {
+	ModID        string `json:"mod_id"`
+	TargetFolder string `json:"target_folder"`
+	TargetFile   string `json:"target_file"`
+	DraftRev     int64  `json:"draft_rev"`
+}
+
+// ImportModTypesResult descreve o resultado atomico da consolidacao de types de um mod no rascunho.
+type ImportModTypesResult struct {
+	DraftRev     int64    `json:"draft_rev"`
+	Files        []string `json:"files"`
+	TargetPath   string   `json:"target_path"`
+	AddedCount   int      `json:"added_count"`
+	SkippedCount int      `json:"skipped_count"`
+	Merged       bool     `json:"merged"`
+}
+
+var protectedModImportFiles = map[string]bool{
+	baseTypes:            true,
+	economyCore:          true,
+	limitsFile:           true,
+	limitsUserFile:       true,
+	eventsFile:           true,
+	globalsFile:          true,
+	economyFile:          true,
+	messagesFile:         true,
+	spawnableFile:        true,
+	randomPresetsFile:    true,
+	eventSpawnsFile:      true,
+	eventGroupsFile:      true,
+	weatherFile:          true,
+	playerSpawnsFile:     true,
+	"cfgenvironment.xml": true,
+	"cfggameplay.json":   true,
 }
 
 func validateCEType(raw string) (string, error) {
@@ -245,7 +298,74 @@ func (s *Service) EconomyCore(ctx context.Context, id string) (EconomyCoreView, 
 		out.CEFolders = append(out.CEFolders, entry)
 	}
 
+	out.ModCandidates = s.economyCoreModCandidates(ctx, fs, chain)
 	return out, nil
+}
+
+func (s *Service) economyCoreModCandidates(ctx context.Context, fs *fileSet, chain CEChain) []EconomyCoreModCandidate {
+	mfs, err := s.modTypesFiles(ctx, fs.inst)
+	if err != nil || len(mfs) == 0 {
+		return nil
+	}
+	inMission := map[string]bool{}
+	for _, rt := range chain.Types {
+		inMission[strings.ToLower(rt.Name)] = true
+	}
+	baseNames, ceTargets := fs.registeredCETypeTargets()
+	usedPaths := fs.usedCEPaths("custom")
+
+	groups := groupModTypesFiles(mfs)
+	out := make([]EconomyCoreModCandidate, 0, len(groups))
+	for _, mg := range groups {
+		seenAll := map[string]bool{}
+		missing := 0
+		srcFiles := make([]string, 0, len(mg.Files))
+		for _, mf := range mg.Files {
+			srcFiles = append(srcFiles, mf.Rel)
+			for _, t := range mf.Doc.Root.ChildrenNamed("type") {
+				n, _ := t.Attr("name")
+				if n == "" {
+					continue
+				}
+				ln := strings.ToLower(n)
+				if seenAll[ln] {
+					continue
+				}
+				seenAll[ln] = true
+				if !inMission[ln] {
+					missing++
+				}
+			}
+		}
+		if len(seenAll) == 0 {
+			continue
+		}
+		label := mg.ModName
+		if label == "" {
+			label = "@" + mg.ModID
+		}
+		cand := EconomyCoreModCandidate{
+			ModID:        mg.ModID,
+			ModName:      label,
+			SourceFiles:  srcFiles,
+			TotalItems:   len(seenAll),
+			MissingItems: missing,
+			TargetFolder: "custom",
+		}
+		if reg := findRegisteredModGroupTarget(fs, mg, baseNames, ceTargets); reg != nil {
+			cand.RegisteredPath = reg.path
+			dir, base := path.Dir(reg.path), path.Base(reg.path)
+			if dir == "." {
+				dir = ""
+			}
+			cand.TargetFolder = dir
+			cand.SuggestedFile = base
+		} else {
+			cand.SuggestedFile = resolveModFileName("custom", mg.ModName, mg.ModID, usedPaths)
+		}
+		out = append(out, cand)
+	}
+	return out
 }
 
 // SaveEconomyCoreCE adiciona ou remove um <file name="..." type="..."/> dentro de <ce folder="...">
@@ -692,5 +812,163 @@ func (s *Service) SplitTypes(ctx context.Context, id string, req SplitTypesReque
 		TargetPath: targetKey,
 		Mode:       mode,
 		Count:      len(nodes),
+	}, nil
+}
+
+// ImportModTypes consolida todos os <type> dos arquivos *types*.xml de um mod ativo em um unico
+// arquivo XML no rascunho (com nome editavel e validado), fazendo merge seguro sem duplicar
+// classnames ja presentes e garantindo apenas um registro em cfgeconomycore.xml.
+func (s *Service) ImportModTypes(ctx context.Context, id string, req ImportModTypesRequest, by string) (ImportModTypesResult, error) {
+	leave, err := s.enterMutation(id)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+	defer leave()
+
+	modID := strings.TrimSpace(req.ModID)
+	if modID == "" {
+		return ImportModTypesResult{}, cli.Codef(cli.ExitUsage, "mod_id obrigatorio")
+	}
+	folder, name, targetKey, err := validateCEPath(req.TargetFolder, req.TargetFile)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+	if protectedModImportFiles[strings.ToLower(targetKey)] {
+		return ImportModTypesResult{}, cli.Codef(cli.ExitConflict, "arquivo protegido %s nao pode ser sobrescrito por importacao de mod", targetKey)
+	}
+
+	inst, err := s.instance(ctx, id)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+	fs, err := s.newFileSet(ctx, inst)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+
+	allMFs, err := s.modTypesFiles(ctx, inst)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+	var modFiles []modTypesFile
+	for _, mf := range allMFs {
+		if mf.ModID == modID {
+			modFiles = append(modFiles, mf)
+		}
+	}
+	if len(modFiles) == 0 {
+		return ImportModTypesResult{}, cli.Codef(cli.ExitUsage, "mod %q nao possui arquivos de tipos ativos nesta instancia", modID)
+	}
+
+	// Confere se o destino ja esta registrado em cfgeconomycore.xml com outro tipo.
+	alreadyRegistered := false
+	for _, r := range fs.registered() {
+		if fs.key(r.Path) != targetKey {
+			continue
+		}
+		ft := lower(strings.TrimSpace(fileType(r.Node)))
+		if ft != "types" {
+			return ImportModTypesResult{}, cli.Codef(cli.ExitConflict, "arquivo %s ja esta registrado como tipo %q em %s", targetKey, ft, economyCore)
+		}
+		alreadyRegistered = true
+	}
+
+	// Coleta classnames ja presentes na cadeia CE e no proprio arquivo de destino (se existir).
+	chain := fs.resolveCE()
+	existingNames := map[string]bool{}
+	for _, rt := range chain.Types {
+		existingNames[strings.ToLower(rt.Name)] = true
+	}
+
+	var dstDoc *xmlpatch.Doc
+	merged := false
+	if fs.exists(targetKey) {
+		dstDoc = fs.doc(targetKey)
+		if dstDoc == nil || dstDoc.Root == nil || dstDoc.Root.Name != "types" {
+			return ImportModTypesResult{}, cli.Codef(cli.ExitConflict, "arquivo de destino %s ja existe e nao e um XML <types> valido", targetKey)
+		}
+		for _, t := range dstDoc.Root.ChildrenNamed("type") {
+			if n, _ := t.Attr("name"); n != "" {
+				existingNames[strings.ToLower(strings.TrimSpace(n))] = true
+			}
+		}
+		merged = true
+	}
+
+	var toAdd []string
+	seenInMod := map[string]bool{}
+	skipped := 0
+	for _, mf := range modFiles {
+		for _, t := range mf.Doc.Root.ChildrenNamed("type") {
+			n, _ := t.Attr("name")
+			if n == "" {
+				continue
+			}
+			ln := strings.ToLower(strings.TrimSpace(n))
+			if seenInMod[ln] {
+				continue
+			}
+			seenInMod[ln] = true
+			if existingNames[ln] {
+				skipped++
+				continue
+			}
+			toAdd = append(toAdd, dedentTypeBlock(mf.Doc, t))
+		}
+	}
+
+	if len(toAdd) == 0 && merged && alreadyRegistered {
+		return ImportModTypesResult{}, cli.Codef(cli.ExitConflict, "todos os %d itens do mod ja constam na economia (%s)", skipped, targetKey)
+	}
+
+	editors := map[string]*xmlpatch.Editor{}
+	created := map[string][]byte{}
+
+	if merged {
+		if len(toAdd) > 0 {
+			dstEd := dstDoc.Edit()
+			// Unica chamada AppendChild evita xmlpatch.ErrOverlap mesmo em <types/> vazio.
+			dstEd.AppendChild(dstDoc.Root, strings.Join(toAdd, "\n"))
+			editors[targetKey] = dstEd
+		}
+	} else {
+		created[targetKey] = buildConsolidatedTypesXML(toAdd)
+	}
+
+	if !alreadyRegistered {
+		ecKey := fs.key(economyCore)
+		ecDoc := fs.doc(economyCore)
+		if ecDoc == nil {
+			if fs.bad[ecKey] {
+				return ImportModTypesResult{}, cli.Codef(cli.ExitUsage, "%s esta malformado", economyCore)
+			}
+			body := fmt.Sprintf("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<economycore>\n    <ce folder=\"%s\">\n        <file name=\"%s\" type=\"types\"/>\n    </ce>\n</economycore>\n",
+				xmlpatch.EscapeAttr(folder, '"'), xmlpatch.EscapeAttr(name, '"'))
+			created[ecKey] = []byte(body)
+		} else {
+			if ecDoc.Root == nil {
+				return ImportModTypesResult{}, cli.Codef(cli.ExitUsage, "%s esta malformado", economyCore)
+			}
+			ecEd := ecDoc.Edit()
+			appendCEFile(ecEd, ecDoc.Root, folder, name, "types")
+			editors[ecKey] = ecEd
+		}
+	}
+
+	outputs, err := s.applyPatchBatch(editors, created)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+	rev, files, err := s.saveBatch(ctx, id, outputs, req.DraftRev, by)
+	if err != nil {
+		return ImportModTypesResult{}, err
+	}
+	return ImportModTypesResult{
+		DraftRev:     rev,
+		Files:        files,
+		TargetPath:   targetKey,
+		AddedCount:   len(toAdd),
+		SkippedCount: skipped,
+		Merged:       merged,
 	}, nil
 }

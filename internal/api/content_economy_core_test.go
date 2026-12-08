@@ -129,3 +129,81 @@ func TestContentEconomyCoreRBACAndAudit(t *testing.T) {
 		"content.types_split:success",
 	}, got)
 }
+
+func TestContentEconomyCoreImportModTypesRBACValidationAndAudit(t *testing.T) {
+	h := newRemote(t)
+	ctx := context.Background()
+
+	root := filepath.Join(t.TempDir(), "chernarus_1")
+	mission := filepath.Join(root, "server", "mpmissions", "f")
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "db"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "cfgeconomycore.xml"), []byte("<economycore/>\n"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "types.xml"), []byte("<types>\n    <type name=\"AKM\"><nominal>5</nominal></type>\n</types>\n"), 0o640))
+	_, err := h.st.Write.Exec(`UPDATE instances SET root_path = ? WHERE id = 'chernarus_1'`, root)
+	require.NoError(t, err)
+
+	modDir := filepath.Join(t.TempDir(), "depot", "mods", "1559212036", "1")
+	require.NoError(t, os.MkdirAll(filepath.Join(modDir, "Extras"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(modDir, "Extras", "a_types.xml"), []byte("<types><type name=\"ModItemA\"><nominal>2</nominal></type></types>\n"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(modDir, "Extras", "b_types.xml"), []byte("<types><type name=\"ModItemB\"><nominal>2</nominal></type></types>\n"), 0o640))
+	_, err = h.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('1559212036','Community Framework','steam')`)
+	require.NoError(t, err)
+	_, err = h.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('1559212036','1',?,1,'h',1)`, modDir)
+	require.NoError(t, err)
+	_, err = h.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('chernarus_1','1559212036','mod',1,1,'1')`)
+	require.NoError(t, err)
+
+	uViewer, _, err := h.svc.CreateUser(ctx, "mod_viewer", "senha-viewer-123", false)
+	require.NoError(t, err)
+	require.NoError(t, h.svc.SetRole(ctx, uViewer.ID, "chernarus_1", auth.RoleViewer))
+	viewerTok, _ := h.login("mod_viewer", "senha-viewer-123")
+
+	uAdmin, _, err := h.svc.CreateUser(ctx, "mod_admin", "senha-admin-123", false)
+	require.NoError(t, err)
+	require.NoError(t, h.svc.SetRole(ctx, uAdmin.ID, "chernarus_1", auth.RoleAdmin))
+	adminTok, _ := h.login("mod_admin", "senha-admin-123")
+
+	// 1. Viewer bloqueado com 403
+	resp, body := h.do("POST", "/v1/instances/chernarus_1/content/economy-core/mod-types", viewerTok, content.ImportModTypesRequest{
+		ModID: "1559212036", TargetFolder: "custom", TargetFile: "meu_mod.xml", DraftRev: 0,
+	}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, string(body))
+
+	// 2. Validacao de path traversal (400), reservado Windows (400) e arquivo protegido (409)
+	resp, body = h.do("POST", "/v1/instances/chernarus_1/content/economy-core/mod-types", adminTok, content.ImportModTypesRequest{
+		ModID: "1559212036", TargetFolder: "custom", TargetFile: "../escape.xml", DraftRev: 0,
+	}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, string(body))
+
+	resp, body = h.do("POST", "/v1/instances/chernarus_1/content/economy-core/mod-types", adminTok, content.ImportModTypesRequest{
+		ModID: "1559212036", TargetFolder: "custom", TargetFile: "NUL.xml", DraftRev: 0,
+	}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, string(body))
+
+	resp, body = h.do("POST", "/v1/instances/chernarus_1/content/economy-core/mod-types", adminTok, content.ImportModTypesRequest{
+		ModID: "1559212036", TargetFolder: "db", TargetFile: "types.xml", DraftRev: 0,
+	}, nil)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode, string(body))
+
+	// 3. Admin consolida os 2 XMLs do mod em nome customizado limpo no rascunho (disco intacto)
+	resp, body = h.do("POST", "/v1/instances/chernarus_1/content/economy-core/mod-types", adminTok, content.ImportModTypesRequest{
+		ModID: "1559212036", TargetFolder: "custom", TargetFile: "meu_cf.xml", DraftRev: 0,
+	}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var res content.ImportModTypesResult
+	require.NoError(t, json.Unmarshal(body, &res))
+	assert.Equal(t, "custom/meu_cf.xml", res.TargetPath)
+	assert.Equal(t, 2, res.AddedCount)
+	assert.ElementsMatch(t, []string{"cfgeconomycore.xml", "custom/meu_cf.xml"}, res.Files)
+
+	_, statErr := os.Stat(filepath.Join(mission, "custom", "meu_cf.xml"))
+	assert.True(t, os.IsNotExist(statErr), "disco nao muda antes da publicacao")
+
+	// 4. Auditoria integra (audit.Verify) com content.economy_core_mod_types registrado
+	nVerified, err := audit.Verify(ctx, h.st)
+	require.NoError(t, err)
+	assert.Greater(t, nVerified, 0)
+	var count int
+	require.NoError(t, h.st.Read.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs WHERE instance_id = 'chernarus_1' AND action = 'content.economy_core_mod_types' AND result = 'success'`).Scan(&count))
+	assert.Equal(t, 1, count)
+}

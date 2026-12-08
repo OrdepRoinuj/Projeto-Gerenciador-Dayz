@@ -108,6 +108,7 @@ var policies = map[string]policy{
 	"POST /v1/instances/{id}/content/economy-core/ce":                inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/content/economy-core/rootclasses":       inst(auth.RoleAdmin),
 	"POST /v1/instances/{id}/content/economy-core/split":             inst(auth.RoleAdmin),
+	"POST /v1/instances/{id}/content/economy-core/mod-types":         inst(auth.RoleAdmin),
 	"GET /v1/instances/{id}/content/configs":                         inst(auth.RoleViewer),
 	"GET /v1/instances/{id}/content/configs/file":                    inst(auth.RoleViewer),
 	"PUT /v1/instances/{id}/content/configs/file":                    inst(auth.RoleAdmin),

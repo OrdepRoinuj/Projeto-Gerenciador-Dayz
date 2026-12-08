@@ -35,6 +35,7 @@ type ContentControl interface {
 	SaveEconomyCoreCE(ctx context.Context, id string, req content.EconomyCoreCERequest, by string) (content.EconomyCoreMutationResult, error)
 	SaveRootClass(ctx context.Context, id string, req content.RootClassRequest, by string) (content.EconomyCoreMutationResult, error)
 	SplitTypes(ctx context.Context, id string, req content.SplitTypesRequest, by string) (content.SplitTypesResult, error)
+	ImportModTypes(ctx context.Context, id string, req content.ImportModTypesRequest, by string) (content.ImportModTypesResult, error)
 	ListMissionConfigs(ctx context.Context, id string) (content.MissionConfigsList, error)
 	ReadMissionConfig(ctx context.Context, id, relPath string) (content.MissionConfigFile, error)
 	SaveMissionConfig(ctx context.Context, id string, req content.SaveMissionConfigRequest, by string) (content.SaveMissionConfigResult, error)
@@ -151,6 +152,7 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/ce", s.contentEconomyCoreCE)
 	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/rootclasses", s.contentEconomyCoreRootClass)
 	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/split", s.contentEconomyCoreSplit)
+	mux.HandleFunc("POST /v1/instances/{id}/content/economy-core/mod-types", s.contentEconomyCoreModTypes)
 	mux.HandleFunc("GET /v1/instances/{id}/content/configs", s.contentConfigsList)
 	mux.HandleFunc("GET /v1/instances/{id}/content/configs/file", s.contentConfigRead)
 	mux.HandleFunc("PUT /v1/instances/{id}/content/configs/file", s.contentConfigSave)
@@ -643,6 +645,33 @@ func (s *Server) contentEconomyCoreSplit(w http.ResponseWriter, r *http.Request)
 	s.record(r, id, "content.types_split", err, map[string]any{
 		"source_file": req.SourceFile, "target_path": res.TargetPath, "mode": req.Mode,
 		"count": res.Count, "files": res.Files,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) contentEconomyCoreModTypes(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.ImportModTypesRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.ImportModTypes(s.opCtx(), id, req, actorOf(r))
+	s.record(r, id, "content.economy_core_mod_types", err, map[string]any{
+		"mod_id":        req.ModID,
+		"target_folder": req.TargetFolder,
+		"target_file":   req.TargetFile,
+		"target_path":   res.TargetPath,
+		"added_count":   res.AddedCount,
+		"skipped_count": res.SkippedCount,
+		"merged":        res.Merged,
+		"files":         res.Files,
 	})
 	if err != nil {
 		writeErr(w, err)

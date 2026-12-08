@@ -193,7 +193,7 @@ func TestCatalogAndModItems(t *testing.T) {
 	st, _ := e.s.Status(ctx, "chernarus_1")
 	_, changed, err := e.s.ApplyFixes(ctx, "chernarus_1", []string{mod.Fix.ID}, st.DraftRev, "dono")
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"cfgeconomycore.xml", "custom/1559212036_cf_types.xml"}, changed)
+	assert.ElementsMatch(t, []string{"cfgeconomycore.xml", "custom/community_framework.xml"}, changed)
 	ps, _ = e.s.Validate(ctx, "chernarus_1")
 	assert.Zero(t, rules(ps)[RuleModNoEconomy], "importado e registrado (no rascunho)")
 }
@@ -1180,4 +1180,104 @@ func TestValidatorPendingDeferUndeferAndPublish(t *testing.T) {
 	resSyn, err := e.s.Publish(ctx, "chernarus_1", "pedro", false)
 	require.ErrorIs(t, err, ErrInvalid)
 	assert.Zero(t, resSyn.DeferredErrors)
+}
+
+func TestModSingleConsolidatedFileCleanNamingAndImport(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	writeMission(t, e.mission, map[string]string{"cfglimitsdefinition.xml": limitsXML})
+
+	// Mod 1 com 2 arquivos *types*.xml diferentes + item duplicado com base (AKM) + duplicado entre XMLs do mod
+	mod1Dir := filepath.Join(t.TempDir(), "depot", "mods", "2443122116", "1")
+	writeMission(t, mod1Dir, map[string]string{
+		"Extras/rifles_types.xml": `<types>
+    <type name="AKM"><nominal>1</nominal></type>
+    <type name="SNAFU_M4"><nominal>2</nominal><lifetime>3600</lifetime></type>
+    <type name="SNAFU_Shared"><nominal>1</nominal><lifetime>3600</lifetime></type>
+</types>
+`,
+		"Extras/ammo_types.xml": `<types>
+    <type name="SNAFU_Shared"><nominal>3</nominal><lifetime>3600</lifetime></type>
+    <type name="SNAFU_Ammo556"><nominal>4</nominal><lifetime>3600</lifetime></type>
+</types>
+`,
+	})
+	// Mod 2 cujo nome sanitizado colide com Mod 1 -> deve resolver deterministicamente com sufixo _2
+	mod2Dir := filepath.Join(t.TempDir(), "depot", "mods", "9999999999", "1")
+	writeMission(t, mod2Dir, map[string]string{
+		"types.xml": `<types>
+    <type name="AltWeapon"><nominal>1</nominal><lifetime>3600</lifetime></type>
+</types>
+`,
+	})
+
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('2443122116','SNAFU Weapons','steam'),('9999999999','SNAFU Weapons!','steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('2443122116','1',?,1,'h1',1),('9999999999','1',?,1,'h2',1)`, mod1Dir, mod2Dir)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('chernarus_1','2443122116','mod',1,1,'1'),('chernarus_1','9999999999','mod',2,1,'1')`)
+	require.NoError(t, err)
+
+	// 1. EconomyCore lista candidatos com nome limpo (sem Workshop ID e sem _types) e colisao _2
+	view, err := e.s.EconomyCore(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, view.ModCandidates, 2)
+	assert.Equal(t, "snafu_weapons.xml", view.ModCandidates[0].SuggestedFile)
+	assert.Equal(t, 2, len(view.ModCandidates[0].SourceFiles))
+	assert.Equal(t, 3, view.ModCandidates[0].MissingItems)
+	assert.Equal(t, "snafu_weapons_2.xml", view.ModCandidates[1].SuggestedFile)
+
+	// 2. Validador agrupa por mod (1 achado consolidado por mod) e aplica em lote sem duplicar AKM nem overlap
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Equal(t, 2, rules(ps)[RuleModNoEconomy], "1 achado consolidado por mod, nao por XML")
+
+	st, err := e.s.Status(ctx, "chernarus_1")
+	require.NoError(t, err)
+	rev, changed, err := e.s.ApplyFixGroup(ctx, "chernarus_1", RuleModNoEconomy+":import", st.DraftRev, "dono")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"cfgeconomycore.xml", "custom/snafu_weapons.xml", "custom/snafu_weapons_2.xml"}, changed)
+
+	f1, err := e.s.Read(ctx, "chernarus_1", "custom/snafu_weapons.xml")
+	require.NoError(t, err)
+	assert.Contains(t, string(f1.Content), `name="SNAFU_M4"`)
+	assert.Contains(t, string(f1.Content), `name="SNAFU_Ammo556"`)
+	assert.Equal(t, 1, strings.Count(string(f1.Content), `name="SNAFU_Shared"`), "deduplicado entre XMLs do mod")
+	assert.NotContains(t, string(f1.Content), `name="AKM"`, "nao duplica item ja presente na economia")
+
+	eco, err := e.s.Read(ctx, "chernarus_1", "cfgeconomycore.xml")
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(eco.Content), `name="snafu_weapons.xml"`))
+	assert.Equal(t, 1, strings.Count(string(eco.Content), `name="snafu_weapons_2.xml"`))
+
+	// 3. Rejeita nomes invalidos (400) e arquivos protegidos (409) em ImportModTypes
+	_, err = e.s.ImportModTypes(ctx, "chernarus_1", ImportModTypesRequest{
+		ModID: "2443122116", TargetFolder: "custom", TargetFile: "../escape.xml", DraftRev: rev,
+	}, "dono")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	_, err = e.s.ImportModTypes(ctx, "chernarus_1", ImportModTypesRequest{
+		ModID: "2443122116", TargetFolder: "custom", TargetFile: "CON.xml", DraftRev: rev,
+	}, "dono")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	_, err = e.s.ImportModTypes(ctx, "chernarus_1", ImportModTypesRequest{
+		ModID: "2443122116", TargetFolder: "db", TargetFile: "types.xml", DraftRev: rev,
+	}, "dono")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitConflict, cli.Code(err))
+
+	// 4. Nome editado pelo operador consolida e mescla em arquivo customizado no rascunho
+	_, err = e.s.Discard(ctx, "chernarus_1")
+	require.NoError(t, err)
+	resImp, err := e.s.ImportModTypes(ctx, "chernarus_1", ImportModTypesRequest{
+		ModID: "2443122116", TargetFolder: "custom", TargetFile: "armas_snafu.xml", DraftRev: 0,
+	}, "dono")
+	require.NoError(t, err)
+	assert.Equal(t, "custom/armas_snafu.xml", resImp.TargetPath)
+	assert.Equal(t, 3, resImp.AddedCount)
+	assert.Equal(t, 1, resImp.SkippedCount, "AKM ja existente foi preservado sem duplicar")
+	assert.False(t, resImp.Merged)
 }
