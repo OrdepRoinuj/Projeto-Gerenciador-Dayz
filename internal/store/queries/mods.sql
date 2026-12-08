@@ -126,6 +126,16 @@ JOIN instances i ON i.id = im.instance_id
 WHERE im.workshop_id = ?
 ORDER BY im.instance_id;
 
+-- name: ListAffectedInstancesByMod :many
+SELECT i.id, i.name, i.status, i.root_path
+FROM instance_mods im
+JOIN instances i ON i.id = im.instance_id
+WHERE im.workshop_id = ?
+ORDER BY i.port_slot, i.id;
+
+-- name: DeleteInstanceModsByWorkshopID :execrows
+DELETE FROM instance_mods WHERE workshop_id = ?;
+
 -- name: ListSteamMods :many
 SELECT workshop_id, name, source, local_source_path, remote_updated_at, remote_status, last_checked_at
 FROM mods

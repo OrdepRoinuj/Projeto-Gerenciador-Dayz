@@ -13,6 +13,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 )
 
@@ -185,4 +186,181 @@ func TestDeleteModRulesAndJunctionSafety(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, cli.ExitConflict, cli.Code(err))
 	assert.DirExists(t, vQueued)
+}
+
+func TestDeleteModsBatchValidationAndFlows(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+
+	// 1. Validacao de entrada (vazio, > 100, ID invalido).
+	_, err := e.m.DeleteModsBatch(ctx, nil, false)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	tooMany := make([]string, mods.MaxDeleteBatchIDs+1)
+	for i := range tooMany {
+		tooMany[i] = "1000"
+	}
+	_, err = e.m.DeleteModsBatch(ctx, tooMany, false)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	_, err = e.m.DeleteModsBatch(ctx, []string{"111", "../escape"}, false)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// Prepara instancias: chernarus_1 (stopped) e enoch_1 (running).
+	chernarus, err := e.st.R.GetInstance(ctx, "chernarus_1")
+	require.NoError(t, err)
+	enoch, err := e.st.R.GetInstance(ctx, "enoch_1")
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`UPDATE instances SET status = 'stopped', name = 'Chernarus Stopped' WHERE id = 'chernarus_1'`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`UPDATE instances SET status = 'running', desired_state = 'running', name = 'Enoch Live' WHERE id = 'enoch_1'`)
+	require.NoError(t, err)
+
+	chernarusSrv := filepath.Join(chernarus.RootPath, "server")
+	chernarusMission := filepath.Join(chernarusSrv, "mpmissions", "ord.chernarusplus")
+	enochSrv := filepath.Join(enoch.RootPath, "server")
+	require.NoError(t, os.MkdirAll(chernarusMission, 0o750))
+	require.NoError(t, os.MkdirAll(enochSrv, 0o750))
+	missionMarker := filepath.Join(chernarusMission, "init.c")
+	require.NoError(t, os.WriteFile(missionMarker, []byte("// untouched"), 0o640))
+
+	seedMod := func(id, name string, size int64) string {
+		vDir := depot.VersionDir(e.cfg.DepotDir, id, "1")
+		require.NoError(t, os.MkdirAll(vDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(vDir, "mod.pbo"), []byte(id), 0o640))
+		_, ierr := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES (?, ?, 'steam')`, id, name)
+		require.NoError(t, ierr)
+		_, ierr = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES (?, '1', ?, ?, 'h', 1)`, id, vDir, size)
+		require.NoError(t, ierr)
+		return vDir
+	}
+
+	vFreeA := seedMod("1001", "Free Mod A", 100)
+	vFreeB := seedMod("1002", "Free Mod B", 200)
+	vStoppedLinked := seedMod("1003", "Stopped Mod", 300)
+	vResidualJunc := seedMod("1004", "Residual Mod", 400)
+	vRunningLinked := seedMod("1005", "Running Mod", 500)
+	vQueuedJob := seedMod("1006", "Queued Mod", 600)
+	vKeepOther := seedMod("1007", "Keep Other", 700)
+
+	// Vinculos + junctions fisicas.
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version) VALUES ('chernarus_1', '1003', 'mod', 1, 1, 1, '1')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version) VALUES ('chernarus_1', '1007', 'mod', 2, 1, 1, '1')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, active_version) VALUES ('enoch_1', '1005', 'mod', 1, 1, 1, '1')`)
+	require.NoError(t, err)
+
+	jStopped := filepath.Join(chernarusSrv, "@Stopped_Mod")
+	jResidual := filepath.Join(chernarusSrv, "@Residual_Mod")
+	jOther := filepath.Join(chernarusSrv, "@Keep_Other")
+	jRunning := filepath.Join(enochSrv, "@Running_Mod")
+	require.NoError(t, depot.CreateJunction(jStopped, vStoppedLinked))
+	require.NoError(t, depot.CreateJunction(jResidual, vResidualJunc))
+	require.NoError(t, depot.CreateJunction(jOther, vKeepOther))
+	require.NoError(t, depot.CreateJunction(jRunning, vRunningLinked))
+	t.Cleanup(func() {
+		_ = depot.RemoveJunction(jStopped)
+		_ = depot.RemoveJunction(jResidual)
+		_ = depot.RemoveJunction(jOther)
+		_ = depot.RemoveJunction(jRunning)
+	})
+
+	// Job ativo para 1006 (queued).
+	_, err = e.st.Write.Exec(`INSERT INTO jobs (id, queue, job_type, status, payload_json, requested_by, created_at) VALUES ('job-active-1006', 'steamcmd', 'download_mod', 'running', '{"workshop_id":"1006"}', 'admin', 1)`)
+	require.NoError(t, err)
+
+	// 2. Lote so sem vinculo com deduplicacao preservando ordem.
+	resFree, err := e.m.DeleteModsBatch(ctx, []string{" 1001 ", "1002", "1001"}, false)
+	require.NoError(t, err)
+	assert.False(t, resFree.ForceUnlink)
+	assert.Equal(t, 2, resFree.Summary.Requested)
+	assert.Equal(t, 2, resFree.Summary.Deleted)
+	assert.Equal(t, int64(300), resFree.Summary.FreedBytes)
+	require.Len(t, resFree.Items, 2)
+	assert.Equal(t, "1001", resFree.Items[0].WorkshopID)
+	assert.Equal(t, mods.DeleteStatusDeleted, resFree.Items[0].Status)
+	assert.Equal(t, "1002", resFree.Items[1].WorkshopID)
+	assert.Equal(t, mods.DeleteStatusDeleted, resFree.Items[1].Status)
+	assert.NoDirExists(t, vFreeA)
+	assert.NoDirExists(t, vFreeB)
+
+	// 3. Lote misto com force_unlink=false: livre exclui, vinculados/junction pedem confirmacao, job ativo rejeita, inexistente not_found.
+	vFreeC := seedMod("1008", "Free Mod C", 150)
+	resMixed, err := e.m.DeleteModsBatch(ctx, []string{"1008", "1003", "1004", "1006", "999999"}, false)
+	require.NoError(t, err)
+	assert.Equal(t, 5, resMixed.Summary.Requested)
+	assert.Equal(t, 1, resMixed.Summary.Deleted)
+	assert.Equal(t, 2, resMixed.Summary.RequiresConfirmation)
+	assert.Equal(t, 1, resMixed.Summary.Blocked)
+	assert.Equal(t, 1, resMixed.Summary.NotFound)
+
+	assert.Equal(t, mods.DeleteStatusDeleted, resMixed.Items[0].Status)
+	assert.NoDirExists(t, vFreeC)
+
+	assert.Equal(t, mods.DeleteStatusRequiresConfirmation, resMixed.Items[1].Status)
+	require.Len(t, resMixed.Items[1].AffectedInstances, 1)
+	assert.Equal(t, mods.AffectedInstance{ID: "chernarus_1", Name: "Chernarus Stopped", Status: "stopped"}, resMixed.Items[1].AffectedInstances[0])
+	assert.DirExists(t, vStoppedLinked)
+	assert.True(t, depot.IsJunction(jStopped))
+
+	assert.Equal(t, mods.DeleteStatusRequiresConfirmation, resMixed.Items[2].Status)
+	require.Len(t, resMixed.Items[2].AffectedInstances, 1)
+	assert.Equal(t, "chernarus_1", resMixed.Items[2].AffectedInstances[0].ID)
+	assert.DirExists(t, vResidualJunc)
+	assert.True(t, depot.IsJunction(jResidual))
+
+	assert.Equal(t, mods.DeleteStatusJobActive, resMixed.Items[3].Status)
+	assert.Equal(t, "job-active-1006", resMixed.Items[3].JobID)
+	assert.DirExists(t, vQueuedJob)
+
+	assert.Equal(t, mods.DeleteStatusNotFound, resMixed.Items[4].Status)
+
+	// 4. Lote misto com force_unlink=true:
+	// - 1003 (vinculado a parada) e 1004 (junction residual em parada) sao excluidos, removendo instance_mods + junctions + arquivos + banco;
+	// - 1005 (instancia running) e bloqueado com instance_running sem tocar em nada;
+	// - 1006 (job ativo) continua bloqueado com job_active.
+	resForce, err := e.m.DeleteModsBatch(ctx, []string{"1003", "1004", "1005", "1006"}, true)
+	require.NoError(t, err)
+	assert.True(t, resForce.ForceUnlink)
+	assert.Equal(t, 2, resForce.Summary.Deleted)
+	assert.Equal(t, 2, resForce.Summary.Blocked)
+	assert.Equal(t, 1, resForce.Summary.UnlinkedLinks)
+	assert.Equal(t, 2, resForce.Summary.JunctionsRemoved)
+
+	assert.Equal(t, mods.DeleteStatusDeleted, resForce.Items[0].Status)
+	assert.Equal(t, []string{"chernarus_1"}, resForce.Items[0].UnlinkedInstances)
+	assert.Equal(t, 1, resForce.Items[0].JunctionsRemoved)
+	assert.NoDirExists(t, filepath.Join(e.cfg.DepotDir, "mods", "1003"))
+	assert.False(t, depot.IsJunction(jStopped))
+	_, err = e.st.R.GetMod(ctx, "1003")
+	assert.True(t, mods.IsNotFound(err))
+
+	assert.Equal(t, mods.DeleteStatusDeleted, resForce.Items[1].Status)
+	assert.Empty(t, resForce.Items[1].UnlinkedInstances)
+	assert.Equal(t, 1, resForce.Items[1].JunctionsRemoved)
+	assert.NoDirExists(t, filepath.Join(e.cfg.DepotDir, "mods", "1004"))
+	assert.False(t, depot.IsJunction(jResidual))
+
+	assert.Equal(t, mods.DeleteStatusInstanceRunning, resForce.Items[2].Status)
+	require.Len(t, resForce.Items[2].ActiveInstances, 1)
+	assert.Equal(t, mods.AffectedInstance{ID: "enoch_1", Name: "Enoch Live", Status: "running"}, resForce.Items[2].ActiveInstances[0])
+	assert.DirExists(t, vRunningLinked)
+	assert.True(t, depot.IsJunction(jRunning))
+
+	assert.Equal(t, mods.DeleteStatusJobActive, resForce.Items[3].Status)
+	assert.DirExists(t, vQueuedJob)
+
+	// Outro mod, instancia running e mpmissions permanecem intactos (ADR-03).
+	assert.True(t, depot.IsJunction(jOther))
+	assert.DirExists(t, vKeepOther)
+	enochAfter, err := e.st.R.GetInstance(ctx, "enoch_1")
+	require.NoError(t, err)
+	assert.Equal(t, "running", enochAfter.Status)
+	missionBytes, err := os.ReadFile(missionMarker)
+	require.NoError(t, err)
+	assert.Equal(t, "// untouched", string(missionBytes))
 }

@@ -322,20 +322,19 @@ func isSymlinkOrJunction(path string) bool {
 	return err == nil && st.Mode()&os.ModeSymlink != 0
 }
 
-// FindModJunction verifica se serverDir possui alguma junction gerenciada (@*) apontando para
+// FindModJunctions lista todas as junctions gerenciadas (@*) em serverDir que apontam para
 // o diretorio do mod no deposito (<depot>/mods/<workshopID>) ou qualquer versao dentro dele.
-// Devolve o nome da pasta (@...) e true quando ha junction em uso.
-func FindModJunction(serverDir, depotDir, workshopID string) (string, bool, error) {
+func FindModJunctions(serverDir, depotDir, workshopID string) ([]string, error) {
 	if !validateSegment(workshopID) {
-		return "", false, fmt.Errorf("depot: identificador invalido %q", workshopID)
+		return nil, fmt.Errorf("depot: identificador invalido %q", workshopID)
 	}
 	absServer, err := filepath.Abs(serverDir)
 	if err != nil {
-		return "", false, fmt.Errorf("depot: caminho server invalido: %w", err)
+		return nil, fmt.Errorf("depot: caminho server invalido: %w", err)
 	}
 	absDepot, err := filepath.Abs(depotDir)
 	if err != nil {
-		return "", false, fmt.Errorf("depot: caminho depot invalido: %w", err)
+		return nil, fmt.Errorf("depot: caminho depot invalido: %w", err)
 	}
 	modDir := filepath.Join(absDepot, "mods", workshopID)
 	realModDir := evalOrClean(modDir)
@@ -343,10 +342,11 @@ func FindModJunction(serverDir, depotDir, workshopID string) (string, bool, erro
 	entries, err := os.ReadDir(absServer)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", false, nil
+			return []string{}, nil
 		}
-		return "", false, fmt.Errorf("depot: lendo %s: %w", absServer, err)
+		return nil, fmt.Errorf("depot: lendo %s: %w", absServer, err)
 	}
+	found := []string{}
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasPrefix(name, "@") {
@@ -361,14 +361,103 @@ func FindModJunction(serverDir, depotDir, workshopID string) (string, bool, erro
 			if errors.Is(err, ErrNotJunction) {
 				continue
 			}
-			return "", false, err
+			return nil, err
 		}
 		cleanTarget := filepath.Clean(target)
 		if sameOrWithinDirFold(modDir, cleanTarget) || sameOrWithinDirFold(realModDir, evalOrClean(cleanTarget)) {
-			return name, true, nil
+			found = append(found, name)
 		}
 	}
-	return "", false, nil
+	return found, nil
+}
+
+// FindModJunction verifica se serverDir possui alguma junction gerenciada (@*) apontando para
+// o diretorio do mod no deposito (<depot>/mods/<workshopID>) ou qualquer versao dentro dele.
+// Devolve o nome da pasta (@...) e true quando ha junction em uso.
+func FindModJunction(serverDir, depotDir, workshopID string) (string, bool, error) {
+	found, err := FindModJunctions(serverDir, depotDir, workshopID)
+	if err != nil {
+		return "", false, err
+	}
+	if len(found) == 0 {
+		return "", false, nil
+	}
+	return found[0], true, nil
+}
+
+// RemoveModJunctions remove com seguranca todas as junctions NTFS gerenciadas (@*) em serverDir
+// pertencentes a workshopID, combinando o nome resolvido via ResolveLinkNames(knownLinks) e
+// qualquer junction residual/legada que aponte para <depot>/mods/<workshopID>.
+// Preserva pastas comuns, junctions externas fora do deposito e nunca toca em mpmissions/.
+func RemoveModJunctions(serverDir, depotDir, workshopID string, knownLinks []ModLink) ([]string, error) {
+	if !validateSegment(workshopID) {
+		return nil, fmt.Errorf("depot: identificador invalido %q", workshopID)
+	}
+	absServer, err := filepath.Abs(serverDir)
+	if err != nil {
+		return nil, fmt.Errorf("depot: caminho server invalido: %w", err)
+	}
+	absDepot, err := filepath.Abs(depotDir)
+	if err != nil {
+		return nil, fmt.Errorf("depot: caminho depot invalido: %w", err)
+	}
+	modDir := filepath.Join(absDepot, "mods", workshopID)
+	realModDir := evalOrClean(modDir)
+
+	candidates := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	addCandidate := func(name string) {
+		if !strings.HasPrefix(name, "@") || !validateSegment(strings.TrimPrefix(name, "@")) {
+			return
+		}
+		key := strings.ToLower(name)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, name)
+	}
+
+	if len(knownLinks) > 0 {
+		linkNames := ResolveLinkNames(knownLinks)
+		if resolved, ok := linkNames[workshopID]; ok {
+			addCandidate(resolved)
+		}
+	}
+	residual, err := FindModJunctions(absServer, absDepot, workshopID)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range residual {
+		addCandidate(name)
+	}
+
+	removed := []string{}
+	for _, name := range candidates {
+		link := filepath.Join(absServer, name)
+		if !withinDir(absServer, link) {
+			return removed, fmt.Errorf("depot: caminho de link fora da instancia: %s", name)
+		}
+		if !IsJunction(link) {
+			continue
+		}
+		target, err := ReadJunction(link)
+		if err != nil {
+			if errors.Is(err, ErrNotJunction) || os.IsNotExist(err) {
+				continue
+			}
+			return removed, err
+		}
+		cleanTarget := filepath.Clean(target)
+		if !sameOrWithinDirFold(modDir, cleanTarget) && !sameOrWithinDirFold(realModDir, evalOrClean(cleanTarget)) {
+			continue
+		}
+		if err := RemoveJunction(link); err != nil {
+			return removed, err
+		}
+		removed = append(removed, name)
+	}
+	return removed, nil
 }
 
 // RemoveModDir remove com seguranca os diretorios de versoes e a pasta do mod dentro de

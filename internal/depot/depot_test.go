@@ -219,3 +219,44 @@ func TestRelinkMigratesLegacyIDAndPreservesExternalJunction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, extDir, extGot)
 }
+
+func TestRemoveModJunctionsSafetyAndPreservation(t *testing.T) {
+	dir := t.TempDir()
+	depotDir := filepath.Join(dir, "depot")
+	server := filepath.Join(dir, "server")
+	missionDir := filepath.Join(server, "mpmissions", "dayzOffline.chernarusplus")
+	extDir := filepath.Join(dir, "external_mod")
+	require.NoError(t, os.MkdirAll(missionDir, 0o750))
+	require.NoError(t, os.MkdirAll(extDir, 0o750))
+	missionFile := filepath.Join(missionDir, "init.c")
+	require.NoError(t, os.WriteFile(missionFile, []byte("// keep"), 0o640))
+
+	v1 := mkVersion(t, depotDir, "1559212036", "1731004800")
+	vOther := mkVersion(t, depotDir, "1564026768", "1730120000")
+
+	// Junction canonica (@Community_Framework), junction legada residual (@1559212036),
+	// junction de outro mod (@COT), junction externa (@ManualExternal) e pasta comum (@RegularDir).
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@Community_Framework"), v1))
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@1559212036"), v1))
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@COT"), vOther))
+	require.NoError(t, depot.CreateJunction(filepath.Join(server, "@ManualExternal"), extDir))
+	require.NoError(t, os.MkdirAll(filepath.Join(server, "@RegularDir"), 0o750))
+
+	removed, err := depot.RemoveModJunctions(server, depotDir, "1559212036", []depot.ModLink{
+		{WorkshopID: "1559212036", Name: "Community Framework", ActiveVersion: "1731004800"},
+		{WorkshopID: "1564026768", Name: "COT", ActiveVersion: "1730120000"},
+	})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"@Community_Framework", "@1559212036"}, removed)
+
+	assert.False(t, depot.IsJunction(filepath.Join(server, "@Community_Framework")))
+	assert.False(t, depot.IsJunction(filepath.Join(server, "@1559212036")))
+	assert.True(t, depot.IsJunction(filepath.Join(server, "@COT")), "junction de outro mod preservada")
+	assert.True(t, depot.IsJunction(filepath.Join(server, "@ManualExternal")), "junction externa preservada")
+	assert.DirExists(t, filepath.Join(server, "@RegularDir"), "pasta comum preservada")
+	assert.DirExists(t, v1, "remover junctions nao apaga o alvo no deposito")
+
+	missionBytes, err := os.ReadFile(missionFile)
+	require.NoError(t, err)
+	assert.Equal(t, "// keep", string(missionBytes), "mpmissions nunca e tocado")
+}
