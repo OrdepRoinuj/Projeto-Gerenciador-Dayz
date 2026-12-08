@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -23,7 +24,9 @@ type ContentControl interface {
 	Discard(ctx context.Context, id string) (int64, error)
 	Validate(ctx context.Context, id string) ([]content.Problem, error)
 	DeferProblem(ctx context.Context, id string, req content.DeferProblemRequest, by string) (content.ValidatorPendingRule, error)
+	DeferProblems(ctx context.Context, id string, req content.DeferProblemsRequest, by string) (content.DeferProblemsResult, error)
 	UndeferProblem(ctx context.Context, id, fingerprint string) (bool, error)
+	UndeferProblems(ctx context.Context, id string, req content.UndeferProblemsRequest) (content.UndeferProblemsResult, error)
 	ListDeferredProblems(ctx context.Context, id string) ([]content.ValidatorPendingRule, error)
 	EconomyHealth(ctx context.Context, id string) (content.EconomyHealthReport, error)
 	Definitions(ctx context.Context, id string) (content.DefinitionsView, error)
@@ -93,6 +96,19 @@ type ContentFix struct {
 	DraftRev int64    `json:"draft_rev"`
 }
 
+// ValidatorDeferRequest e o corpo de POST .../content/validate/defer, suportando tanto o
+// payload unitario existente (fingerprint) quanto marcacao em lote (defer_group, fingerprints ou items).
+type ValidatorDeferRequest struct {
+	Fingerprint  string                     `json:"fingerprint,omitempty"`
+	Rule         string                     `json:"rule,omitempty"`
+	FilePath     string                     `json:"file_path,omitempty"`
+	ItemKey      string                     `json:"item_key,omitempty"`
+	DeferGroup   string                     `json:"defer_group,omitempty"`
+	Fingerprints []string                   `json:"fingerprints,omitempty"`
+	Items        []content.DeferProblemItem `json:"items,omitempty"`
+	Reason       string                     `json:"reason,omitempty"`
+}
+
 // ValidatorUndeferResponse e a resposta de DELETE .../content/validate/defer/{fingerprint}.
 type ValidatorUndeferResponse struct {
 	Fingerprint string `json:"fingerprint"`
@@ -141,6 +157,7 @@ func (s *Server) routesContent(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/file", s.contentDrop)
 	mux.HandleFunc("GET /v1/instances/{id}/content/validate", s.contentValidate)
 	mux.HandleFunc("POST /v1/instances/{id}/content/validate/defer", s.contentValidateDefer)
+	mux.HandleFunc("POST /v1/instances/{id}/content/validate/undefer", s.contentValidateUndeferBatch)
 	mux.HandleFunc("DELETE /v1/instances/{id}/content/validate/defer/{fingerprint}", s.contentValidateUndefer)
 	mux.HandleFunc("GET /v1/instances/{id}/content/health", s.contentHealth)
 	mux.HandleFunc("GET /v1/instances/{id}/content/definitions", s.contentDefinitions)
@@ -430,31 +447,122 @@ func (s *Server) contentValidate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ps)
 }
 
+const auditMaxFingerprints = 50
+
+func capAuditStrings(in []string, limit int) ([]string, bool) {
+	if len(in) <= limit {
+		return in, false
+	}
+	return in[:limit], true
+}
+
 func (s *Server) contentValidateDefer(w http.ResponseWriter, r *http.Request) {
 	if !s.contentOrErr(w) {
 		return
 	}
-	var req content.DeferProblemRequest
-	if !decode(w, r, &req) {
+	var req ValidatorDeferRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
 		return
 	}
 	id := r.PathValue("id")
-	res, err := s.Content.DeferProblem(s.opCtx(), id, req, actorOf(r))
-	fp := res.Fingerprint
-	if fp == "" {
-		fp = strings.TrimSpace(req.Fingerprint)
+	fp := strings.TrimSpace(req.Fingerprint)
+	deferGroup := strings.TrimSpace(req.DeferGroup)
+	hasSingle := fp != ""
+	hasGroup := deferGroup != ""
+	hasFPs := len(req.Fingerprints) > 0
+	hasItems := len(req.Items) > 0
+
+	selectors := 0
+	for _, has := range []bool{hasSingle, hasGroup, hasFPs, hasItems} {
+		if has {
+			selectors++
+		}
 	}
-	rule := res.Rule
-	if rule == "" {
-		rule = strings.TrimSpace(req.Rule)
+	if selectors == 0 {
+		err := cli.Codef(cli.ExitUsage, "informe fingerprint, defer_group, fingerprints ou items")
+		s.record(r, id, "content.validator_defer", err, map[string]any{
+			"batch": req.Fingerprints != nil || req.Items != nil,
+		})
+		writeErr(w, err)
+		return
 	}
-	s.record(r, id, "content.validator_defer", err, map[string]any{
-		"fingerprint": fp,
-		"rule":        rule,
-		"file_path":   res.FilePath,
-		"item_key":    res.ItemKey,
-		"reason":      res.Reason,
-	})
+	if selectors > 1 {
+		err := cli.Codef(cli.ExitUsage, "informe apenas um seletor: fingerprint, defer_group, fingerprints ou items")
+		s.record(r, id, "content.validator_defer", err, map[string]any{"batch": true})
+		writeErr(w, err)
+		return
+	}
+
+	if hasSingle {
+		res, err := s.Content.DeferProblem(s.opCtx(), id, content.DeferProblemRequest{
+			Fingerprint: fp,
+			Rule:        req.Rule,
+			FilePath:    req.FilePath,
+			ItemKey:     req.ItemKey,
+			Reason:      req.Reason,
+		}, actorOf(r))
+		resFP := res.Fingerprint
+		if resFP == "" {
+			resFP = fp
+		}
+		rule := res.Rule
+		if rule == "" {
+			rule = strings.TrimSpace(req.Rule)
+		}
+		s.record(r, id, "content.validator_defer", err, map[string]any{
+			"fingerprint": resFP,
+			"rule":        rule,
+			"file_path":   res.FilePath,
+			"item_key":    res.ItemKey,
+			"reason":      res.Reason,
+		})
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	res, err := s.Content.DeferProblems(s.opCtx(), id, content.DeferProblemsRequest{
+		DeferGroup:   deferGroup,
+		Fingerprints: req.Fingerprints,
+		Items:        req.Items,
+		Reason:       req.Reason,
+	}, actorOf(r))
+	meta := map[string]any{
+		"batch": true,
+		"count": res.Count,
+	}
+	if deferGroup != "" {
+		meta["defer_group"] = deferGroup
+	}
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		meta["reason"] = reason
+	}
+	if len(res.Deferred) > 0 {
+		fps := make([]string, 0, len(res.Deferred))
+		ruleSet := map[string]bool{}
+		for _, d := range res.Deferred {
+			fps = append(fps, d.Fingerprint)
+			if d.Rule != "" {
+				ruleSet[d.Rule] = true
+			}
+		}
+		rules := make([]string, 0, len(ruleSet))
+		for rl := range ruleSet {
+			rules = append(rules, rl)
+		}
+		sort.Strings(rules)
+		meta["rules"] = rules
+		capped, truncated := capAuditStrings(fps, auditMaxFingerprints)
+		meta["fingerprints"] = capped
+		if truncated {
+			meta["fingerprints_truncated"] = true
+		}
+	}
+	s.record(r, id, "content.validator_defer", err, meta)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -478,6 +586,39 @@ func (s *Server) contentValidateUndefer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, ValidatorUndeferResponse{Fingerprint: fp, Removed: removed})
+}
+
+func (s *Server) contentValidateUndeferBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.contentOrErr(w) {
+		return
+	}
+	var req content.UndeferProblemsRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	id := r.PathValue("id")
+	res, err := s.Content.UndeferProblems(s.opCtx(), id, req)
+	meta := map[string]any{
+		"batch":         true,
+		"removed_count": res.RemovedCount,
+	}
+	if dg := strings.TrimSpace(req.DeferGroup); dg != "" {
+		meta["defer_group"] = dg
+	}
+	if len(res.RemovedFingerprints) > 0 {
+		capped, truncated := capAuditStrings(res.RemovedFingerprints, auditMaxFingerprints)
+		meta["fingerprints"] = capped
+		if truncated {
+			meta["fingerprints_truncated"] = true
+		}
+	}
+	s.record(r, id, "content.validator_undefer", err, meta)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // contentHealth devolve o relatorio somente leitura de Saude da Economia (spec §13.8 / CR-002).

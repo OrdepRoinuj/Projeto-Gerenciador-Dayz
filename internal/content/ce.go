@@ -163,6 +163,7 @@ func (fs *fileSet) resolveCE() CEChain {
 		seenInFile := map[string]int{}
 		for _, t := range d.Root.ChildrenNamed("type") {
 			name, _ := t.Attr("name")
+			name = strings.TrimSpace(name)
 			if name == "" {
 				continue
 			}

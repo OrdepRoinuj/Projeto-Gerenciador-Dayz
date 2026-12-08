@@ -1281,3 +1281,321 @@ func TestModSingleConsolidatedFileCleanNamingAndImport(t *testing.T) {
 	assert.Equal(t, 1, resImp.SkippedCount, "AKM ja existente foi preservado sem duplicar")
 	assert.False(t, resImp.Merged)
 }
+
+func TestDeferGroupBatchDeferUndeferAndSyntaxRejection(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	typesXML := `<types>
+    <type name="BadLife1">
+        <nominal>2</nominal>
+        <lifetime>0</lifetime>
+        <min>1</min>
+    </type>
+    <type name="BadLife2">
+        <nominal>2</nominal>
+        <lifetime>-5</lifetime>
+        <min>1</min>
+    </type>
+</types>
+`
+	weatherXML := `<weather>
+    <rain>
+        <limits min="0" max="2.5"/>
+    </rain>
+    <storm density="1.5" threshold="0.5" timeout="10"/>
+</weather>
+`
+	spawnableXML := `<spawnabletypes>
+    <type name="GhostClassA"/>
+</spawnabletypes>
+`
+	writeMission(t, e.mission, map[string]string{
+		"db/" + typesFile:       typesXML,
+		"cfgweather.xml":        weatherXML,
+		"cfgspawnabletypes.xml": spawnableXML,
+	})
+
+	ps, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, ps, 5)
+
+	groups := map[string][]Problem{}
+	for _, p := range ps {
+		assert.NotEmpty(t, p.DeferGroup, "regra %s deve expor defer_group", p.Rule)
+		groups[p.DeferGroup] = append(groups[p.DeferGroup], p)
+	}
+	require.Len(t, groups[RuleTypeInvalid+":lifetime"], 2)
+	require.Len(t, groups[RuleWeatherInvalid], 2)
+	require.Len(t, groups["remove:"+RuleUnknownClass], 1)
+
+	// 1. Defer em lote por defer_group (type_invalid:lifetime) + estabilidade com deslocamento de linha
+	resGroup, err := e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{
+		DeferGroup: RuleTypeInvalid + ":lifetime",
+		Reason:     "revisao de lifetimes",
+	}, "pedro")
+	require.NoError(t, err)
+	assert.Equal(t, 2, resGroup.Count)
+	require.Len(t, resGroup.Deferred, 2)
+	assert.Equal(t, RuleTypeInvalid+":lifetime", resGroup.DeferGroup)
+
+	// Desloca linhas no rascunho: defer_group e fingerprints permanecem identicos
+	e.save(t, "db/types.xml", "<!-- linha extra 1 -->\n<!-- linha extra 2 -->\n"+typesXML)
+	psAfter, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	deferredLife := 0
+	for _, p := range psAfter {
+		if p.DeferGroup == RuleTypeInvalid+":lifetime" {
+			assert.True(t, p.Deferred)
+			assert.Equal(t, "revisao de lifetimes", p.DeferReason)
+			deferredLife++
+		}
+	}
+	assert.Equal(t, 2, deferredLife)
+
+	// 2. Defer em lote por lista explicita de itens (1 por fingerprint, 1 por rule+file_path+item_key)
+	weatherProbs := groups[RuleWeatherInvalid]
+	resItems, err := e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{
+		Items: []DeferProblemItem{
+			{Fingerprint: weatherProbs[0].Fingerprint, Reason: "clima chuva"},
+			{Rule: weatherProbs[1].Rule, FilePath: weatherProbs[1].Path, ItemKey: weatherProbs[1].ItemKey},
+		},
+		Reason: "motivo padrao lote",
+	}, "pedro")
+	require.NoError(t, err)
+	assert.Equal(t, 2, resItems.Count)
+	assert.Equal(t, "clima chuva", resItems.Deferred[0].Reason)
+	assert.Equal(t, "motivo padrao lote", resItems.Deferred[1].Reason)
+
+	// Todos os 4 erros bloqueantes estao pendentes: Publish deve suceder com DeferredErrors=4
+	pubRes, err := e.s.Publish(ctx, "chernarus_1", "pedro", false)
+	require.NoError(t, err)
+	assert.Equal(t, 4, pubRes.DeferredErrors)
+
+	// 3. Desmarcacao em lote por defer_group (weather_invalid) e por fingerprints (lifetime)
+	undefGrp, err := e.s.UndeferProblems(ctx, "chernarus_1", UndeferProblemsRequest{
+		DeferGroup: RuleWeatherInvalid,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, undefGrp.RemovedCount)
+	assert.ElementsMatch(t, []string{weatherProbs[0].Fingerprint, weatherProbs[1].Fingerprint}, undefGrp.RemovedFingerprints)
+
+	lifeFPs := []string{resGroup.Deferred[0].Fingerprint, resGroup.Deferred[1].Fingerprint}
+	undefFPs, err := e.s.UndeferProblems(ctx, "chernarus_1", UndeferProblemsRequest{
+		Fingerprints: []string{lifeFPs[0], lifeFPs[1], lifeFPs[0]}, // testa deduplicacao
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, undefFPs.RemovedCount)
+
+	// 4. Rejeicao atomica (400 / ExitUsage) quando lote contem erro de sintaxe XML
+	e.save(t, "cfgweather.xml", "<weather><rain></weather>\n")
+	psSyn, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	var synProb, validLifeProb *Problem
+	for i := range psSyn {
+		switch {
+		case psSyn[i].Rule == RuleSyntax:
+			synProb = &psSyn[i]
+		case psSyn[i].Rule == RuleTypeInvalid && validLifeProb == nil:
+			validLifeProb = &psSyn[i]
+		}
+	}
+	require.NotNil(t, synProb)
+	require.NotNil(t, validLifeProb)
+	assert.Empty(t, synProb.DeferGroup, "erro de sintaxe nunca expoe defer_group")
+
+	// 4a. defer_group="syntax" -> ExitUsage
+	_, err = e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{DeferGroup: RuleSyntax}, "pedro")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// 4b. fingerprints misturando valido + syntax -> ExitUsage sem persistir o valido
+	_, err = e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{
+		Fingerprints: []string{validLifeProb.Fingerprint, synProb.Fingerprint},
+	}, "pedro")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// 4c. items tentando disfarcar rule do erro de sintaxe -> ExitUsage sem persistir nada
+	_, err = e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{
+		Items: []DeferProblemItem{
+			{Fingerprint: validLifeProb.Fingerprint, Rule: RuleTypeInvalid},
+			{Fingerprint: synProb.Fingerprint, Rule: RuleTypeInvalid},
+		},
+	}, "pedro")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	listAfterFail, err := e.s.ListDeferredProblems(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.Empty(t, listAfterFail, "rejeicao de lote com syntax nao pode persistir nenhum item")
+}
+
+func TestEconomyCoreModCandidatesDraftSyncAndPendingSync(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	// Missao com Mod B ja registrado parcialmente em custom/mod_b.xml e Mod A ainda nao registrado.
+	writeMission(t, e.mission, map[string]string{
+		"cfglimitsdefinition.xml": limitsXML,
+		"cfgeconomycore.xml": `<economycore>
+    <ce folder="custom">
+        <file name="mod_b.xml" type="types"/>
+    </ce>
+</economycore>
+`,
+		"custom/mod_b.xml": `<types>
+    <type name="ModB_Existing"><nominal>1</nominal><lifetime>3600</lifetime></type>
+</types>
+`,
+	})
+
+	modADir := filepath.Join(t.TempDir(), "depot", "mods", "1111111111", "1")
+	writeMission(t, modADir, map[string]string{
+		"Extras/a_types.xml": `<types>
+    <type name="ModA_One"><nominal>2</nominal><lifetime>3600</lifetime></type>
+    <type name="ModA_Two"><nominal>2</nominal><lifetime>3600</lifetime></type>
+</types>
+`,
+	})
+	modBDir := filepath.Join(t.TempDir(), "depot", "mods", "2222222222", "1")
+	writeMission(t, modBDir, map[string]string{
+		"Extras/b_types.xml": `<types>
+    <type name="ModB_Existing"><nominal>1</nominal><lifetime>3600</lifetime></type>
+    <type name="ModB_Miss1"><nominal>2</nominal><lifetime>3600</lifetime></type>
+    <type name="ModB_Miss2"><nominal>2</nominal><lifetime>3600</lifetime></type>
+</types>
+`,
+	})
+
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('1111111111','Mod Alpha','steam'),('2222222222','Mod Beta','steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('1111111111','1',?,1,'ha',1),('2222222222','1',?,1,'hb',1)`, modADir, modBDir)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('chernarus_1','1111111111','mod',1,1,'1'),('chernarus_1','2222222222','mod',2,1,'1')`)
+	require.NoError(t, err)
+
+	// 1. Compara fingerprints de EconomyCore.ModCandidates com Validate (100% sincronizados)
+	view1, err := e.s.EconomyCore(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, view1.ModCandidates, 2)
+	candA, candB := view1.ModCandidates[0], view1.ModCandidates[1]
+	assert.Equal(t, "1111111111", candA.ModID)
+	assert.Equal(t, 2, candA.MissingItems)
+	assert.False(t, candA.Deferred)
+	require.Len(t, candA.PendingProblems, 1)
+	require.Len(t, candA.Fingerprints, 1)
+	assert.Equal(t, RuleModNoEconomy+":import", candA.DeferGroup)
+
+	assert.Equal(t, "2222222222", candB.ModID)
+	assert.Equal(t, 2, candB.MissingItems)
+	assert.Equal(t, "custom/mod_b.xml", candB.RegisteredPath)
+	assert.False(t, candB.Deferred)
+	require.Len(t, candB.PendingProblems, 2)
+	require.Len(t, candB.Fingerprints, 2)
+	assert.Equal(t, RuleModNoEconomy+":insert:custom/mod_b.xml", candB.DeferGroup)
+
+	valProbs, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	valModFPs := map[string]Problem{}
+	for _, p := range valProbs {
+		if p.Rule == RuleModNoEconomy {
+			valModFPs[p.Fingerprint] = p
+		}
+	}
+	require.Len(t, valModFPs, 3, "1 consolidado para Mod A + 2 por item para Mod B")
+	for _, fp := range append(append([]string{}, candA.Fingerprints...), candB.Fingerprints...) {
+		_, ok := valModFPs[fp]
+		assert.True(t, ok, "fingerprint %s de EconomyCore deve existir exatamente igual em Validate", fp)
+	}
+
+	// 2. Marca Mod B em lote via defer_group -> EconomyCore e Validate refletem deferred=true
+	defB, err := e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{
+		DeferGroup: candB.DeferGroup,
+		Reason:     "itens de evento sazonal",
+	}, "pedro")
+	require.NoError(t, err)
+	assert.Equal(t, 2, defB.Count)
+
+	view2, err := e.s.EconomyCore(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.False(t, view2.ModCandidates[0].Deferred)
+	assert.True(t, view2.ModCandidates[1].Deferred)
+	assert.Equal(t, 2, view2.ModCandidates[1].DeferredCount)
+	assert.Equal(t, "pedro", view2.ModCandidates[1].DeferredBy)
+	assert.Equal(t, "itens de evento sazonal", view2.ModCandidates[1].DeferReason)
+
+	valProbs2, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	for _, p := range valProbs2 {
+		if p.Path == "custom/mod_b.xml" && p.Rule == RuleModNoEconomy {
+			assert.True(t, p.Deferred)
+			assert.Equal(t, "pedro", p.DeferredBy)
+		}
+	}
+
+	// Desmarca apenas 1 fingerprint de Mod B -> deferred parcial (Deferred=false, DeferredCount=1)
+	removedOne, err := e.s.UndeferProblem(ctx, "chernarus_1", candB.Fingerprints[0])
+	require.NoError(t, err)
+	assert.True(t, removedOne)
+	viewPartial, err := e.s.EconomyCore(ctx, "chernarus_1")
+	require.NoError(t, err)
+	assert.False(t, viewPartial.ModCandidates[1].Deferred)
+	assert.Equal(t, 1, viewPartial.ModCandidates[1].DeferredCount)
+
+	// 3. Mescla Mod A e Mod B no rascunho -> missing_items vira 0 e pending_problems esvazia
+	resA, err := e.s.ImportModTypes(ctx, "chernarus_1", ImportModTypesRequest{
+		ModID: "1111111111", TargetFolder: "custom", TargetFile: "mod_alpha.xml", DraftRev: 0,
+	}, "pedro")
+	require.NoError(t, err)
+	assert.Equal(t, 2, resA.AddedCount)
+
+	resB, err := e.s.ImportModTypes(ctx, "chernarus_1", ImportModTypesRequest{
+		ModID: "2222222222", TargetFolder: "custom", TargetFile: "mod_b.xml", DraftRev: resA.DraftRev,
+	}, "pedro")
+	require.NoError(t, err)
+	assert.Equal(t, 2, resB.AddedCount)
+	assert.True(t, resB.Merged)
+
+	viewMerged, err := e.s.EconomyCore(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, viewMerged.ModCandidates, 2)
+	assert.Equal(t, 0, viewMerged.ModCandidates[0].MissingItems)
+	assert.Equal(t, "custom/mod_alpha.xml", viewMerged.ModCandidates[0].RegisteredPath)
+	assert.Empty(t, viewMerged.ModCandidates[0].PendingProblems)
+	assert.False(t, viewMerged.ModCandidates[0].Deferred)
+
+	assert.Equal(t, 0, viewMerged.ModCandidates[1].MissingItems)
+	assert.Empty(t, viewMerged.ModCandidates[1].PendingProblems)
+	assert.False(t, viewMerged.ModCandidates[1].Deferred)
+
+	// 4. Descartar o rascunho faz missing_items voltar a > 0 e preserva sincronia com pendencias
+	_, err = e.s.Discard(ctx, "chernarus_1")
+	require.NoError(t, err)
+	viewDiscarded, err := e.s.EconomyCore(ctx, "chernarus_1")
+	require.NoError(t, err)
+	require.Len(t, viewDiscarded.ModCandidates, 2)
+	assert.Equal(t, 2, viewDiscarded.ModCandidates[0].MissingItems)
+	assert.Equal(t, 2, viewDiscarded.ModCandidates[1].MissingItems)
+	assert.Equal(t, 1, viewDiscarded.ModCandidates[1].DeferredCount, "pendencia restante de Mod B continua sincronizada apos descartar rascunho")
+
+	// 5. Publicar com alteracao de rascunho e erro de validacao pendente continua sincronizado
+	e.save(t, "db/types.xml", `<types>
+    <type name="AKM"><nominal>2</nominal><lifetime>0</lifetime><min>1</min></type>
+</types>
+`)
+	psPub, err := e.s.Validate(ctx, "chernarus_1")
+	require.NoError(t, err)
+	var lifeFP string
+	for _, p := range psPub {
+		if p.Rule == RuleTypeInvalid {
+			lifeFP = p.Fingerprint
+		}
+	}
+	require.NotEmpty(t, lifeFP)
+	_, err = e.s.DeferProblems(ctx, "chernarus_1", DeferProblemsRequest{Fingerprints: []string{lifeFP}}, "pedro")
+	require.NoError(t, err)
+	pubOK, err := e.s.Publish(ctx, "chernarus_1", "pedro", false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, pubOK.DeferredErrors)
+}

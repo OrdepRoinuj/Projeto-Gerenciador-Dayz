@@ -410,6 +410,42 @@ func buildConsolidatedTypesXML(frags []string) []byte {
 	return []byte(b.String())
 }
 
+type modMissingItem struct {
+	name string
+	frag string
+}
+
+func modGroupPath(mg modTypesGroup) string {
+	if len(mg.Files) == 1 {
+		return "@" + mg.ModID + "/" + mg.Files[0].Rel
+	}
+	return "@" + mg.ModID
+}
+
+// collectModGroupItems percorre os *types*.xml de um mod mantendo ordem deterministica,
+// devolvendo o total de classnames unicos e os itens ausentes na economia da missao.
+func collectModGroupItems(mg modTypesGroup, inMission map[string]bool) (total int, missing []modMissingItem) {
+	seenAll := map[string]bool{}
+	for _, mf := range mg.Files {
+		for _, t := range mf.Doc.Root.ChildrenNamed("type") {
+			n, _ := t.Attr("name")
+			n = strings.TrimSpace(n)
+			if n == "" {
+				continue
+			}
+			ln := strings.ToLower(n)
+			if seenAll[ln] {
+				continue
+			}
+			seenAll[ln] = true
+			if !inMission[ln] {
+				missing = append(missing, modMissingItem{name: n, frag: dedentTypeBlock(mf.Doc, t)})
+			}
+		}
+	}
+	return len(seenAll), missing
+}
+
 // checkModItems: itens de mods ativos sem nenhuma entrada na economia (spec §13.5).
 // Consolida todos os arquivos *types*.xml de um mesmo mod em 1 unico arquivo XML:
 //   - Quando o XML alvo do mod ja esta declarado em cfgeconomycore.xml, propoe inserir cada <type>
@@ -430,26 +466,7 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 	emittedInsert := map[string]bool{}
 
 	for _, mg := range groupModTypesFiles(mfs) {
-		type missingItem struct {
-			name string
-			frag string
-		}
-		var missing []missingItem
-		seenMissing := map[string]bool{}
-		for _, mf := range mg.Files {
-			for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-				n, _ := t.Attr("name")
-				if n == "" {
-					continue
-				}
-				ln := strings.ToLower(n)
-				if inMission[ln] || seenMissing[ln] {
-					continue
-				}
-				seenMissing[ln] = true
-				missing = append(missing, missingItem{name: n, frag: dedentTypeBlock(mf.Doc, t)})
-			}
-		}
+		_, missing := collectModGroupItems(mg, inMission)
 		if len(missing) == 0 {
 			continue
 		}
@@ -500,10 +517,7 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 		fileName := resolveModFileName("custom", mg.ModName, mg.ModID, usedPaths)
 		target := path.Join("custom", fileName)
 		consolidated := buildConsolidatedTypesXML(frags)
-		modPath := "@" + mg.ModID
-		if len(mg.Files) == 1 {
-			modPath = "@" + mg.ModID + "/" + mg.Files[0].Rel
-		}
+		modPath := modGroupPath(mg)
 		p := Problem{
 			Rule:     RuleModNoEconomy,
 			Path:     modPath,
