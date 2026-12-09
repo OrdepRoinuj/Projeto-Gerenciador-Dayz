@@ -1,0 +1,12 @@
+## Direitos de Uso e Licença
+
+**Copyright © 2026 OrdepRoinuj — Ord Modding. Todos os direitos reservados.**
+
+Salvo autorização expressa e por escrito do detentor dos direitos autorais (ou disposição contrária em arquivo `LICENSE` formalmente adicionado a este repositório):
+
+1. **Propriedade Intelectual:** Todo o código-fonte, binários compilados (`ordd.exe`, `ord.exe`), interface web, identidade visual, scripts e documentação presentes neste repositório são de propriedade exclusiva de **OrdepRoinuj / Ord Modding**.
+2. **Restrições de Uso e Redistribuição:** Não é permitido copiar, modificar, redistribuir, sublicenciar, empacotar em outros projetos ou explorar comercialmente este software — no todo ou em parte — sem permissão prévia e por escrito do autor.
+3. **Isenção de Garantia:** O software é fornecido *"no estado em que se encontra"* (*as is*), sem garantias expressas ou implícitas de qualquer natureza. O administrador do servidor é o único responsável por manter backups externos de suas instâncias, missões (`mpmissions/`) e persistência (`storage_*`) antes de realizar intervenções operacionais.
+4. **Componentes de Terceiros:** Bibliotecas de código aberto declaradas em `go.mod` e `web/package.json` permanecem sujeitas às suas respectivas licenças originais.
+
+Para consultas sobre licenciamento, parcerias ou autorização de uso, entre em contato diretamente com **OrdepRoinuj / Ord Modding** através deste repositório.
