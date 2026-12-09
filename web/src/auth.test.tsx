@@ -41,6 +41,8 @@ function renderApp(initialEntries: string[] = ["/ops/overview"], qc?: QueryClien
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  delete (window.navigator as Navigator & { standalone?: boolean }).standalone;
+  Reflect.deleteProperty(window, "matchMedia");
   setUnauthenticatedHandler(null);
   setAccessToken(null);
   localStorage.clear();
@@ -275,5 +277,150 @@ describe("CR-004 — Sessão não persistente, Login e Logout", () => {
     expect(container.querySelector(".login-version")?.textContent).toBe("v1.0.0-alpha");
     expect(container.querySelector(".login-signature")?.textContent).toBe("Powered by Gemi & Gravi");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("PWA standalone — Exigir novo login ao fechar e reabrir (iOS e Android)", () => {
+  function mockDisplayModeStandalone(matches: boolean) {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: query === "(display-mode: standalone)" ? matches : false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  }
+
+  it("iOS standalone (navigator.standalone = true) sem flag em sessionStorage nao chama refresh, chama logout e exibe Login", async () => {
+    Object.defineProperty(window.navigator, "standalone", {
+      configurable: true,
+      writable: true,
+      value: true,
+    });
+
+    vi.stubGlobal("WebSocket", class {
+      send() {}
+      close() {}
+    });
+    const fetchMock = vi.fn((url: string) => {
+      if (url.includes("/api/auth/logout")) return Promise.resolve(new Response(null, { status: 204 }));
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "nao-deve-usar", expires_at: "2026-12-08T23:00:00Z" });
+      return jsonResp({}, 401);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderApp(["/ops/overview"]);
+
+    expect(await screen.findByRole("button", { name: "Entrar" })).toBeTruthy();
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/auth/logout",
+        expect.objectContaining({ method: "POST", credentials: "same-origin" }),
+      ),
+    );
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/auth/refresh", expect.anything());
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("Android standalone (display-mode: standalone) sem flag em sessionStorage nao chama refresh, chama logout e exibe Login", async () => {
+    mockDisplayModeStandalone(true);
+
+    vi.stubGlobal("WebSocket", class {
+      send() {}
+      close() {}
+    });
+    const fetchMock = vi.fn((url: string) => {
+      if (url.includes("/api/auth/logout")) return Promise.resolve(new Response(null, { status: 204 }));
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "nao-deve-usar", expires_at: "2026-12-08T23:00:00Z" });
+      return jsonResp({}, 401);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderApp(["/ops/overview"]);
+
+    expect(await screen.findByRole("button", { name: "Entrar" })).toBeTruthy();
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/auth/logout",
+        expect.objectContaining({ method: "POST", credentials: "same-origin" }),
+      ),
+    );
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/auth/refresh", expect.anything());
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("PWA standalone com flag ord_pwa_session=1 presente (reload interno) executa refresh e mantem a sessao", async () => {
+    mockDisplayModeStandalone(true);
+    sessionStorage.setItem("ord_pwa_session", "1");
+
+    vi.stubGlobal("WebSocket", class {
+      send() {}
+      close() {}
+    });
+    const fetchMock = vi.fn((url: string) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok-reload", expires_at: "2026-12-08T23:00:00Z" });
+      if (url.includes("/api/auth/me")) return jsonResp(ownerMe);
+      if (url.includes("/v1/health")) return jsonResp({ version: "1.0.0" });
+      if (url.includes("/v1/instances")) return jsonResp([]);
+      if (url.includes("/v1/service/status")) return jsonResp({ subsystems: [] });
+      if (url.includes("/v1/jobs")) return jsonResp([]);
+      if (url.includes("/v1/audit")) return jsonResp([]);
+      return jsonResp({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderApp(["/ops/overview"]);
+
+    expect(await screen.findByText("ordd · online")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith("/api/auth/refresh", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/auth/logout", expect.anything());
+    expect(getAccessToken()).toBe("tok-reload");
+  });
+
+  it("login grava apenas a flag nao sensivel ord_pwa_session=1 (zero segredos) e logout remove a flag", async () => {
+    mockDisplayModeStandalone(true);
+    const user = userEvent.setup();
+
+    vi.stubGlobal("WebSocket", class {
+      send() {}
+      close() {}
+    });
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (url.includes("/api/auth/logout")) return Promise.resolve(new Response(null, { status: 204 }));
+      if (url.includes("/api/auth/login")) {
+        return jsonResp({ access_token: "jwt-secreto-em-memoria", expires_at: "2026-12-08T23:00:00Z", user_id: "u-owner", username: "dono" });
+      }
+      if (url.includes("/api/auth/me")) return jsonResp(ownerMe);
+      if (url.includes("/v1/health")) return jsonResp({ version: "1.0.0" });
+      if (url.includes("/v1/instances")) return jsonResp([]);
+      if (url.includes("/v1/service/status")) return jsonResp({ subsystems: [] });
+      if (url.includes("/v1/jobs")) return jsonResp([]);
+      if (url.includes("/v1/audit")) return jsonResp([]);
+      return jsonResp({});
+    }));
+
+    renderApp(["/ops/overview"]);
+
+    await user.type(await screen.findByLabelText("Usuário"), "dono");
+    await user.type(screen.getByLabelText("Senha"), "senha-secreta");
+    await user.click(screen.getByRole("button", { name: "Entrar" }));
+
+    expect(await screen.findByText("ordd · online")).toBeTruthy();
+    expect(sessionStorage.getItem("ord_pwa_session")).toBe("1");
+    expect(sessionStorage.length).toBe(1);
+    expect(localStorage.length).toBe(0);
+    expect(JSON.stringify(sessionStorage)).not.toContain("jwt-secreto-em-memoria");
+    expect(JSON.stringify(sessionStorage)).not.toContain("senha-secreta");
+
+    await user.click(screen.getByRole("button", { name: /Sair/i }));
+    expect(await screen.findByRole("button", { name: "Entrar" })).toBeTruthy();
+    expect(sessionStorage.getItem("ord_pwa_session")).toBeNull();
   });
 });
