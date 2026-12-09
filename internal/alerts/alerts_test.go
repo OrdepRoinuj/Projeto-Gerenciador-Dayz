@@ -46,11 +46,21 @@ func (h *hook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Embeds []struct{ Title, Description string } `json:"embeds"`
+		Embeds []struct {
+			Title       string `json:"title"`
+			Description string `json:"description"`
+			Footer      *struct {
+				Text string `json:"text"`
+			} `json:"footer"`
+		} `json:"embeds"`
 	}
 	_ = json.Unmarshal(b, &body)
 	for _, e := range body.Embeds {
-		h.posts = append(h.posts, e.Title+" | "+e.Description)
+		footer := ""
+		if e.Footer != nil {
+			footer = e.Footer.Text
+		}
+		h.posts = append(h.posts, e.Title+" | "+e.Description+" | "+footer)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -103,6 +113,9 @@ func TestAlerts(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return strings.Contains(h.all(), "Instância recuperada") }, 3*time.Second, 20*time.Millisecond)
 	assert.NotContains(t, h.all(), "token-secreto")
+	assert.Contains(t, h.all(), "ToxicLoopZ · Ord Modding")
+	assert.NotContains(t, h.all(), "DIE")
+	assert.NotContains(t, h.all(), "Divisão ADM")
 }
 
 func TestDisabledDoesNothing(t *testing.T) {
