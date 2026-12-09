@@ -264,7 +264,7 @@ func (s *Service) post(ctx context.Context, m Message) {
 	e := embed{Title: title, Description: m.Text, Color: m.Color, Timestamp: s.now().UTC().Format(time.RFC3339)}
 	e.Footer = &struct {
 		Text string `json:"text"`
-	}{Text: "ToxicLoopZ · DIE Divisão ADM"}
+	}{Text: "ToxicLoopZ · Ord Modding"}
 	body, _ := json.Marshal(map[string]any{"username": "ToxicLoopZ", "embeds": []embed{e}, "allowed_mentions": map[string]any{"parse": []string{}}})
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body))
