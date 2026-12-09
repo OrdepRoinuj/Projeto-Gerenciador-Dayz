@@ -270,7 +270,12 @@ func TestAuthUserListResetPasswordAndResetTOTP(t *testing.T) {
 	assert.Contains(t, actions, "user.password_reset")
 	assert.Contains(t, actions, "user.totp_reset")
 
-	n, err := audit.Verify(ctx, st)
+	auditKey, err := audit.DeriveKey(key)
+	require.NoError(t, err)
+	n, err := audit.Verify(ctx, st, auditKey)
 	require.NoError(t, err, "cadeia de auditoria integra")
 	assert.Equal(t, len(rows), n)
+	for _, r := range rows {
+		assert.True(t, strings.HasPrefix(r.Hash, audit.HMACPrefix), "registros de ordd auth devem ser assinados com HMAC")
+	}
 }

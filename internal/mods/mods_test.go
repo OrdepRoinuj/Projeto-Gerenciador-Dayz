@@ -70,8 +70,8 @@ func fakeAPI(t *testing.T) *httptest.Server {
 func setup(t *testing.T, steamUser string) *env {
 	t.Helper()
 	exe, _ := os.Executable()
-	t.Setenv("ORD_FAKE_STEAMCMD", "1")
-	t.Setenv("ORD_FAKE_STEAM_MODE", "ok")
+	t.Setenv("FAKE_STEAMCMD", "1")
+	t.Setenv("FAKE_STEAM_MODE", "ok")
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
@@ -85,7 +85,7 @@ func setup(t *testing.T, steamUser string) *env {
 			GamePort: int64(2302 + 100*i), QueryPort: int64(27016 + 10*i), RconPort: int64(2310 + 100*i), RconPasswordEnc: "x",
 			CpuCount: 2, LimitFps: 60, CreatedAt: 1, UpdatedAt: 1}))
 	}
-	cfg := &config.Config{DepotDir: filepath.Join(dir, "depot"), SteamUser: steamUser}
+	cfg := &config.Config{DataDir: dir, DepotDir: filepath.Join(dir, "depot"), SteamUser: steamUser}
 	q := jobs.New(st, nil)
 	api := fakeAPI(t)
 	m := &mods.Manager{Cfg: cfg, Store: st, Queue: q, Runner: &steamcmd.Runner{Path: exe, Retries: 0},
@@ -161,7 +161,7 @@ func TestNewVersionPinAndUnpin(t *testing.T) {
 	require.NoError(t, err)
 	e.waitJob(t, res.JobID)
 
-	t.Setenv("ORD_FAKE_WS_TIME", "1732400000") // o autor publicou uma versao nova
+	t.Setenv("FAKE_WS_TIME", "1732400000") // o autor publicou uma versao nova
 	jid, err := e.m.EnqueueDownload(ctx, "1564026768", "t")
 	require.NoError(t, err)
 	require.Equal(t, jobs.StatusCompleted, e.waitJob(t, jid).Status)
@@ -201,7 +201,7 @@ func TestReorderTwoPhase(t *testing.T) { // T-14
 func TestLocalModImportAndAttach(t *testing.T) {
 	e := setup(t, "")
 	ctx := context.Background()
-	src := filepath.Join(e.dir, "tweaks")
+	src := filepath.Join(e.cfg.DataDir, "imports", "tweaks")
 	require.NoError(t, os.MkdirAll(filepath.Join(src, "addons"), 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(src, "addons", "t.pbo"), []byte("v1"), 0o640))
 
@@ -239,7 +239,7 @@ func TestDownloadNeedsSteamUserAndSession(t *testing.T) {
 	assert.Contains(t, *j.ErrorMessage, "ORD_STEAM_USER")
 
 	e.cfg.SteamUser = "dono_dayz"
-	t.Setenv("ORD_FAKE_STEAM_SESSION", "none") // sessao expirada: o SteamCMD pede a senha
+	t.Setenv("FAKE_STEAM_SESSION", "none") // sessao expirada: o SteamCMD pede a senha
 	jid, err := e.m.EnqueueDownload(ctx, "1559212036", "t")
 	require.NoError(t, err)
 	j = e.waitJob(t, jid)
@@ -254,7 +254,7 @@ func TestAuth(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, r.OK)
 
-	t.Setenv("ORD_FAKE_STEAM_MODE", "needguard")
+	t.Setenv("FAKE_STEAM_MODE", "needguard")
 	r, err = e.m.Auth(ctx, "dono_dayz", "certa", "")
 	require.NoError(t, err)
 	assert.True(t, r.NeedGuard, "pede o codigo do Steam Guard")
@@ -271,7 +271,7 @@ func TestAuthOnlyConfiguredAccount(t *testing.T) {
 	e := setup(t, "dono_dayz")
 	ctx := context.Background()
 	// modo que faria o SteamCMD falso travar: se ele fosse chamado, o teste demoraria um minuto
-	t.Setenv("ORD_FAKE_STEAM_MODE", "needguard")
+	t.Setenv("FAKE_STEAM_MODE", "needguard")
 	start := time.Now()
 	_, err := e.m.Auth(ctx, "sua_conta", "certa", "")
 	require.Error(t, err)
@@ -279,7 +279,7 @@ func TestAuthOnlyConfiguredAccount(t *testing.T) {
 	assert.Contains(t, err.Error(), "dono_dayz")
 	assert.Less(t, time.Since(start), 5*time.Second, "recusado antes de chamar o SteamCMD")
 
-	t.Setenv("ORD_FAKE_STEAM_MODE", "")
+	t.Setenv("FAKE_STEAM_MODE", "")
 	r, err := e.m.Auth(ctx, "", "certa", "")
 	require.NoError(t, err)
 	assert.Equal(t, "dono_dayz", r.User, "sem usuario vale ORD_STEAM_USER")
@@ -420,33 +420,50 @@ func TestImportLocalHardenedValidation(t *testing.T) {
 	e := setup(t, "")
 	ctx := context.Background()
 
-	// Configura DataDir, InstancesDir e DepotDir separados de uma pasta externa valida.
+	// Configura DataDir, InstancesDir, DepotDir e a raiz permitida <DataDir>\imports\.
 	dataDir := filepath.Join(e.dir, "managed_data")
 	instancesDir := filepath.Join(dataDir, "instances")
 	depotDir := filepath.Join(dataDir, "depot")
+	importsDir := filepath.Join(dataDir, "imports")
 	require.NoError(t, os.MkdirAll(filepath.Join(instancesDir, "chernarus_1"), 0o750))
 	require.NoError(t, os.MkdirAll(filepath.Join(depotDir, "mods"), 0o750))
+	require.NoError(t, os.MkdirAll(importsDir, 0o750))
 	e.cfg.DataDir = dataDir
 	e.cfg.InstancesDir = instancesDir
 	e.cfg.DepotDir = depotDir
 
+	// Pasta fora da raiz <DataDir>\imports\ (deve ser bloqueada).
 	extSrc := filepath.Join(e.dir, "external_mod")
 	require.NoError(t, os.MkdirAll(filepath.Join(extSrc, "addons"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(extSrc, "addons", "a.pbo"), []byte("conteudo-v1"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(extSrc, "addons", "a.pbo"), []byte("fora-da-raiz"), 0o640))
 
-	// Caminhos invalidos / traversal / dispositivos / UNC / ADS devem ser rejeitados com ExitUsage (400).
+	// Pasta valida dentro de <DataDir>\imports\<pasta>.
+	allowedSrc := filepath.Join(importsDir, "meu_mod_local")
+	require.NoError(t, os.MkdirAll(filepath.Join(allowedSrc, "addons"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(allowedSrc, "addons", "a.pbo"), []byte("conteudo-v1"), 0o640))
+
+	// Pasta com prefixo parecido (<DataDir>\imports_extra\mod) tambem deve ser bloqueada.
+	siblingSrc := filepath.Join(dataDir, "imports_extra", "mod")
+	require.NoError(t, os.MkdirAll(filepath.Join(siblingSrc, "addons"), 0o750))
+
+	// Caminhos invalidos / traversal / dispositivos / UNC / ADS / fora de imports\ devem ser rejeitados com ExitUsage (400).
 	badPaths := []string{
 		"",
 		"   ",
 		"relativo/mod",
-		extSrc + string(filepath.Separator) + ".." + string(filepath.Separator) + "external_mod",
+		filepath.Join("imports", "meu_mod_local"),
+		allowedSrc + string(filepath.Separator) + ".." + string(filepath.Separator) + "meu_mod_local",
+		importsDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "depot",
+		importsDir, // raiz imports\ em si nao e um mod
+		extSrc,
+		siblingSrc,
 		`\\.\PhysicalDrive0`,
 		`\\?\C:\Windows`,
 		`\\servidor\share\mod`,
-		filepath.Join(e.dir, "NUL"),
-		filepath.Join(e.dir, "CON", "sub"),
-		extSrc + ":ads",
-		extSrc + "\x00bad",
+		filepath.Join(importsDir, "NUL"),
+		filepath.Join(importsDir, "CON", "sub"),
+		allowedSrc + ":ads",
+		allowedSrc + "\x00bad",
 	}
 	for _, p := range badPaths {
 		_, _, err := e.m.ImportLocal(ctx, "valid_slug", p, "")
@@ -454,7 +471,7 @@ func TestImportLocalHardenedValidation(t *testing.T) {
 		assert.Equal(t, cli.ExitUsage, cli.Code(err), "caminho %q deveria retornar ExitUsage", p)
 	}
 
-	// Origens dentro de DataDir, InstancesDir ou DepotDir sao bloqueadas.
+	// Origens dentro de DataDir (fora de imports\), InstancesDir ou DepotDir sao bloqueadas.
 	inData := filepath.Join(dataDir, "submod")
 	inInst := filepath.Join(instancesDir, "chernarus_1", "mod")
 	inDepot := filepath.Join(depotDir, "cache", "mod")
@@ -465,21 +482,21 @@ func TestImportLocalHardenedValidation(t *testing.T) {
 		assert.Equal(t, cli.ExitUsage, cli.Code(err))
 	}
 
-	// Arquivo comum (nao diretorio) e rejeitado.
-	fileOnly := filepath.Join(e.dir, "arquivo.txt")
+	// Arquivo comum (nao diretorio) dentro de imports\ e rejeitado.
+	fileOnly := filepath.Join(importsDir, "arquivo.txt")
 	require.NoError(t, os.WriteFile(fileOnly, []byte("x"), 0o640))
 	_, _, err := e.m.ImportLocal(ctx, "file_only", fileOnly, "")
 	require.Error(t, err)
 	assert.Equal(t, cli.ExitUsage, cli.Code(err))
 
-	// Junction no caminho ou dentro da arvore e rejeitada com ExitUsage.
-	juncRoot := filepath.Join(e.dir, "junc_root")
+	// Junction dentro de imports\ apontando para fora ou aninhada na arvore e rejeitada com ExitUsage.
+	juncRoot := filepath.Join(importsDir, "junc_root")
 	if jerr := depot.CreateJunction(juncRoot, extSrc); jerr == nil {
 		_, _, err = e.m.ImportLocal(ctx, "junc_root", juncRoot, "")
 		require.Error(t, err)
 		assert.Equal(t, cli.ExitUsage, cli.Code(err))
 
-		nestedParent := filepath.Join(e.dir, "mod_nested_junc")
+		nestedParent := filepath.Join(importsDir, "mod_nested_junc")
 		require.NoError(t, os.MkdirAll(filepath.Join(nestedParent, "addons"), 0o750))
 		require.NoError(t, depot.CreateJunction(filepath.Join(nestedParent, "escape"), extSrc))
 		_, _, err = e.m.ImportLocal(ctx, "junc_nested", nestedParent, "")
@@ -487,8 +504,8 @@ func TestImportLocalHardenedValidation(t *testing.T) {
 		assert.Equal(t, cli.ExitUsage, cli.Code(err))
 	}
 
-	// Origem externa valida e copiada para o deposito imutavel (nunca linkada diretamente).
-	id, ver, err := e.m.ImportLocal(ctx, "meu_mod_local", extSrc, "Meu Mod Local")
+	// Origem valida dentro de <DataDir>\imports\<pasta> e copiada para o deposito imutavel (nunca linkada diretamente).
+	id, ver, err := e.m.ImportLocal(ctx, "meu_mod_local", allowedSrc, "Meu Mod Local")
 	require.NoError(t, err)
 	assert.Equal(t, "local_meu_mod_local", id)
 	assert.Regexp(t, `^sha256-[0-9a-f]{16}$`, ver)
@@ -497,7 +514,7 @@ func TestImportLocalHardenedValidation(t *testing.T) {
 	assert.False(t, depot.IsJunction(publishedDir), "deposito deve conter copia real, nunca junction para a origem")
 
 	// Alterar a pasta de origem nao altera a versao publicada no deposito.
-	require.NoError(t, os.WriteFile(filepath.Join(extSrc, "addons", "a.pbo"), []byte("alterado"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(allowedSrc, "addons", "a.pbo"), []byte("alterado"), 0o640))
 	got, err := os.ReadFile(filepath.Join(publishedDir, "addons", "a.pbo"))
 	require.NoError(t, err)
 	assert.Equal(t, "conteudo-v1", string(got))
@@ -509,10 +526,10 @@ func TestDownloadBatchSingleInvocationPartialPublishAndFallback(t *testing.T) {
 	e.m.Queue.RegisterBatch("download_mod", jobs.DefaultMaxBatch, e.m.DownloadBatch)
 
 	invFile := filepath.Join(e.dir, "invocations.log")
-	t.Setenv("ORD_FAKE_WS_INVOCATIONS", invFile)
-	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(e.dir, "state"))
+	t.Setenv("FAKE_WS_INVOCATIONS", invFile)
+	t.Setenv("FAKE_STEAM_STATE", filepath.Join(e.dir, "state"))
 	// O mod 1564026768 falha uma vez no lote e deve recuperar via fallback individual.
-	t.Setenv("ORD_FAKE_WS_FAIL_ONCE_IDS", "1564026768")
+	t.Setenv("FAKE_WS_FAIL_ONCE_IDS", "1564026768")
 
 	ctx := context.Background()
 	ids := []string{"1559212036", "1564026768", "1565871491"}
@@ -552,8 +569,8 @@ func TestDownloadBatchFatalSteamGuardSkipsFallback(t *testing.T) {
 	e.m.Queue.RegisterBatch("download_mod", jobs.DefaultMaxBatch, e.m.DownloadBatch)
 
 	invFile := filepath.Join(e.dir, "invocations_guard.log")
-	t.Setenv("ORD_FAKE_WS_INVOCATIONS", invFile)
-	t.Setenv("ORD_FAKE_STEAM_MODE", "guard")
+	t.Setenv("FAKE_WS_INVOCATIONS", invFile)
+	t.Setenv("FAKE_STEAM_MODE", "guard")
 
 	ctx := context.Background()
 	r1, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod", RequestedBy: "admin"})

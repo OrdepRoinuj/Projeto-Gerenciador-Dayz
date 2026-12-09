@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -87,7 +88,7 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 	// retry curto e so chama ResumeThread apos a confirmacao no banco; se falhar, termina o processo.
 	res, err := proc.Spawn(proc.SpawnSpec{
 		Exe: prep.cmd.Exe, CommandLine: prep.cmd.CommandLine, Args: prep.cmd.Args,
-		Dir: prep.cmd.Dir, Affinity: prep.affinity, Suspended: true,
+		Dir: prep.cmd.Dir, Env: proc.FilteredEnv(os.Environ()), Affinity: prep.affinity, Suspended: true,
 	})
 	if err != nil {
 		inst.Status = StatusStopped

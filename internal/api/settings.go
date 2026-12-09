@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/logtail"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/rcon"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/settings"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
@@ -310,6 +313,10 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	redact := principalOf(r).RoleFor(id) < auth.RoleModerator
+	if redact {
+		data = redactLogBytes(data)
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(data) //nolint:gosec // log em texto puro com nosniff, nunca HTML
@@ -317,13 +324,100 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	flusher, _ := w.(http.Flusher)
+	var out io.Writer = w
+	var rw *redactingLogWriter
+	if redact {
+		rw = &redactingLogWriter{dst: w}
+		out = rw
+	}
 	flush := func() {
+		if rw != nil {
+			_ = rw.Flush()
+		}
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
 	flush()
-	_ = logtail.Follow(r.Context(), dir, kind, path, offset, w, flush, 500*time.Millisecond)
+	_ = logtail.Follow(r.Context(), dir, kind, path, offset, out, flush, 500*time.Millisecond)
+}
+
+// redactLogBytes aplica rcon.RedactServerMessage linha a linha preservando quebras de linha (\r\n ou \n)
+// e timestamps, espelhando a redacao de IPv4, IPv6 e GUIDs do console WebSocket (ADR-06).
+func redactLogBytes(data []byte) []byte {
+	if len(data) == 0 {
+		return data
+	}
+	var b strings.Builder
+	b.Grow(len(data))
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		var line []byte
+		hasNL := false
+		if i >= 0 {
+			line = data[:i]
+			data = data[i+1:]
+			hasNL = true
+		} else {
+			line = data
+			data = nil
+		}
+		hasCR := bytes.HasSuffix(line, []byte{'\r'})
+		if hasCR {
+			line = line[:len(line)-1]
+		}
+		b.WriteString(rcon.RedactServerMessage(string(line)))
+		if hasCR {
+			b.WriteByte('\r')
+		}
+		if hasNL {
+			b.WriteByte('\n')
+		}
+	}
+	return []byte(b.String())
+}
+
+// redactingLogWriter aplica rcon.RedactServerMessage linha a linha no modo follow=1.
+type redactingLogWriter struct {
+	dst io.Writer
+	buf bytes.Buffer
+}
+
+func (rw *redactingLogWriter) Write(p []byte) (int, error) {
+	rw.buf.Write(p)
+	for {
+		data := rw.buf.Bytes()
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			break
+		}
+		line := data[:idx]
+		hasCR := bytes.HasSuffix(line, []byte{'\r'})
+		if hasCR {
+			line = line[:len(line)-1]
+		}
+		redacted := rcon.RedactServerMessage(string(line))
+		rw.buf.Next(idx + 1)
+		if hasCR {
+			redacted += "\r\n"
+		} else {
+			redacted += "\n"
+		}
+		if _, err := io.WriteString(rw.dst, redacted); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (rw *redactingLogWriter) Flush() error {
+	if rw.buf.Len() == 0 {
+		return nil
+	}
+	rest := rw.buf.String()
+	rw.buf.Reset()
+	_, err := io.WriteString(rw.dst, rcon.RedactServerMessage(rest))
+	return err
 }
 
 // checkRConCommand recusa comandos vazios, longos ou com caracteres de controle (uma quebra de

@@ -71,10 +71,15 @@ func Spawn(spec SpawnSpec) (*SpawnResult, error) {
 	if spec.Exe == "" {
 		return nil, errors.New("proc: executavel e obrigatorio")
 	}
+	envSrc := spec.Env
+	if envSrc == nil {
+		envSrc = os.Environ()
+	}
 	cmd := &exec.Cmd{
 		Path:        spec.Exe,
 		Args:        append([]string{spec.Exe}, spec.Args...),
 		Dir:         spec.Dir,
+		Env:         FilteredEnv(envSrc),
 		SysProcAttr: &syscall.SysProcAttr{Setsid: true},
 		// Stdin/Stdout/Stderr nil: o os/exec liga os tres a /dev/null
 	}

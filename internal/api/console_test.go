@@ -183,6 +183,63 @@ func TestLogFilesAllowlistAndHistoricalRead(t *testing.T) {
 	}
 }
 
+func TestLogsRESTRedactsForViewerAndPreservesForModeratorAndAdmin(t *testing.T) {
+	handler, _, svc, _, _, profilesDir := newConsoleHarness(t, 15*time.Minute)
+	ctx := context.Background()
+
+	const (
+		ipv4 = "192.168.10.42:2304"
+		ipv6 = "[2001:db8::cafe]:2304"
+		guid = "0123456789abcdef0123456789abcdef"
+		ts1  = "14:22:05"
+		ts2  = "2026-12-09 14:22:09.123"
+	)
+	admContent := ts1 + ` | Player "Fulano" (id=` + guid + `) connected from ` + ipv4 + "\r\n" +
+		ts2 + ` | Player "Beltrano" connected from ` + ipv6 + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(profilesDir, "DayZServer_x64.ADM"), []byte(admContent), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(profilesDir, "DayZServer_x64.RPT"), []byte(admContent), 0o600))
+
+	mkTok := func(name string, role auth.Role) string {
+		u, _, err := svc.CreateUser(ctx, name, "SenhaSegura!1234", false)
+		require.NoError(t, err)
+		require.NoError(t, svc.SetRole(ctx, u.ID, "chernarus_1", role))
+		sess, err := svc.Login(ctx, name, "SenhaSegura!1234", "127.0.0.1")
+		require.NoError(t, err)
+		return sess.AccessToken
+	}
+	viewerTok := mkTok("log_viewer", auth.RoleViewer)
+	modTok := mkTok("log_mod", auth.RoleModerator)
+	adminTok := mkTok("log_admin", auth.RoleAdmin)
+
+	for _, query := range []string{
+		"/v1/instances/chernarus_1/logs?type=adm",
+		"/v1/instances/chernarus_1/logs?type=rpt",
+		"/v1/instances/chernarus_1/logs?file=DayZServer_x64.ADM",
+	} {
+		// Viewer recebe IPv4, IPv6 e GUID redigidos, mantendo timestamps intactos.
+		resp, body := doRec(t, handler, http.MethodGet, query, viewerTok, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, query)
+		got := string(body)
+		assert.NotContains(t, got, "192.168.10.42", query)
+		assert.NotContains(t, got, "2001:db8::cafe", query)
+		assert.NotContains(t, got, guid, query)
+		assert.Contains(t, got, "[redacted]", query)
+		assert.Contains(t, got, ts1, "timestamp HH:MM:SS preservado")
+		assert.Contains(t, got, ts2, "timestamp completo preservado")
+
+		// Moderator e Admin veem as linhas originais sem redacao.
+		for _, tok := range []string{modTok, adminTok} {
+			resp, body = doRec(t, handler, http.MethodGet, query, tok, nil)
+			require.Equal(t, http.StatusOK, resp.StatusCode, query)
+			got = string(body)
+			assert.Contains(t, got, ipv4, query)
+			assert.Contains(t, got, ipv6, query)
+			assert.Contains(t, got, guid, query)
+			assert.NotContains(t, got, "[redacted]", query)
+		}
+	}
+}
+
 func TestConsoleWSModeratorViewerConcurrencyAndGoleak(t *testing.T) {
 	// Captura goroutines pre-existentes (ex.: go-winio.ioCompletionProcessor de testes anteriores de Named Pipe)
 	// antes de criar o harness; t.Cleanup roda em ordem LIFO (fecha st/http.Server antes de checar goleak).

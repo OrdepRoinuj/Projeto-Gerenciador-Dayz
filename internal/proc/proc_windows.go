@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -88,6 +91,15 @@ func Spawn(spec SpawnSpec) (*SpawnResult, error) {
 		}
 	}
 
+	envSrc := spec.Env
+	if envSrc == nil {
+		envSrc = os.Environ()
+	}
+	envBlock, err := createEnvBlock(FilteredEnv(envSrc))
+	if err != nil {
+		return nil, err
+	}
+
 	base := uint32(windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW |
 		windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT)
 	if spec.Suspended {
@@ -95,11 +107,11 @@ func Spawn(spec SpawnSpec) (*SpawnResult, error) {
 	}
 	var pi windows.ProcessInformation
 	brokeAway := true
-	err = windows.CreateProcess(exe, cmdline, nil, nil, true, base|windows.CREATE_BREAKAWAY_FROM_JOB, nil, dir, &si.StartupInfo, &pi)
+	err = windows.CreateProcess(exe, cmdline, nil, nil, true, base|windows.CREATE_BREAKAWAY_FROM_JOB, envBlock, dir, &si.StartupInfo, &pi)
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		// O Job do daemon nao permite breakaway. Tenta sem; o chamador decide se aceita.
 		brokeAway = false
-		err = windows.CreateProcess(exe, cmdline, nil, nil, true, base, nil, dir, &si.StartupInfo, &pi)
+		err = windows.CreateProcess(exe, cmdline, nil, nil, true, base, envBlock, dir, &si.StartupInfo, &pi)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("proc: CreateProcess %s: %w", spec.Exe, err)
@@ -380,3 +392,41 @@ func (p *Process) Close() {
 
 // SameExe compara caminhos de executavel do jeito do NTFS.
 func SameExe(a, b string) bool { return strings.EqualFold(a, b) }
+
+// createEnvBlock monta um bloco de ambiente UTF-16 (CREATE_UNICODE_ENVIRONMENT) terminado por
+// duplo NUL, ordenado sem diferenciar maiusculas como exigido pelo CreateProcess do Windows.
+func createEnvBlock(env []string) (*uint16, error) {
+	if len(env) == 0 {
+		buf := []uint16{0, 0}
+		return &buf[0], nil
+	}
+	envKey := func(s string) string {
+		start := 0
+		if len(s) > 0 && s[0] == '=' {
+			start = 1
+		}
+		if idx := strings.IndexByte(s[start:], '='); idx >= 0 {
+			return strings.ToUpper(s[:start+idx])
+		}
+		return strings.ToUpper(s)
+	}
+	sorted := make([]string, len(env))
+	copy(sorted, env)
+	slices.SortFunc(sorted, func(a, b string) int {
+		return strings.Compare(envKey(a), envKey(b))
+	})
+	size := 1
+	for _, s := range sorted {
+		if strings.IndexByte(s, 0) >= 0 {
+			return nil, errors.New("proc: variavel de ambiente contem byte NUL")
+		}
+		size += len(s) + 1
+	}
+	block := make([]uint16, 0, size)
+	for _, s := range sorted {
+		block = append(block, utf16.Encode([]rune(s))...)
+		block = append(block, 0)
+	}
+	block = append(block, 0)
+	return &block[0], nil
+}

@@ -103,30 +103,39 @@ func TestLocalModsEndpointsRBACValidationAndAudit(t *testing.T) {
 	instAdmTok, _ := h.login("inst_admin", "senha-iadm-12345")
 	globalAdmTok, _ := h.login("global_admin", "senha-gadm-12345")
 
-	extSrc := filepath.Join(dir, "external_tweaks")
-	require.NoError(t, os.MkdirAll(filepath.Join(extSrc, "addons"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(extSrc, "addons", "tw.pbo"), []byte("payload-v1"), 0o640))
+	outsideSrc := filepath.Join(dir, "external_tweaks")
+	require.NoError(t, os.MkdirAll(filepath.Join(outsideSrc, "addons"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(outsideSrc, "addons", "tw.pbo"), []byte("payload-outside"), 0o640))
+
+	importsDir := filepath.Join(dataDir, "imports")
+	allowedSrc := filepath.Join(importsDir, "server_tweaks")
+	require.NoError(t, os.MkdirAll(filepath.Join(allowedSrc, "addons"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(allowedSrc, "addons", "tw.pbo"), []byte("payload-v1"), 0o640))
 
 	// 1. RBAC: moderator e admin apenas de instancia nao podem importar no deposito (403).
-	resp, _ := h.do("POST", "/v1/mods/local", modTok, api.LocalImport{Slug: "tw", Path: extSrc}, nil)
+	resp, _ := h.do("POST", "/v1/mods/local", modTok, api.LocalImport{Slug: "tw", Path: allowedSrc}, nil)
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
-	resp, _ = h.do("POST", "/v1/mods/local", instAdmTok, api.LocalImport{Slug: "tw", Path: extSrc}, nil)
+	resp, _ = h.do("POST", "/v1/mods/local", instAdmTok, api.LocalImport{Slug: "tw", Path: allowedSrc}, nil)
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 
-	// 2. Validacao endurecida: caminho dentro do DataDir/DepotDir ou com '..' retorna 400.
+	// 2. Validacao endurecida: caminho fora de <DataDir>\imports\, na raiz imports\, dentro do DepotDir ou com '..' retorna 400.
+	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "tw", Path: outsideSrc}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "tw", Path: importsDir}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	inDepot := filepath.Join(depotDir, "proibido")
 	require.NoError(t, os.MkdirAll(inDepot, 0o750))
 	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "tw", Path: inDepot}, nil)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "tw", Path: extSrc + string(filepath.Separator) + ".." + string(filepath.Separator) + "external_tweaks"}, nil)
+	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "tw", Path: allowedSrc + string(filepath.Separator) + ".." + string(filepath.Separator) + "server_tweaks"}, nil)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "Bad-Slug", Path: extSrc}, nil)
+	resp, _ = h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{Slug: "Bad-Slug", Path: allowedSrc}, nil)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 
-	// 3. Admin global importa mod local com sucesso (200) -> versao sha256-...
+	// 3. Admin global importa mod local de <DataDir>\imports\<pasta> com sucesso (200) -> versao sha256-...
 	resp, body := h.do("POST", "/v1/mods/local", globalAdmTok, api.LocalImport{
 		Slug: "server_tweaks",
-		Path: extSrc,
+		Path: allowedSrc,
 		Name: "Server Tweaks",
 	}, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))

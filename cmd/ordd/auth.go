@@ -39,15 +39,19 @@ func openAuthStore(cmd *cobra.Command, load loader, needBox bool) (*authEnv, err
 		return nil, err
 	}
 	var box *secrets.Box
+	var auditKey []byte
+	key, _, keyErr := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
 	if needBox {
-		key, _, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
-		if err != nil {
-			return nil, cli.WithCode(cli.ExitConfig, err)
+		if keyErr != nil {
+			return nil, cli.WithCode(cli.ExitConfig, keyErr)
 		}
 		box, err = secrets.NewBox(key)
 		if err != nil {
 			return nil, cli.WithCode(cli.ExitConfig, err)
 		}
+	}
+	if keyErr == nil {
+		auditKey, _ = audit.DeriveKey(key)
 	}
 	st, err := store.Open(cmd.Context(), cfg.DBPath)
 	if err != nil {
@@ -58,7 +62,7 @@ func openAuthStore(cmd *cobra.Command, load loader, needBox bool) (*authEnv, err
 		_ = st.Close()
 		return nil, cli.Codef(cli.ExitConfig, "banco com migracoes pendentes: rode 'ordd migrate up'")
 	}
-	return &authEnv{st: st, svc: newAuth(cfg, st, box), aud: audit.New(st), in: bufio.NewReader(cmd.InOrStdin())}, nil
+	return &authEnv{st: st, svc: newAuth(cfg, st, box), aud: audit.NewWithKey(st, auditKey), in: bufio.NewReader(cmd.InOrStdin())}, nil
 }
 
 func (e *authEnv) record(cmd *cobra.Command, action string, meta map[string]any) {

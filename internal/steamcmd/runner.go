@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 )
 
 const (
@@ -71,6 +74,8 @@ var (
 		{FailDownload, regexp.MustCompile(`(?i)ERROR!.*(download item|failed to install|download failed)`), true},
 	}
 	reSuccess         = regexp.MustCompile(`(?i)^Success[!.]`)
+	rePasswordPrompt  = regexp.MustCompile(`(?i)(?:^|\s)password\s*:$`)
+	reGuardPrompt     = regexp.MustCompile(`(?i)(?:steam guard code:|enter the steam guard|two-factor code:)`)
 	reWorkshopStart   = regexp.MustCompile(`(?i)downloading item\s+(\d+)`)
 	reWorkshopSuccess = regexp.MustCompile(`(?i)^Success\.\s+Downloaded item\s+(\d+)`)
 	reWorkshopErr     = regexp.MustCompile(`(?i)ERROR!.*?(?:download(?:ing)?\s+item|item)\s+(\d+)`)
@@ -234,12 +239,34 @@ type Result struct {
 	Attempts int
 }
 
+type stdinAuth struct {
+	password  string
+	guardCode string
+}
+
 // RunOnce executa uma unica vez (sem retentativas), respeitando a mesma trava de Run.
-// Usado para login interativo (LoginArgs): nunca publica argumentos nem saida no StreamBroker (ADR-05).
+// Nunca publica argumentos nem saida no StreamBroker (ADR-05).
 func (r *Runner) RunOnce(ctx context.Context, args []string, onLine func(Line)) (Result, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out, err := r.once(ctx, args, onLine, false, RunMeta{})
+	out, err := r.once(ctx, args, onLine, false, RunMeta{}, stdinAuth{})
+	return Result{Output: out, Attempts: 1}, err
+}
+
+// RunLogin executa o login interativo do SteamCMD enviando a senha (e opcionalmente o codigo
+// Steam Guard) exclusivamente pelo stdin ao detectar o prompt correspondente, nunca nos argumentos
+// de linha de comando (evita exposicao na lista de processos do Windows). Permanece totalmente
+// silencioso no StreamBroker e nunca registra credenciais em logs ou erros (ADR-05).
+func (r *Runner) RunLogin(ctx context.Context, user, password, guardCode string, onLine func(Line)) (Result, error) {
+	if strings.ContainsAny(password, "\r\n") {
+		return Result{}, &Error{Code: FailLogin, Line: "senha contem caracteres de quebra de linha invalidos"}
+	}
+	if strings.ContainsAny(guardCode, "\r\n") {
+		return Result{}, &Error{Code: FailSteamGuard, Line: "codigo Steam Guard contem caracteres invalidos"}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out, err := r.once(ctx, LoginArgs(user), onLine, false, RunMeta{}, stdinAuth{password: password, guardCode: guardCode})
 	return Result{Output: out, Attempts: 1}, err
 }
 
@@ -294,7 +321,7 @@ func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Res
 			case <-t.C:
 			}
 		}
-		out, err := r.once(ctx, args, onLine, emitStream, meta)
+		out, err := r.once(ctx, args, onLine, emitStream, meta, stdinAuth{})
 		if err == nil {
 			if emitStream {
 				r.publish(StreamEvent{
@@ -321,9 +348,19 @@ func (r *Runner) Run(ctx context.Context, args []string, onLine func(Line)) (Res
 	return Result{Attempts: maxRetries + 1}, last
 }
 
-func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emitStream bool, meta RunMeta) (string, error) {
+func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emitStream bool, meta RunMeta, auth stdinAuth) (string, error) {
 	cmd := exec.CommandContext(ctx, r.Path, args...) //nolint:gosec // o caminho vem de ORD_STEAMCMD_PATH e os argumentos sao montados aqui
+	cmd.Env = proc.FilteredEnv(os.Environ())
 	cmd.WaitDelay = 10 * time.Second
+	var stdin io.WriteCloser
+	if auth.password != "" || auth.guardCode != "" {
+		var serr error
+		stdin, serr = cmd.StdinPipe()
+		if serr != nil {
+			return "", fmt.Errorf("steamcmd: abrindo stdin: %w", serr)
+		}
+		defer func() { _ = stdin.Close() }()
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", err
@@ -347,9 +384,52 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 	var all strings.Builder
 	var fail *Error
 	success := false
+	passwordSent := false
+	guardSent := false
+	sawCachedMissing := false
+
+	scrubAuth := func(s string) string {
+		if auth.password != "" {
+			s = strings.ReplaceAll(s, auth.password, redactedToken)
+		}
+		if len(auth.guardCode) >= 3 {
+			s = strings.ReplaceAll(s, auth.guardCode, redactedToken)
+		}
+		return s
+	}
+
+	tryAnswerPrompt := func(text string) bool {
+		if stdin == nil {
+			return false
+		}
+		trimmed := strings.TrimSpace(text)
+		if auth.password != "" && !passwordSent && rePasswordPrompt.MatchString(trimmed) {
+			passwordSent = true
+			if _, werr := io.WriteString(stdin, auth.password+"\n"); werr != nil {
+				fail = &Error{Code: FailAuthRequired, Line: "falha ao enviar credencial via stdin"}
+				return false
+			}
+			touch()
+			return true
+		}
+		if auth.guardCode != "" && !guardSent && reGuardPrompt.MatchString(trimmed) {
+			guardSent = true
+			if _, werr := io.WriteString(stdin, auth.guardCode+"\n"); werr != nil {
+				fail = &Error{Code: FailSteamGuard, Line: "falha ao enviar codigo Steam Guard via stdin"}
+				return false
+			}
+			touch()
+			return true
+		}
+		return false
+	}
+
 	handle := func(text string) {
-		text = strings.TrimSpace(text)
+		text = scrubAuth(strings.TrimSpace(text))
 		if text == "" {
+			return
+		}
+		if tryAnswerPrompt(text) {
 			return
 		}
 		if captureOutput && all.Len()+len(text)+1 <= maxCapturedOutputBytes {
@@ -364,7 +444,13 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 			success = true
 		}
 		if fail == nil {
-			fail = classify(text)
+			if f := classify(text); f != nil {
+				if f.Code == FailAuthRequired && auth.password != "" && !passwordSent {
+					sawCachedMissing = true
+				} else {
+					fail = f
+				}
+			}
 		}
 		if emitStream {
 			var prog *float64
@@ -385,8 +471,8 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 		}
 	}
 
-	// Leitura manual em vez de bufio.Scanner: o prompt do Steam Guard chega sem quebra de linha
-	// e o SteamCMD fica esperando o codigo no stdin; precisamos ver a linha incompleta.
+	// Leitura manual em vez de bufio.Scanner: os prompts de senha e Steam Guard chegam sem quebra
+	// de linha e o SteamCMD fica esperando no stdin; precisamos ver a linha incompleta.
 	buf := make([]byte, 32*1024)
 	var pending []byte
 	for {
@@ -404,9 +490,14 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 			pending = pending[i+1:]
 		}
 		if fail == nil && len(pending) > 0 {
-			if f := classify(strings.TrimSpace(string(pending))); f != nil && isPrompt(f.Code) {
-				handle(string(pending))
+			trimmed := strings.TrimSpace(string(pending))
+			if tryAnswerPrompt(trimmed) {
 				pending = nil
+			} else if f := classify(trimmed); f != nil && isPrompt(f.Code) {
+				if f.Code != FailAuthRequired || auth.password == "" || passwordSent {
+					handle(string(pending))
+					pending = nil
+				}
 			}
 		}
 		if fail != nil && isPrompt(fail.Code) {
@@ -418,6 +509,9 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 			handle(string(pending))
 			break
 		}
+	}
+	if stdin != nil {
+		_ = stdin.Close()
 	}
 	_, _ = io.Copy(io.Discard, stdout)
 	err = cmd.Wait()
@@ -437,6 +531,9 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 	if fail != nil {
 		fail.ExitCode = exitCode(err)
 		return out, fail
+	}
+	if err != nil && sawCachedMissing && !passwordSent {
+		return out, &Error{Code: FailAuthRequired, ExitCode: exitCode(err), Transient: false}
 	}
 	if err != nil || (needSuccess && !success) {
 		return out, &Error{Code: FailUnknown, ExitCode: exitCode(err), Transient: false}
@@ -520,6 +617,7 @@ func (r *Runner) RunWorkshopBatch(
 	}
 
 	cmd := exec.CommandContext(ctx, r.Path, args...) //nolint:gosec // o caminho vem de ORD_STEAMCMD_PATH e os argumentos sao montados aqui
+	cmd.Env = proc.FilteredEnv(os.Environ())
 	cmd.WaitDelay = 10 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -691,12 +789,8 @@ func WorkshopDownloadBatchArgs(cacheDir, user string, workshopIDs []string) []st
 	return append(args, "+quit")
 }
 
-// LoginArgs faz login interativo (ord steam auth). A senha so existe em memoria e na linha de
-// comando do processo do SteamCMD durante o login; nunca vai para log, auditoria ou payload.
-func LoginArgs(user, password, guardCode string) []string {
-	a := []string{"+login", user, password}
-	if guardCode != "" {
-		a = append(a, guardCode)
-	}
-	return append(a, "+quit")
+// LoginArgs monta os argumentos de login interativo (ord steam auth) sem senha nem codigo
+// Steam Guard na linha de comando: as credenciais sao enviadas pelo stdin em Runner.RunLogin.
+func LoginArgs(user string) []string {
+	return []string{"+login", user, "+quit"}
 }

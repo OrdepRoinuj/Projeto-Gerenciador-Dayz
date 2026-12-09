@@ -735,15 +735,31 @@ func (m *Manager) Versions(ctx context.Context, workshopID string) ([]dbq.ModVer
 	return m.Store.R.ListModVersions(ctx, workshopID)
 }
 
-// ImportLocal copia uma pasta para o deposito como local_<slug>/sha256-<hash> (spec §4.3).
-// Reimportar com conteudo novo cria outra versao; a origem nunca e vinculada a uma instancia.
+// ImportLocal copia uma pasta dentro de <ORD_DATA_DIR>\imports\ para o deposito como
+// local_<slug>/sha256-<hash> (spec §4.3). Reimportar com conteudo novo cria outra versao;
+// a origem nunca e vinculada a uma instancia.
 func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (string, string, error) {
+	if m.Cfg == nil || strings.TrimSpace(m.Cfg.DataDir) == "" {
+		return "", "", usage("ORD_DATA_DIR nao configurado para importacao de mods locais")
+	}
+	importsRoot := filepath.Clean(filepath.Join(m.Cfg.DataDir, "imports"))
+	return m.importLocal(ctx, importsRoot, slug, path, name, false)
+}
+
+// ImportLocalFromRoot copia uma pasta localizada estritamente dentro de allowedRoot (usado pela
+// migracao Omega autenticada com MFA, cuja raiz de servidor ja foi validada contra traversal e
+// reparse points). Mantem o bloqueio contra DataDir, InstancesDir e DepotDir.
+func (m *Manager) ImportLocalFromRoot(ctx context.Context, allowedRoot, slug, path, name string) (string, string, error) {
+	return m.importLocal(ctx, allowedRoot, slug, path, name, true)
+}
+
+func (m *Manager) importLocal(ctx context.Context, allowedRoot, slug, path, name string, blockDataDir bool) (string, string, error) {
 	slug = strings.TrimSpace(slug)
 	name = strings.TrimSpace(name)
 	if !localSlugRe.MatchString(slug) {
 		return "", "", usage("slug local %q invalido (use ^[a-z0-9_]{2,40}$)", slug)
 	}
-	cleanPath, err := m.validateLocalSourcePath(path)
+	cleanPath, err := m.validateLocalSourcePath(path, allowedRoot, blockDataDir)
 	if err != nil {
 		return "", "", err
 	}
@@ -774,7 +790,7 @@ func (m *Manager) ImportLocal(ctx context.Context, slug, path, name string) (str
 	return id, version, nil
 }
 
-func (m *Manager) validateLocalSourcePath(raw string) (string, error) {
+func (m *Manager) validateLocalSourcePath(raw, allowedRoot string, blockDataDir bool) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", usage("caminho da pasta local e obrigatorio")
@@ -811,18 +827,43 @@ func (m *Manager) validateLocalSourcePath(raw string) (string, error) {
 		return "", usage("--path precisa ser absoluto")
 	}
 	clean := filepath.Clean(raw)
+	allowedRoot = strings.TrimSpace(allowedRoot)
+	if allowedRoot == "" || !filepath.IsAbs(allowedRoot) {
+		return "", usage("raiz permitida para importacao de mod local e invalida")
+	}
+	cleanRoot := filepath.Clean(allowedRoot)
+	if !isStrictlyWithinPath(cleanRoot, clean) {
+		return "", usage("pasta de origem deve estar dentro de %s", cleanRoot)
+	}
 	if err := checkNoReparseInPath(clean); err != nil {
 		return "", err
 	}
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return "", usage("pasta raiz de importacao %s nao existe ou e inacessivel", cleanRoot)
+	}
+	realTarget, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", usage("pasta %s nao existe", clean)
+	}
+	if !isStrictlyWithinPath(realRoot, realTarget) {
+		return "", usage("pasta de origem escapa da raiz permitida (%s)", cleanRoot)
+	}
 	if m.Cfg != nil {
-		for _, blocked := range []struct {
+		blockedDirs := []struct {
 			label string
 			dir   string
 		}{
-			{label: "DataDir", dir: m.Cfg.DataDir},
 			{label: "InstancesDir", dir: m.Cfg.InstancesDir},
 			{label: "DepotDir", dir: m.Cfg.DepotDir},
-		} {
+		}
+		if blockDataDir {
+			blockedDirs = append(blockedDirs, struct {
+				label string
+				dir   string
+			}{label: "DataDir", dir: m.Cfg.DataDir})
+		}
+		for _, blocked := range blockedDirs {
 			if isSameOrWithinPath(blocked.dir, clean) {
 				return "", usage("pasta de origem nao pode estar dentro de %s (%s)", blocked.label, blocked.dir)
 			}
@@ -921,6 +962,32 @@ func isSameOrWithinPath(base, target string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func isStrictlyWithinPath(base, target string) bool {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	absBase = filepath.Clean(absBase)
+	absTarget = filepath.Clean(absTarget)
+	if runtime.GOOS == "windows" {
+		absBase = strings.ToLower(absBase)
+		absTarget = strings.ToLower(absTarget)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (m *Manager) recordVersion(ctx context.Context, id, version string, pub depot.Published) error {
@@ -1234,8 +1301,9 @@ func (m *Manager) Auth(ctx context.Context, user, password, guardCode string) (A
 	if password == "" {
 		return AuthResult{}, usage("a senha e obrigatoria")
 	}
-	// Sem retentativas: repetir login pode bloquear a conta. Usa a mesma trava da fila do SteamCMD.
-	_, err := m.Runner.RunOnce(ctx, steamcmd.LoginArgs(user, password, guardCode), nil)
+	// Sem retentativas: repetir login pode bloquear a conta. Usa a mesma trava da fila do SteamCMD
+	// e envia senha/Steam Guard exclusivamente via stdin (nunca nos argumentos de processo).
+	_, err := m.Runner.RunLogin(ctx, user, password, guardCode, nil)
 	var se *steamcmd.Error
 	switch {
 	case err == nil:

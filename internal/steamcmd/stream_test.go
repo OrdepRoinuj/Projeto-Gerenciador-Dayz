@@ -92,11 +92,12 @@ func TestStreamBrokerBackpressureAndConcurrency(t *testing.T) {
 }
 
 func TestSanitizeArgs(t *testing.T) {
-	// LoginArgs mascara senha e Steam Guard mantendo apenas a conta.
-	got := steamcmd.SanitizeArgs(steamcmd.LoginArgs("dono_dayz", "MinhaSenha!99", "ABCDE"))
+	// Argumentos com senha/Steam Guard apos +login (defesa em profundidade) sao mascarados mantendo apenas a conta.
+	got := steamcmd.SanitizeArgs([]string{"+login", "dono_dayz", "MinhaSenha!99", "ABCDE", "+quit"})
 	assert.Equal(t, "+login dono_dayz [redacted] [redacted] +quit", got)
 	assert.NotContains(t, got, "MinhaSenha!99")
 	assert.NotContains(t, got, "ABCDE")
+	assert.Equal(t, []string{"+login", "dono_dayz", "+quit"}, steamcmd.LoginArgs("dono_dayz"))
 
 	// Comandos normais da fila continuam legiveis.
 	upd := steamcmd.SanitizeArgs(steamcmd.AppUpdateArgs(`C:\Program Files\DayZ\server`, "223350", "dono_dayz", true))
@@ -255,18 +256,18 @@ func TestRunnerRunOnceAndLoginArgsNeverLeakCredentialsToStream(t *testing.T) {
 	r := fakeRunner(t, "ok")
 	r.Stream = b
 
-	// Login bem-sucedido via RunOnce nao publica nada no StreamBroker.
-	_, err := r.RunOnce(context.Background(), steamcmd.LoginArgs("dono_dayz", "SenhaSuperSecreta", "12345"), nil)
+	// Login bem-sucedido via RunLogin (senha via stdin) nao publica nada no StreamBroker.
+	_, err := r.RunLogin(context.Background(), "dono_dayz", "SenhaSuperSecreta", "12345", nil)
 	require.NoError(t, err)
-	assert.Empty(t, b.Snapshot(), "RunOnce nao deve publicar argumentos nem saida no broker")
+	assert.Empty(t, b.Snapshot(), "RunLogin nao deve publicar argumentos nem saida no broker")
 
-	// Login recusado via RunOnce tambem nao publica nada.
-	_, err = r.RunOnce(context.Background(), steamcmd.LoginArgs("dono_dayz", "errada", "99999"), nil)
+	// Login recusado via RunLogin tambem nao publica nada.
+	_, err = r.RunLogin(context.Background(), "dono_dayz", "errada", "99999", nil)
 	require.Error(t, err)
 	assert.Empty(t, b.Snapshot())
 
-	// Defesa em profundidade: mesmo se LoginArgs fosse passado a Run, nada e vazado no broker.
-	_, err = r.Run(context.Background(), steamcmd.LoginArgs("dono_dayz", "OutraSenhaSecreta", "12345"), nil)
+	// Defesa em profundidade: mesmo se argumentos com segredo apos +login fossem passados a Run, nada e vazado no broker.
+	_, err = r.Run(context.Background(), []string{"+login", "dono_dayz", "OutraSenhaSecreta", "12345", "+quit"}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, b.Snapshot(), "comandos com segredo apos +login nunca entram no stream")
 }

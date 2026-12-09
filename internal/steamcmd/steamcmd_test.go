@@ -84,9 +84,9 @@ func fakeRunner(t *testing.T, mode string) *steamcmd.Runner {
 	t.Helper()
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	t.Setenv("ORD_FAKE_STEAMCMD", "1")
-	t.Setenv("ORD_FAKE_STEAM_MODE", mode)
-	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(t.TempDir(), "state"))
+	t.Setenv("FAKE_STEAMCMD", "1")
+	t.Setenv("FAKE_STEAM_MODE", mode)
+	t.Setenv("FAKE_STEAM_STATE", filepath.Join(t.TempDir(), "state"))
 	return &steamcmd.Runner{Path: exe, Retries: 2, Backoff: 50 * time.Millisecond}
 }
 
@@ -175,14 +175,14 @@ func TestDynamicRetriesFuncAndRace(t *testing.T) {
 	assert.Equal(t, 1, res.Attempts)
 
 	// Atualiza dinamicamente para 2 retentativas sem recriar o Runner (resetando estado do fake).
-	t.Setenv("ORD_FAKE_STEAM_STATE", filepath.Join(t.TempDir(), "state2"))
+	t.Setenv("FAKE_STEAM_STATE", filepath.Join(t.TempDir(), "state2"))
 	dynamicRetries.Store(2)
 	res, err = r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, res.Attempts)
 
 	// Leitura dinamica concorrente sob -race: alterando retries enquanto Run executa.
-	t.Setenv("ORD_FAKE_STEAM_MODE", "ok")
+	t.Setenv("FAKE_STEAM_MODE", "ok")
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -215,7 +215,7 @@ func TestWorkshopDownloadBatchArgsAndPartialFailure(t *testing.T) {
 	r := fakeRunner(t, "ok")
 	broker := steamcmd.NewStreamBroker()
 	r.SetStream(broker)
-	t.Setenv("ORD_FAKE_WS_FAIL_IDS", "200")
+	t.Setenv("FAKE_WS_FAIL_IDS", "200")
 
 	cache := filepath.Join(t.TempDir(), "cache")
 	jobByMod := map[string]string{"100": "J1", "200": "J2", "300": "J3"}
@@ -275,4 +275,77 @@ func TestC10InactivityWatchdogKillsHungSteamCMD(t *testing.T) {
 	assert.Equal(t, steamcmd.FailTimeout, se.Code)
 	assert.Contains(t, se.Line, "watchdog de inatividade")
 	assert.Less(t, time.Since(start), 5*time.Second, "watchdog deve destravar o SteamCMD congelado rapidamente")
+}
+
+func TestRunFiltersORDEnvVarsAndPreservesSystemVars(t *testing.T) {
+	r := fakeRunner(t, "ok")
+	envFile := filepath.Join(t.TempDir(), "steamcmd_env.txt")
+	t.Setenv("FAKE_STEAM_ENV_FILE", envFile)
+	t.Setenv("ORD_JWT_SECRET", "steamcmd-jwt-nao-herdar")
+	t.Setenv("ORD_MASTER_KEY", "steamcmd-master-nao-herdar")
+	t.Setenv("ord_cli_api_key", "ord_sk_nao_herdar")
+
+	_, err := r.Run(context.Background(), steamcmd.AppInfoArgs("223350", ""), nil)
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(envFile)
+	require.NoError(t, err)
+	envText := string(raw)
+	assert.NotContains(t, envText, "ORD_JWT_SECRET")
+	assert.NotContains(t, envText, "steamcmd-jwt-nao-herdar")
+	assert.NotContains(t, envText, "ORD_MASTER_KEY")
+	assert.NotContains(t, strings.ToLower(envText), "ord_cli_api_key=")
+	assert.Contains(t, strings.ToUpper(envText), "PATH=")
+}
+
+func TestRunLoginSendsPasswordAndGuardViaStdinNotArgv(t *testing.T) {
+	r := fakeRunner(t, "ok")
+	broker := steamcmd.NewStreamBroker()
+	r.SetStream(broker)
+
+	argsFile := filepath.Join(t.TempDir(), "steamcmd_args.txt")
+	t.Setenv("FAKE_STEAM_ARGS_FILE", argsFile)
+	t.Setenv("FAKE_STEAM_CACHED_MSG", "1")
+
+	const secretPW = "MinhaSenhaUltraSecreta!2026"
+	var seenLines []string
+	res, err := r.RunLogin(context.Background(), "dono_dayz", secretPW, "", func(l steamcmd.Line) {
+		seenLines = append(seenLines, l.Text)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Attempts)
+	assert.Empty(t, broker.Snapshot(), "RunLogin deve permanecer totalmente silencioso no StreamBroker")
+
+	rawArgs, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	assert.Equal(t, "+login\ndono_dayz\n+quit", strings.TrimSpace(string(rawArgs)), "senha nunca pode ir na linha de comando")
+	assert.NotContains(t, string(rawArgs), secretPW)
+	assert.NotContains(t, strings.Join(seenLines, "\n"), secretPW)
+
+	// Senha incorreta via stdin retorna FailLogin sem vazar senha no erro nem no StreamBroker.
+	_, err = r.RunLogin(context.Background(), "dono_dayz", "errada", "", nil)
+	var se *steamcmd.Error
+	require.ErrorAs(t, err, &se)
+	assert.Equal(t, steamcmd.FailLogin, se.Code)
+	assert.NotContains(t, err.Error(), "errada")
+	assert.Empty(t, broker.Snapshot())
+
+	// Steam Guard via stdin: sem codigo retorna FailSteamGuard; com "12345" autentica sem colocar codigo em argv.
+	t.Setenv("FAKE_STEAM_MODE", "needguard")
+	_, err = r.RunLogin(context.Background(), "dono_dayz", secretPW, "", nil)
+	require.ErrorAs(t, err, &se)
+	assert.Equal(t, steamcmd.FailSteamGuard, se.Code)
+
+	_, err = r.RunLogin(context.Background(), "dono_dayz", secretPW, "12345", nil)
+	require.NoError(t, err)
+	rawArgs, err = os.ReadFile(argsFile)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawArgs), secretPW)
+	assert.NotContains(t, string(rawArgs), "12345")
+	assert.Empty(t, broker.Snapshot())
+
+	// Rejeita quebra de linha na senha para evitar injecao de comandos no stdin.
+	_, err = r.RunLogin(context.Background(), "dono_dayz", "abc\n+quit", "", nil)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "abc")
 }

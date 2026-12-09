@@ -183,7 +183,7 @@ func secretsRotate(cmd *cobra.Command, cfg *config.Config, resume, yes bool) err
 		if err != nil {
 			return err
 		}
-		recordSecretsStore(ctx, st, "secrets.rotate_resume", map[string]any{"result": msg})
+		recordSecretsStore(ctx, st, cfg, "secrets.rotate_resume", map[string]any{"result": msg})
 		fmt.Fprintf(w, "rotacao %s\n", msg)
 		return nil
 	}
@@ -202,7 +202,7 @@ func secretsRotate(cmd *cobra.Command, cfg *config.Config, resume, yes bool) err
 	if err != nil {
 		return err
 	}
-	recordSecretsStore(ctx, st, "secrets.rotate_master_key", map[string]any{"source": src.Kind, "values": n})
+	recordSecretsStore(ctx, st, cfg, "secrets.rotate_master_key", map[string]any{"source": src.Kind, "values": n})
 	fmt.Fprintf(w, "chave mestra trocada (%s); %d segredo(s) recifrado(s)\n", src.Kind, n)
 	return nil
 }
@@ -282,8 +282,14 @@ func osActor() string {
 	return "console"
 }
 
-func recordSecretsStore(ctx context.Context, st *store.Store, action string, meta map[string]any) {
-	_ = audit.New(st).Record(ctx, audit.Entry{ActorType: audit.ActorLocalCLI, ActorID: osActor(), ActorIP: "local",
+func recordSecretsStore(ctx context.Context, st *store.Store, cfg *config.Config, action string, meta map[string]any) {
+	var auditKey []byte
+	if cfg != nil {
+		if key, _, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey)); err == nil {
+			auditKey, _ = audit.DeriveKey(key)
+		}
+	}
+	_ = audit.NewWithKey(st, auditKey).Record(ctx, audit.Entry{ActorType: audit.ActorLocalCLI, ActorID: osActor(), ActorIP: "local",
 		Action: action, Result: audit.ResultSuccess, Metadata: meta})
 }
 
@@ -293,5 +299,5 @@ func recordSecrets(cmd *cobra.Command, cfg *config.Config, action string, meta m
 		return
 	}
 	defer func() { _ = st.Close() }()
-	recordSecretsStore(cmd.Context(), st, action, meta)
+	recordSecretsStore(cmd.Context(), st, cfg, action, meta)
 }

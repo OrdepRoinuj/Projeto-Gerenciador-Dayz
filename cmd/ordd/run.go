@@ -153,7 +153,11 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		}
 	}
 	al := &alerts.Service{URL: cfg.DiscordWebhookURL, Store: st, Log: log.With("component", "alerts")}
-	aud := audit.New(st)
+	aud, err := audit.NewFromMasterKey(st, key)
+	if err != nil {
+		_ = st.Close()
+		return fail(cli.ExitConfig, err)
+	}
 	// Acontecimentos do supervisor sem mudanca de status (ex.: restart por memoria): auditoria + alerta.
 	var cs *content.Service
 	var onEventRef func(id, action string, meta map[string]any)

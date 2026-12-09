@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/doctor"
@@ -184,4 +185,38 @@ func TestDoctorLegacyJunctionMigrationStoppedVsRunning(t *testing.T) {
 	fs = doctor.Run(ctx, cfg, st, doctor.Options{ListRules: func(context.Context) ([]firewall.AppRule, error) { return nil, nil }})
 	f, _ = find(fs, "junctions")
 	assert.Equal(t, doctor.OK, f.Level)
+}
+
+func TestDoctorVerifiesHybridLegacyAndHMACAuditChain(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	key, err := secrets.GenerateKey()
+	require.NoError(t, err)
+	cfg := &config.Config{DataDir: root, DBPath: filepath.Join(root, "ord.db"), Env: "development", MasterKey: hex.EncodeToString(key)}
+	st, err := store.Open(ctx, cfg.DBPath)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	// Registro legado SHA-256 + registro novo assinado com HMAC derivado da master_key.
+	require.NoError(t, audit.New(st).Record(ctx, audit.Entry{ActorType: audit.ActorSystem, ActorID: "ordd", Action: "legacy.evt", Result: audit.ResultSuccess}))
+	hmacAud, err := audit.NewFromMasterKey(st, key)
+	require.NoError(t, err)
+	require.NoError(t, hmacAud.Record(ctx, audit.Entry{ActorType: audit.ActorSystem, ActorID: "ordd", Action: "hmac.evt", Result: audit.ResultSuccess}))
+
+	fs := doctor.Run(ctx, cfg, st, doctor.Options{})
+	f, ok := find(fs, "audit_chain")
+	require.True(t, ok)
+	assert.Equal(t, doctor.OK, f.Level, f.Message)
+	assert.Contains(t, f.Message, "2 linhas")
+
+	// Com outra master_key, o doctor deve detectar falha na assinatura HMAC.
+	otherKey, err := secrets.GenerateKey()
+	require.NoError(t, err)
+	cfgWrong := &config.Config{DataDir: root, DBPath: cfg.DBPath, Env: "development", MasterKey: hex.EncodeToString(otherKey)}
+	fsWrong := doctor.Run(ctx, cfgWrong, st, doctor.Options{})
+	fWrong, ok := find(fsWrong, "audit_chain")
+	require.True(t, ok)
+	assert.Equal(t, doctor.Error, fWrong.Level, fWrong.Message)
 }

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,9 +20,14 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 )
 
-// O proprio binario de teste serve de processo filho: com ORD_PROC_HELPER=1 ele so dorme.
+// O proprio binario de teste serve de processo filho: com TEST_PROC_HELPER=1 ele so dorme
+// (ou grava seu ambiente em TEST_PROC_ENV_OUT quando definido).
 func TestMain(m *testing.M) {
-	if os.Getenv("ORD_PROC_HELPER") == "1" {
+	if os.Getenv("TEST_PROC_HELPER") == "1" {
+		if out := os.Getenv("TEST_PROC_ENV_OUT"); out != "" {
+			_ = os.WriteFile(out, []byte(strings.Join(os.Environ(), "\n")), 0o600)
+			os.Exit(0)
+		}
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
 	}
@@ -31,7 +38,7 @@ func spawnHelper(t *testing.T, affinity uint64) *proc.SpawnResult {
 	t.Helper()
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	t.Setenv("ORD_PROC_HELPER", "1") // herdado pelo filho
+	t.Setenv("TEST_PROC_HELPER", "1") // herdado pelo filho
 	res, err := proc.Spawn(proc.SpawnSpec{
 		Exe: exe, CommandLine: fmt.Sprintf("%q -test.run=^$", exe), Dir: os.TempDir(), Affinity: affinity,
 	})
@@ -143,4 +150,40 @@ func TestC9OpenAccessDeniedMapsToErrMismatch(t *testing.T) {
 		Exe:       `C:\ToxicLoopZ\instances\i1\server\DayZServer_x64.exe`,
 	})
 	require.ErrorIs(t, err, proc.ErrMismatch)
+}
+
+func TestSpawnFiltersORDEnvVarsAndPreservesSystemVars(t *testing.T) {
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	envOut := filepath.Join(t.TempDir(), "child_env.txt")
+	t.Setenv("TEST_PROC_HELPER", "1")
+	t.Setenv("TEST_PROC_ENV_OUT", envOut)
+	t.Setenv("ORD_JWT_SECRET", "segredo-jwt-nao-herdar")
+	t.Setenv("ORD_DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/secret")
+	t.Setenv("ORD_CLI_API_KEY", "ord_sk_nao_herdar")
+	t.Setenv("ord_master_key", "0123456789abcdef")
+
+	res, err := proc.Spawn(proc.SpawnSpec{
+		Exe:         exe,
+		CommandLine: fmt.Sprintf("%q -test.run=^$", exe),
+		Dir:         os.TempDir(),
+	})
+	require.NoError(t, err)
+	defer res.Process.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = res.Process.Wait(ctx)
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(envOut)
+	require.NoError(t, err)
+	envText := string(raw)
+	assert.NotContains(t, envText, "ORD_JWT_SECRET")
+	assert.NotContains(t, envText, "segredo-jwt-nao-herdar")
+	assert.NotContains(t, envText, "ORD_DISCORD_WEBHOOK_URL")
+	assert.NotContains(t, envText, "ORD_CLI_API_KEY")
+	assert.NotContains(t, strings.ToLower(envText), "ord_master_key=")
+	assert.Contains(t, strings.ToUpper(envText), "PATH=")
+	assert.Contains(t, strings.ToUpper(envText), "SYSTEMROOT=")
 }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -171,6 +172,16 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// canSeeJob aplica o filtro de escopo RBAC a um job:
+// - jobs vinculados a uma instancia (instance_id != ""): exige papel >= Viewer naquela instancia;
+// - jobs globais sem instancia (instance_id == nil ou ""): exige papel global >= Viewer.
+func canSeeJob(p auth.Principal, instanceID *string) bool {
+	if instanceID != nil && *instanceID != "" {
+		return p.CanSee(*instanceID)
+	}
+	return p.Global >= auth.RoleViewer
+}
+
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	queue := r.URL.Query().Get("queue")
 	if queue == "" {
@@ -180,14 +191,25 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	list, err := s.Store.R.ListRecentJobs(r.Context(), dbq.ListRecentJobsParams{Queue: queue, Limit: int64(limit)})
+	p := principalOf(r)
+	fetchLimit := limit
+	if p.Global < auth.RoleViewer && fetchLimit < 500 {
+		fetchLimit = 500
+	}
+	list, err := s.Store.R.ListRecentJobs(r.Context(), dbq.ListRecentJobsParams{Queue: queue, Limit: int64(fetchLimit)})
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	out := make([]Job, 0, len(list))
+	out := make([]Job, 0, min(len(list), limit))
 	for _, j := range list {
+		if !canSeeJob(p, j.InstanceID) {
+			continue
+		}
 		out = append(out, toJob(j))
+		if len(out) >= limit {
+			break
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -196,6 +218,16 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	j, err := s.Store.R.GetJob(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, cli.Codef(cli.ExitUsage, "job %s nao existe", r.PathValue("id")))
+		return
+	}
+	if !canSeeJob(principalOf(r), j.InstanceID) {
+		instID := ""
+		if j.InstanceID != nil {
+			instID = *j.InstanceID
+		}
+		err := cli.Codef(cli.ExitAuth, "permissao insuficiente para visualizar este job")
+		s.recordDenied(r, instID, "GET /v1/jobs/{id}", err)
+		writeErr(w, err)
 		return
 	}
 	out := toJob(j)

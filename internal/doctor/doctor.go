@@ -55,7 +55,8 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opt Options) 
 		out = append(out, Finding{Level: level, Check: check, Instance: inst, Message: fmt.Sprintf(format, a...)})
 	}
 
-	if _, src, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey)); err != nil {
+	masterKey, src, err := secrets.Load(secrets.SourcesFor(cfg.DataDir, cfg.MasterKeyFile, cfg.MasterKey))
+	if err != nil {
 		add(Error, "master_key", "", "%v", err)
 	} else {
 		where := src.Kind
@@ -87,7 +88,11 @@ func Run(ctx context.Context, cfg *config.Config, st *store.Store, opt Options) 
 		return out // sem o esquema completo as demais consultas falham
 	}
 
-	if n, err := audit.Verify(ctx, st); err != nil {
+	var auditKey []byte
+	if len(masterKey) > 0 {
+		auditKey, _ = audit.DeriveKey(masterKey)
+	}
+	if n, err := audit.Verify(ctx, st, auditKey); err != nil {
 		add(Error, "audit_chain", "", "%v", err)
 	} else {
 		add(OK, "audit_chain", "", "cadeia de auditoria integra (%d linhas)", n)

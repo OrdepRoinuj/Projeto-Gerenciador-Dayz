@@ -58,14 +58,16 @@ type Server struct {
 	Log      *slog.Logger
 	Version  string
 
-	CORSOrigins  []string               // ORD_CORS_ORIGINS (so desenvolvimento)
-	TrustedProxy string                 // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
-	Web          fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
-	Content      ContentControl         // [F3] editor de conteudo; opcional nos testes
-	ContentMaxMB int                    // ORD_CONTENT_MAX_FILE_MB
-	Service      ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
-	Policies     PolicyControl          // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
-	SteamStream  *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
+	CORSOrigins       []string               // ORD_CORS_ORIGINS (so desenvolvimento)
+	TrustedProxy      string                 // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
+	Web               fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
+	Content           ContentControl         // [F3] editor de conteudo; opcional nos testes
+	ContentMaxMB      int                    // ORD_CONTENT_MAX_FILE_MB
+	Service           ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
+	Policies          PolicyControl          // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
+	SteamStream       *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
+	MaxWSPerPrincipal int                    // 0 = DefaultMaxWSPerPrincipal (8)
+	MaxWSPerInstance  int                    // 0 = DefaultMaxWSPerInstance (16)
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -73,6 +75,7 @@ type Server struct {
 	ctx            context.Context
 	events         hub // WebSocket /api/events
 	consoleClients atomic.Int32
+	wsLim          wsLimiter
 
 	opMu         sync.Mutex
 	inFlight     map[string]bool
@@ -544,7 +547,15 @@ func (s *Server) respondInstance(w http.ResponseWriter, r *http.Request, id stri
 }
 
 func (s *Server) verifyAudit(w http.ResponseWriter, r *http.Request) {
-	n, err := audit.Verify(r.Context(), s.Store)
+	var (
+		n   int
+		err error
+	)
+	if s.Audit != nil {
+		n, err = s.Audit.Verify(r.Context())
+	} else {
+		n, err = audit.Verify(r.Context(), s.Store)
+	}
 	out := AuditVerify{Rows: n, OK: err == nil}
 	if err != nil {
 		out.Error = err.Error()
