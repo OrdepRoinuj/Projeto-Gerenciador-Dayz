@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError } from "./api";
+import { api, ApiError, saveContentFile } from "./api";
 
 export interface JSONView {
   path: string;
@@ -47,9 +47,20 @@ export function useJsonFile(slug: string, path: string) {
     onSettled: done,
   });
   const saveRaw = useMutation({
-    mutationFn: (content: string) => api<{ draft_rev: number }>(`/v1/instances/${slug}/content/file?path=${encodeURIComponent(path)}`, { method: "PUT", body: { content, draft_rev: q.data?.draft_rev ?? 0 } }),
+    mutationFn: (content: string) => saveContentFile(slug, path, content, q.data?.draft_rev ?? 0),
     onSettled: done,
   });
-  const error = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
+  const error = (e: unknown) => {
+    if (!e) return null;
+    if (e instanceof ApiError) {
+      if (e.status === 401 || e.status === 403) return `Acesso restrito (${e.status}): ${e.message}`;
+      if (e.status === 409 || e.status === 412) return `Conflito / revisão desatualizada (${e.status}): ${e.message}`;
+      if (e.status === 413) return `Arquivo acima do limite permitido (413): ${e.message}`;
+      if (e.status === 429) return `Limite de uploads simultâneos atingido (429): ${e.message}`;
+      if (e.status === 0 || e.status >= 500) return `Serviço indisponível (${e.status || "rede"}): ${e.message}`;
+      return e.message;
+    }
+    return "Serviço indisponível ou falha de rede.";
+  };
   return { view: q.data, loading: q.isLoading, loadError: error(q.error), edit, saveRaw, editError: error(edit.error) ?? error(saveRaw.error) };
 }

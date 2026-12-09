@@ -24,7 +24,32 @@ const sections = [
   { id: "travel", label: "Viagem (travel)" },
 ];
 
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
+type MapUiErrorKind = "auth" | "conflict" | "limit" | "rate_limit" | "network" | "validation";
+
+function mapErrInfo(e: unknown): { kind: MapUiErrorKind; message: string } | null {
+  if (!e) return null;
+  if (e instanceof ApiError) {
+    if (e.status === 401 || e.status === 403) {
+      return { kind: "auth", message: `Acesso restrito (${e.status}): ${e.message || "permissão insuficiente"}` };
+    }
+    if (e.status === 409 || e.status === 412) {
+      return { kind: "conflict", message: `Conflito / revisão desatualizada (${e.status}): ${e.message}` };
+    }
+    if (e.status === 413) {
+      return { kind: "limit", message: `Imagem excede o limite permitido (413): ${e.message || "máximo 32 MB"}` };
+    }
+    if (e.status === 429) {
+      return { kind: "rate_limit", message: `Muitos uploads simultâneos (429): ${e.message || "aguarde e tente novamente"}` };
+    }
+    if (e.status === 0 || e.status >= 500) {
+      return { kind: "network", message: `Serviço indisponível (${e.status || "rede"}): ${e.message || "falha no servidor"}` };
+    }
+    return { kind: "validation", message: e.message };
+  }
+  return { kind: "network", message: "Serviço indisponível ou falha de rede." };
+}
+
+const errText = (e: unknown) => mapErrInfo(e)?.message ?? null;
 
 export function ContentMap() {
   const { slug = "" } = useParams();
@@ -189,6 +214,7 @@ function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfig
     onSuccess: () => onSaved("image"),
   });
   const source = { configured: "configurado", builtin: "padrão do ToxicLoopZ", unknown: "desconhecido" }[info.source];
+  const activeErr = mapErrInfo(save.error) ?? mapErrInfo(upload.error);
   return (
     <div className="card inline-form">
       <span className="small">
@@ -204,11 +230,12 @@ function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfig
             Salvar tamanho
           </button>
           <label className="btn file-btn">
-            {info.has_image ? "Trocar imagem" : "Enviar imagem"}
+            {upload.isPending ? "Enviando…" : info.has_image ? "Trocar imagem" : "Enviar imagem"}
             <input
               type="file"
               accept="image/png,image/jpeg,image/webp"
               hidden
+              disabled={upload.isPending}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 e.currentTarget.value = "";
@@ -218,7 +245,11 @@ function MapSettings({ info, canConfigure, onSaved }: { info: MapInfo; canConfig
           </label>
         </>
       )}
-      {(errText(save.error) || errText(upload.error)) && <span className="form-error">{errText(save.error) ?? errText(upload.error)}</span>}
+      {activeErr && (
+        <span className="form-error" role="alert" data-error-kind={activeErr.kind}>
+          {activeErr.message}
+        </span>
+      )}
       {!info.has_image && <span className="small muted">Envie uma imagem quadrada do mapa inteiro (PNG, JPEG ou WebP, até 32 MB), com o norte para cima.</span>}
     </div>
   );

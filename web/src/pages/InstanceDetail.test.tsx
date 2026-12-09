@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { AuthProvider } from "../auth";
 import { DialogsProvider } from "../components/Dialogs";
 import { deriveLocalSlug, InstanceDetail } from "./InstanceDetail";
-import type { Instance, InstanceMissionsResponse, InstanceModInput, ModFull, RoleName, Settings } from "../api";
+import type { Instance, InstanceMissionsResponse, InstanceModInput, ModFull, RoleName, Settings, UpdatePrecheck } from "../api";
 
 function jsonResp(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }));
@@ -781,5 +781,213 @@ describe("InstanceDetail — Senha de entrada e Auto restart", () => {
     expect(deriveLocalSlug("", "D:\\Mods\\@Ação Especial!", new Set())).toBe("acao_especial");
     expect(deriveLocalSlug("x", "", new Set())).toBe("x_mod");
     expect(deriveLocalSlug("a".repeat(50), "", new Set()).length).toBeLessThanOrEqual(40);
+  });
+});
+
+describe("InstanceDetail — Pré-checagens antes de apply_update (M4)", () => {
+  function renderForPrecheck(opts: {
+    status?: string;
+    role?: RoleName;
+    precheck?: UpdatePrecheck | (() => Promise<Response>);
+    onSync?: (body: { immediate: boolean }) => Promise<Response>;
+    onDeploy?: () => Promise<Response>;
+  }) {
+    const status = opts.status ?? "running";
+    const role = opts.role ?? "admin";
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: `u-${role}`,
+          name: role,
+          has_totp: true,
+          global_role: "none",
+          max_role: role,
+          instance_roles: { chernarus_1: role },
+        });
+      }
+      if (url.endsWith("/v1/instances/chernarus_1")) {
+        const inst = makeInstance(false);
+        inst.runtime.status = status;
+        inst.runtime.desired_state = status;
+        return jsonResp(inst);
+      }
+      if (url.endsWith("/v1/instances/chernarus_1/updates/precheck")) {
+        if (typeof opts.precheck === "function") return opts.precheck();
+        return jsonResp(
+          opts.precheck ?? {
+            steamcmd_queue: { paused: false, busy: false, active_job_type: "", queued_count: 0 },
+            rcon: { ok: true, detail: "conectado" },
+            disk: { free_bytes: 25 * 1024 ** 3, sufficient: true, warning: "" },
+            ready: true,
+            warnings: [],
+          },
+        );
+      }
+      if (url.endsWith("/v1/instances/chernarus_1/mods/sync") && init?.method === "POST") {
+        const body = init.body ? (JSON.parse(String(init.body)) as { immediate: boolean }) : { immediate: false };
+        if (opts.onSync) return opts.onSync(body);
+        return jsonResp({ downloads: {}, apply: ["1559212036"], skipped: {}, restart: true, message: "restart seguro assim que os downloads terminarem", immediate: body.immediate });
+      }
+      if (url.endsWith("/v1/instances/chernarus_1/deploy") && init?.method === "POST") {
+        if (opts.onDeploy) return opts.onDeploy();
+        return jsonResp({ instance_id: "chernarus_1", job_id: "01JDEPLOYJOB123" }, 202);
+      }
+      return jsonResp({});
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/ops/instances/chernarus_1"]}>
+          <AuthProvider>
+            <DialogsProvider>
+              <Routes>
+                <Route path="/ops/instances/:slug" element={<InstanceDetail />} />
+              </Routes>
+            </DialogsProvider>
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("exibe pré-checagens (fila livre, RCon OK, disco OK) e permite confirmar apply_update", async () => {
+    const user = userEvent.setup();
+    let syncCalledWith: { immediate: boolean } | null = null;
+    renderForPrecheck({
+      onSync: (body) => {
+        syncCalledWith = body;
+        return jsonResp({ downloads: {}, apply: ["1559212036"], skipped: {}, restart: true, message: "restart seguro iniciado", immediate: body.immediate });
+      },
+    });
+
+    const openBtn = await screen.findByRole("button", { name: "Aplicar atualização" });
+    await user.click(openBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: /Aplicar atualização em Chernarus 1/i });
+    expect(await within(dialog).findByText("Livre")).toBeTruthy();
+    expect(within(dialog).getByText("conectado")).toBeTruthy();
+    expect(within(dialog).getByText(/25 GiB/)).toBeTruthy();
+
+    const confirmBtn = within(dialog).getByRole("button", { name: "Confirmar atualização" }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+
+    await user.click(confirmBtn);
+    await waitFor(() => expect(syncCalledWith).toEqual({ immediate: false }));
+    expect((await screen.findByRole("status")).textContent).toContain("restart seguro iniciado");
+  });
+
+  it("exibe alerta explícito e bloqueia confirmação quando a fila SteamCMD está pausada (C10)", async () => {
+    const user = userEvent.setup();
+    renderForPrecheck({
+      precheck: {
+        steamcmd_queue: { paused: true, busy: false, active_job_type: "", queued_count: 2 },
+        rcon: { ok: true, detail: "conectado" },
+        disk: { free_bytes: 20 * 1024 ** 3, sufficient: true, warning: "" },
+        ready: false,
+        warnings: ["Fila SteamCMD esta pausada; retome a fila antes de aplicar atualizacoes."],
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Aplicar atualização" }));
+    const dialog = await screen.findByRole("dialog");
+
+    expect(await within(dialog).findByText("Pausada")).toBeTruthy();
+    expect(within(dialog).getByText(/Bloqueio crítico detectado/i)).toBeTruthy();
+    const confirmBtn = within(dialog).getByRole("button", { name: "Confirmar atualização" }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+  });
+
+  it("exibe avisos de fila ocupada por lote e espaço baixo em disco mantendo decisão consciente do admin", async () => {
+    const user = userEvent.setup();
+    renderForPrecheck({
+      precheck: {
+        steamcmd_queue: { paused: false, busy: true, active_job_type: "download_mod", queued_count: 3 },
+        rcon: { ok: true, detail: "conectado" },
+        disk: { free_bytes: 2.5 * 1024 ** 3, sufficient: false, warning: "Espaco livre baixo (< 5 GiB)." },
+        ready: true,
+        warnings: [
+          "Fila SteamCMD ocupada por lote em andamento (download_mod, 2 jobs ativos; 3 aguardando).",
+          "Espaco livre baixo (< 5 GiB).",
+        ],
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Aplicar atualização" }));
+    const dialog = await screen.findByRole("dialog");
+
+    expect(await within(dialog).findByText("Ocupada")).toBeTruthy();
+    expect(within(dialog).getByText("Espaço baixo")).toBeTruthy();
+    expect(within(dialog).getByText(/2,5 GiB/)).toBeTruthy();
+    expect(within(dialog).getByText(/download de mod em andamento e 3 job\(s\) na fila/i)).toBeTruthy();
+    const confirmBtn = within(dialog).getByRole("button", { name: "Confirmar atualização" }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+  });
+
+  it("exibe RCon indisponível e bloqueia confirmação quando o servidor está rodando sem resposta RCon", async () => {
+    const user = userEvent.setup();
+    renderForPrecheck({
+      precheck: {
+        steamcmd_queue: { paused: false, busy: false, active_job_type: "", queued_count: 0 },
+        rcon: { ok: false, detail: "sem resposta RCon (timeout)" },
+        disk: { free_bytes: 30 * 1024 ** 3, sufficient: true, warning: "" },
+        ready: false,
+        warnings: ["RCon indisponivel: a parada graciosa falhara."],
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Aplicar atualização" }));
+    const dialog = await screen.findByRole("dialog");
+
+    expect(await within(dialog).findByText("Indisponível")).toBeTruthy();
+    expect(within(dialog).getByText("sem resposta RCon (timeout)")).toBeTruthy();
+    const confirmBtn = within(dialog).getByRole("button", { name: "Confirmar atualização" }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+  });
+
+  it("exibe pré-checagens antes de Reimplantar (instância parada), diferencia erros ADR-08 e respeita RBAC", async () => {
+    const user = userEvent.setup();
+
+    // 1. Moderator nao ve os botoes de atualizacao/reimplantacao.
+    renderForPrecheck({ status: "running", role: "moderator" });
+    await screen.findByRole("heading", { name: /ToxicLoopZ Chernarus/i });
+    expect(screen.queryByRole("button", { name: "Aplicar atualização" })).toBeNull();
+    cleanup();
+
+    // 2. Erro 403 / 503 na pré-checagem separado via data-error-kind (ADR-08).
+    let attempt = 0;
+    renderForPrecheck({
+      status: "stopped",
+      role: "admin",
+      precheck: () => {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "permissao insuficiente: exige admin", exit_code: 5 }, 403);
+        if (attempt === 2) return jsonResp({ error: "falha interna", exit_code: 1 }, 503);
+        return jsonResp({
+          steamcmd_queue: { paused: false, busy: false, active_job_type: "", queued_count: 0 },
+          rcon: { ok: true, detail: "instancia parada (RCon nao necessario)" },
+          disk: { free_bytes: 15 * 1024 ** 3, sufficient: true, warning: "" },
+          ready: true,
+          warnings: [],
+        });
+      },
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Reimplantar" }));
+    const dialog = await screen.findByRole("dialog", { name: /Reimplantar Chernarus 1/i });
+    const alert403 = await within(dialog).findByRole("alert");
+    expect(alert403.getAttribute("data-error-kind")).toBe("auth");
+
+    await user.click(within(dialog).getByRole("button", { name: "Reverificar" }));
+    await waitFor(() => {
+      expect(within(dialog).getByRole("alert").getAttribute("data-error-kind")).toBe("network");
+    });
+
+    await user.click(within(dialog).getByRole("button", { name: "Reverificar" }));
+    expect(await within(dialog).findByText("instancia parada (RCon nao necessario)")).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Confirmar reimplantação" }));
+    expect((await screen.findByRole("status")).textContent).toMatch(/Reimplantação enfileirada/i);
   });
 });

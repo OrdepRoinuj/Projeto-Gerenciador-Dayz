@@ -232,7 +232,7 @@ func (s *Server) secure(next http.Handler) http.Handler {
 			h.Set("Vary", "Origin")
 			if r.Method == http.MethodOptions {
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
-				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, "+OTPHeader)
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, "+OTPHeader)
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

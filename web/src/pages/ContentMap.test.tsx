@@ -421,4 +421,68 @@ describe("ContentMap (/content/:slug/map)", () => {
     view.unmount();
     expect(tracker.active.size).toBe(0);
   });
+
+  it("diferencia erros 413, 429 e 403 no upload de imagem preservando ObjectURL ativo", async () => {
+    const tracker = makeObjectUrlTracker();
+    let attempt = 0;
+
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.includes("/api/auth/refresh")) return jsonResp({ access_token: "tok", expires_in: 900 });
+      if (url.includes("/api/auth/me")) {
+        return jsonResp({
+          kind: "user",
+          id: "u-adm",
+          name: "adm",
+          has_totp: false,
+          global_role: "admin",
+          max_role: "admin",
+          instance_roles: {},
+        });
+      }
+      if (url.includes("/content/map")) {
+        return jsonResp({ map: "chernarusplus", world_size: 15360, source: "builtin", has_image: true });
+      }
+      if (url.includes("/v1/maps/chernarusplus/image") && init?.method === "PUT") {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "imagem acima de 32 MB", exit_code: 2 }, 413);
+        if (attempt === 2) return jsonResp({ error: "limite de uploads simultaneos", exit_code: 6 }, 429);
+        return jsonResp({ error: "permissao insuficiente", exit_code: 5 }, 403);
+      }
+      if (url.includes("/v1/maps/chernarusplus/image")) {
+        return Promise.resolve(new Response(new Blob(["map-png"], { type: "image/png" }), { status: 200 }));
+      }
+      if (url.includes("/content/xml")) {
+        return jsonResp({ path: "cfgplayerspawnpoints.xml", exists: true, in_draft: false, draft_rev: 1, root: { tag: "playerspawnpoints", children: [] } });
+      }
+      return jsonResp({});
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderMap(qc);
+
+    await waitFor(() => {
+      expect(tracker.active.size).toBe(1);
+    });
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const f = new File(["bytes"], "big.png", { type: "image/png" });
+
+    fireEvent.change(fileInput, { target: { files: [f] } });
+    expect((await screen.findByRole("alert")).getAttribute("data-error-kind")).toBe("limit");
+
+    fireEvent.change(fileInput, { target: { files: [f] } });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").getAttribute("data-error-kind")).toBe("rate_limit");
+    });
+
+    fireEvent.change(fileInput, { target: { files: [f] } });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").getAttribute("data-error-kind")).toBe("auth");
+    });
+
+    // ObjectURL da imagem anterior permanece intacto apos falhas de upload.
+    expect(tracker.active.size).toBe(1);
+    view.unmount();
+    expect(tracker.active.size).toBe(0);
+  });
 });

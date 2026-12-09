@@ -4,9 +4,11 @@ import {
   ApiError,
   apiText,
   getAccessToken,
+  getInstanceUpdatePrecheck,
   login,
   logout,
   refresh,
+  saveContentFile,
   setAccessToken,
   setUnauthenticatedHandler,
 } from "./api";
@@ -153,5 +155,49 @@ describe("cliente da API", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(401, { error: "auth: sessao encerrada", exit_code: 5 })));
     expect(await refresh({ notifyOnAuthFailure: true })).toBe(false);
     expect(onUnauth).toHaveBeenCalledTimes(1);
+  });
+
+  it("saveContentFile envia corpo bruto application/octet-stream com If-Match e preserva erros 412/413/429", async () => {
+    setAccessToken("tok-adm");
+    const f = vi.fn(async () => json(200, { draft_rev: 4 }));
+    vi.stubGlobal("fetch", f);
+
+    const res = await saveContentFile("chernarus_1", "db/types.xml", "<types/>\n", 3);
+    expect(res.draft_rev).toBe(4);
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/v1/instances/chernarus_1/content/file?path=db%2Ftypes.xml");
+    expect(init.method).toBe("PUT");
+    const hdrs = init.headers as Record<string, string>;
+    expect(hdrs["Content-Type"]).toBe("application/octet-stream");
+    expect(hdrs["If-Match"]).toBe("3");
+    expect(hdrs.Authorization).toBe("Bearer tok-adm");
+    expect(new TextDecoder().decode(init.body as Uint8Array)).toBe("<types/>\n");
+
+    vi.stubGlobal("fetch", vi.fn(async () => json(412, { error: "rascunho mudou", exit_code: 9 })));
+    const err412 = (await saveContentFile("chernarus_1", "db/types.xml", "<x/>", 1).catch((e: unknown) => e)) as ApiError;
+    expect(err412).toBeInstanceOf(ApiError);
+    expect(err412.status).toBe(412);
+
+    vi.stubGlobal("fetch", vi.fn(async () => json(429, { error: "limite de uploads", exit_code: 6 })));
+    const err429 = (await saveContentFile("chernarus_1", "db/types.xml", "<x/>", 1).catch((e: unknown) => e)) as ApiError;
+    expect(err429.status).toBe(429);
+  });
+
+  it("getInstanceUpdatePrecheck consulta GET /v1/instances/{id}/updates/precheck", async () => {
+    setAccessToken("tok-adm");
+    const f = vi.fn(async () =>
+      json(200, {
+        steamcmd_queue: { paused: false, busy: false, active_job_type: "", queued_count: 0 },
+        rcon: { ok: true, detail: "conectado" },
+        disk: { free_bytes: 20 * 1024 ** 3, sufficient: true, warning: "" },
+        ready: true,
+        warnings: [],
+      }),
+    );
+    vi.stubGlobal("fetch", f);
+    const pc = await getInstanceUpdatePrecheck("chernarus_1");
+    expect(pc.ready).toBe(true);
+    expect(pc.rcon.ok).toBe(true);
+    expect((f.mock.calls[0] as unknown as [string])[0]).toBe("/v1/instances/chernarus_1/updates/precheck");
   });
 });

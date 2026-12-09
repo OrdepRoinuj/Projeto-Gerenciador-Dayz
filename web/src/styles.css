@@ -1631,3 +1631,92 @@ input.invalid { border-color: var(--red); }
     width: 100%;
   }
 }
+
+/* Pre-checagem de atualizacao antes de apply_update / deploy (M4) */
+.precheck-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.precheck-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-2, #242836);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.precheck-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.precheck-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.precheck-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #1f2330);
+  background: rgba(15, 17, 23, 0.55);
+}
+.precheck-item p {
+  margin: 0;
+}
+.precheck-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.precheck-warnings {
+  margin: 0;
+  padding: 10px 12px 10px 26px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.08);
+  color: #fde68a;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.precheck-blocker,
+.precheck-error {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--red-line, rgba(229, 72, 77, 0.45));
+  background: var(--red-soft, rgba(229, 72, 77, 0.12));
+  color: #fca5a5;
+  font-size: 0.875rem;
+}
+@media (max-width: 767px) {
+  .precheck-dialog {
+    width: calc(100vw - 24px);
+    max-width: none;
+  }
+  .precheck-panel-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .precheck-panel-head .btn {
+    width: 100%;
+  }
+  .precheck-dialog .dialog-actions {
+    flex-direction: column-reverse;
+  }
+  .precheck-dialog .dialog-actions .btn {
+    width: 100%;
+  }
+}

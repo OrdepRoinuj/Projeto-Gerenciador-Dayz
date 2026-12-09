@@ -6,19 +6,23 @@ import {
   ApiError,
   applyInstanceMods,
   getInstanceMissions,
+  getInstanceUpdatePrecheck,
   importLocalMod,
   relinkInstance,
   setInstanceMission,
+  syncInstanceMods,
   type ApplyInstanceModsResult,
   type DepotVersion,
   type Instance,
   type InstanceModInput,
+  type JobRef,
   type ModFull,
   type RelinkResult,
   type Revision,
   type RoleName,
   type SetInstanceMissionResponse,
   type Settings,
+  type UpdatePrecheck,
 } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
@@ -45,18 +49,22 @@ function errText(e: unknown): string | null {
     if (e.status === 401) return `Não autenticado (401): ${e.message || "sessão expirada; faça login novamente"}`;
     if (e.status === 403) return `Acesso negado (403): ${e.message || "permissão insuficiente para esta ação"}`;
     if (e.status === 409 || e.status === 412) return `Conflito (${e.status}): ${e.message || "instância indisponível para esta operação"}`;
+    if (e.status === 413) return `Limite excedido (413): ${e.message || "arquivo acima do limite permitido"}`;
+    if (e.status === 429) return `Limite de concorrência (429): ${e.message || "muitas operações simultâneas; tente novamente"}`;
     if (e.status === 0 || e.status >= 500) return `Serviço indisponível — Erro do servidor (${e.status || "rede"}): ${e.message || "falha interna"}`;
     return e.message;
   }
   return "Serviço indisponível ou falha de rede ao comunicar com o servidor.";
 }
 
-type LocalUiErrorKind = "auth" | "conflict" | "network" | "validation";
+type LocalUiErrorKind = "auth" | "conflict" | "limit" | "rate_limit" | "network" | "validation";
 
 function errKind(e: unknown): LocalUiErrorKind {
   if (e instanceof ApiError) {
     if (e.status === 401 || e.status === 403) return "auth";
     if (e.status === 409 || e.status === 412) return "conflict";
+    if (e.status === 413) return "limit";
+    if (e.status === 429) return "rate_limit";
     if (e.status === 0 || e.status >= 500) return "network";
     return "validation";
   }
@@ -190,6 +198,8 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [deleting, setDeleting] = useState(false);
+  const [updateModal, setUpdateModal] = useState<"sync" | "deploy" | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [relinkRes, setRelinkRes] = useState<RelinkResult | null>(null);
   const [relinkErr, setRelinkErr] = useState<string | null>(null);
   const rt = inst.runtime;
@@ -199,6 +209,9 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
   const canAdmin = atLeast(role, "admin");
   const relink = useMutation({
     mutationFn: () => relinkInstance(inst.id),
+    onMutate: () => {
+      setUpdateNotice(null);
+    },
     onSuccess: (res) => {
       setRelinkErr(null);
       setRelinkRes(res);
@@ -242,6 +255,19 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
             </button>
           </>
         )}
+        {canAdmin && rt.status === "running" && (
+          <button
+            type="button"
+            className="btn"
+            disabled={act.pending}
+            onClick={() => {
+              setUpdateNotice(null);
+              setUpdateModal("sync");
+            }}
+          >
+            Aplicar atualização
+          </button>
+        )}
         {canAdmin && (
           <button
             type="button"
@@ -254,7 +280,15 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
           </button>
         )}
         {canAdmin && stopped && (
-          <button type="button" className="btn" disabled={act.pending} onClick={() => void act.run("deploy")}>
+          <button
+            type="button"
+            className="btn"
+            disabled={act.pending}
+            onClick={() => {
+              setUpdateNotice(null);
+              setUpdateModal("deploy");
+            }}
+          >
             Reimplantar
           </button>
         )}
@@ -264,9 +298,9 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
           </button>
         )}
       </div>
-      {(act.notice || relinkRes) && (
+      {(act.notice || updateNotice || relinkRes) && (
         <p className="ok small full" role="status">
-          {act.notice ?? (relinkRes ? formatRelinkResult(relinkRes) : null)}
+          {act.notice ?? updateNotice ?? (relinkRes ? formatRelinkResult(relinkRes) : null)}
         </p>
       )}
       {(act.error || relinkErr) && (
@@ -275,6 +309,17 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
         </p>
       )}
       </header>
+      {updateModal && (
+        <UpdatePrecheckDialog
+          inst={inst}
+          mode={updateModal}
+          onClose={() => setUpdateModal(null)}
+          onDone={(msg) => {
+            setUpdateNotice(msg);
+            setUpdateModal(null);
+          }}
+        />
+      )}
       {deleting && (
         <DeleteInstanceDialog
           inst={inst}
@@ -283,6 +328,255 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
         />
       )}
     </>
+  );
+}
+
+const precheckJobTypeLabel: Record<string, string> = {
+  download_mod: "download de mod",
+  deploy: "deploy do servidor",
+  update_server: "atualização do servidor",
+};
+
+function formatFreeDiskBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toLocaleString("pt-BR", { maximumFractionDigits: 0 })} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toLocaleString("pt-BR", { maximumFractionDigits: 0 })} KiB`;
+  return `${bytes} B`;
+}
+
+function describeSteamQueue(q: UpdatePrecheck["steamcmd_queue"]): { badge: string; tone: "ok" | "warn" | "bad"; text: string } {
+  if (q.paused) {
+    const extra = q.queued_count > 0 ? ` (${q.queued_count} job(s) aguardando)` : "";
+    return {
+      badge: "Pausada",
+      tone: "bad",
+      text: `A fila SteamCMD está pausada${extra}. Retome a fila antes de aplicar atualizações para evitar parada prematura da instância.`,
+    };
+  }
+  if (q.busy) {
+    const jobLabel = q.active_job_type ? (precheckJobTypeLabel[q.active_job_type] ?? q.active_job_type) : "";
+    if (jobLabel && q.queued_count > 0) {
+      return {
+        badge: "Ocupada",
+        tone: "warn",
+        text: `Fila ocupada (${jobLabel} em andamento e ${q.queued_count} job(s) na fila). A atualização aguardará a vez.`,
+      };
+    }
+    if (jobLabel) {
+      return {
+        badge: "Ocupada",
+        tone: "warn",
+        text: `Fila ocupada (${jobLabel} em andamento). A atualização aguardará a conclusão.`,
+      };
+    }
+    return {
+      badge: "Ocupada",
+      tone: "warn",
+      text: `Fila ocupada (${q.queued_count} job(s) na fila). A atualização aguardará a conclusão.`,
+    };
+  }
+  return {
+    badge: "Livre",
+    tone: "ok",
+    text: "Nenhum job ativo ou pendente na fila SteamCMD.",
+  };
+}
+
+function UpdatePrecheckDialog({
+  inst,
+  mode,
+  onClose,
+  onDone,
+}: {
+  inst: Pick<Instance, "id" | "name">;
+  mode: "sync" | "deploy";
+  onClose: () => void;
+  onDone: (notice: string) => void;
+}) {
+  const qc = useQueryClient();
+  const [immediate, setImmediate] = useState(false);
+  const [submitErr, setSubmitErr] = useState<unknown>(null);
+
+  const precheckQ = useQuery({
+    queryKey: ["instance", inst.id, "update-precheck", mode],
+    queryFn: () => getInstanceUpdatePrecheck(inst.id),
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+
+  const submitMut = useMutation({
+    mutationFn: async () => {
+      if (mode === "sync") {
+        const res = await syncInstanceMods(inst.id, immediate);
+        return res.message || "Atualização e reinício seguro iniciados.";
+      }
+      const ref = await api<JobRef>(`/v1/instances/${encodeURIComponent(inst.id)}/deploy`, { method: "POST" });
+      return ref?.job_id ? `Reimplantação enfileirada (job ${ref.job_id.slice(0, 10)}…).` : "Reimplantação enfileirada.";
+    },
+    onMutate: () => {
+      setSubmitErr(null);
+    },
+    onSuccess: (msg) => {
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+      void qc.invalidateQueries({ queryKey: ["instance", inst.id] });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
+      onDone(msg);
+    },
+    onError: (err) => {
+      setSubmitErr(err);
+    },
+  });
+
+  const precheck = precheckQ.data;
+  const queueInfo = precheck ? describeSteamQueue(precheck.steamcmd_queue) : null;
+  const title = mode === "sync" ? `Aplicar atualização em ${inst.name}?` : `Reimplantar ${inst.name}?`;
+  const subtitle =
+    mode === "sync"
+      ? "Verifica mods pendentes, envia avisos RCon, para a instância com segurança e reinicia com as novas versões."
+      : "Repete o app_update validate do servidor via SteamCMD (instância parada; job urgente na fila).";
+  const canConfirm = !precheckQ.isLoading && !precheckQ.isFetching && !precheckQ.isError && Boolean(precheck?.ready) && !submitMut.isPending;
+
+  const handleClose = () => {
+    if (!submitMut.isPending) onClose();
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!canConfirm) return;
+    submitMut.mutate();
+  };
+
+  return (
+    <div className="menu-backdrop" onMouseDown={(e) => e.target === e.currentTarget && handleClose()}>
+      <form
+        className="dialog wide precheck-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onSubmit={handleSubmit}
+        onKeyDown={(e) => e.key === "Escape" && handleClose()}
+      >
+        <h2>{title}</h2>
+        <p className="muted small">{subtitle}</p>
+
+        <section className="precheck-panel" aria-label="Pré-checagens de atualização">
+          <div className="precheck-panel-head">
+            <strong>Pré-checagens do ambiente</strong>
+            <button
+              type="button"
+              className="btn"
+              disabled={precheckQ.isFetching || submitMut.isPending}
+              onClick={() => void precheckQ.refetch()}
+            >
+              {precheckQ.isFetching ? "Verificando…" : "Reverificar"}
+            </button>
+          </div>
+
+          {precheckQ.isLoading && <p className="muted small">Carregando pré-checagens (fila SteamCMD, RCon e espaço em disco)…</p>}
+
+          {precheckQ.isError && (
+            <div className="precheck-error" role="alert" data-error-kind={errKind(precheckQ.error)}>
+              {errText(precheckQ.error)}
+            </div>
+          )}
+
+          {precheck && queueInfo && (
+            <>
+              <ul className="precheck-list">
+                <li className="precheck-item">
+                  <div className="precheck-item-head">
+                    <strong>Fila SteamCMD</strong>
+                    <span className={`badge ${queueInfo.tone}`}>
+                      <span className="dot" /> {queueInfo.badge}
+                    </span>
+                  </div>
+                  <p className="small muted">{queueInfo.text}</p>
+                </li>
+
+                <li className="precheck-item">
+                  <div className="precheck-item-head">
+                    <strong>RCon</strong>
+                    <span className={`badge ${precheck.rcon.ok ? "ok" : "bad"}`}>
+                      <span className="dot" /> {precheck.rcon.ok ? "OK" : "Indisponível"}
+                    </span>
+                  </div>
+                  <p className="small muted">{precheck.rcon.detail || (precheck.rcon.ok ? "Conectado." : "Sem resposta RCon.")}</p>
+                </li>
+
+                <li className="precheck-item">
+                  <div className="precheck-item-head">
+                    <strong>Espaço em disco</strong>
+                    <span className={`badge ${precheck.disk.sufficient ? "ok" : "warn"}`}>
+                      <span className="dot" /> {precheck.disk.sufficient ? "OK" : "Espaço baixo"}
+                    </span>
+                  </div>
+                  <p className="small muted">
+                    {precheck.disk.free_bytes > 0 ? (
+                      <>
+                        <span className="mono">{formatFreeDiskBytes(precheck.disk.free_bytes)}</span> livres
+                        {precheck.disk.warning ? ` · ${precheck.disk.warning}` : ""}
+                      </>
+                    ) : (
+                      precheck.disk.warning || "Espaço livre indisponível."
+                    )}
+                  </p>
+                </li>
+              </ul>
+
+              {precheck.warnings.length > 0 && (
+                <ul className="precheck-warnings" aria-label="Avisos da pré-checagem">
+                  {precheck.warnings.map((w, idx) => (
+                    <li key={idx} className="small">
+                      {w}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {!precheck.ready && (
+                <div className="precheck-blocker" role="alert">
+                  Bloqueio crítico detectado: resolva a pendência acima (fila SteamCMD pausada ou RCon indisponível) antes de confirmar a atualização.
+                </div>
+              )}
+            </>
+          )}
+        </section>
+
+        {mode === "sync" && (
+          <label className="omega-check small">
+            <input
+              type="checkbox"
+              checked={immediate}
+              disabled={submitMut.isPending}
+              onChange={(e) => setImmediate(e.target.checked)}
+            />
+            <span>Reinício imediato (pular contagem de avisos RCon aos jogadores)</span>
+          </label>
+        )}
+
+        {submitErr !== null && (
+          <p className="dialog-error" role="alert" data-error-kind={errKind(submitErr)}>
+            {errText(submitErr)}
+          </p>
+        )}
+
+        <div className="dialog-actions">
+          <button type="button" className="btn" onClick={handleClose} disabled={submitMut.isPending}>
+            Cancelar
+          </button>
+          <button type="submit" className="btn primary-btn" disabled={!canConfirm}>
+            {submitMut.isPending
+              ? mode === "sync"
+                ? "Aplicando…"
+                : "Enfileirando…"
+              : mode === "sync"
+                ? "Confirmar atualização"
+                : "Confirmar reimplantação"}
+          </button>
+        </div>
+      </form>
+    </div>
   );
 }
 
