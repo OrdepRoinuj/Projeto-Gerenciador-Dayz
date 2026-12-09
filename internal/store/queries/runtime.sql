@@ -17,7 +17,7 @@ ORDER BY im.mod_type, im.load_order;
 -- name: SaveRuntime :exec
 -- Estado de execucao de uma instancia, gravado pelo supervisor de uma vez.
 UPDATE instances
-SET status = ?, desired_state = ?, crash_count = ?, restart_paused = ?, last_boot_failure_json = ?,
+SET status = ?, desired_state = ?, stop_reason = ?, crash_count = ?, restart_paused = ?, last_boot_failure_json = ?,
     pid = ?, pid_started_at = ?, pid_executable_path = ?, last_ready_ms = ?, updated_at = ?
 WHERE id = ?;
 

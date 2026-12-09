@@ -61,7 +61,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 9)
+	require.Len(t, st, 10)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
@@ -74,11 +74,13 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	assert.Equal(t, "00007_validator_pending_rules.sql", st[6].Source)
 	assert.Equal(t, "00008_wipes_status.sql", st[7].Source)
 	assert.Equal(t, "00009_pending_mission_folder.sql", st[8].Source)
+	assert.Equal(t, "00010_stop_reason.sql", st[9].Source)
 
 	insertInstance(t, s, "default_off", 9)
 	inst, err := s.R.GetInstance(ctx, "default_off")
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, inst.AutoRestart, "auto_restart padrao e off (0)")
+	assert.Equal(t, "", inst.StopReason, "stop_reason padrao e vazio")
 	_, err = s.Write.ExecContext(ctx, `UPDATE instances SET auto_restart = 2 WHERE id = 'default_off'`)
 	require.Error(t, err, "CHECK restringe auto_restart a 0 ou 1")
 }

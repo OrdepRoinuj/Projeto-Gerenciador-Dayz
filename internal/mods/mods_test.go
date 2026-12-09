@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -669,4 +671,174 @@ func TestApplyInstanceModsAtomicOrderEnabledPinAndDownload(t *testing.T) {
 	assert.EqualValues(t, 0, rows[1].Enabled)
 	require.NotNil(t, rows[1].PinnedVersion)
 	assert.Equal(t, "1731004800", *rows[1].PinnedVersion)
+}
+
+// testInstanceLocker simula supervisor.WithStopped com trava nao reentrante por instancia.
+type testInstanceLocker struct {
+	st *store.Store
+
+	mu          sync.Mutex
+	locks       map[string]chan struct{}
+	held        map[string]bool
+	calls       map[string]int
+	beforeCheck func(id string)
+}
+
+func newTestInstanceLocker(st *store.Store) *testInstanceLocker {
+	return &testInstanceLocker{
+		st:    st,
+		locks: map[string]chan struct{}{},
+		held:  map[string]bool{},
+		calls: map[string]int{},
+	}
+}
+
+func (l *testInstanceLocker) lockFor(id string) chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ch := l.locks[id]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		l.locks[id] = ch
+	}
+	return ch
+}
+
+func (l *testInstanceLocker) acquire(ctx context.Context, id string) (func(), error) {
+	ch := l.lockFor(id)
+	select {
+	case ch <- struct{}{}:
+		l.mu.Lock()
+		l.held[id] = true
+		l.mu.Unlock()
+		return func() {
+			l.mu.Lock()
+			l.held[id] = false
+			l.mu.Unlock()
+			<-ch
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (l *testInstanceLocker) isHeld(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.held[id]
+}
+
+func (l *testInstanceLocker) callCount(id string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.calls[id]
+}
+
+func (l *testInstanceLocker) WithStopped(ctx context.Context, id string, fn func(inst dbq.Instance) error) error {
+	if l.beforeCheck != nil {
+		l.beforeCheck(id)
+	}
+	unlock, err := l.acquire(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	l.mu.Lock()
+	l.calls[id]++
+	l.mu.Unlock()
+
+	inst, err := l.st.R.GetInstance(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch inst.Status {
+	case "stopped", "crashed", "crash_loop":
+		return fn(inst)
+	default:
+		return cli.Codef(cli.ExitPrecondition, "instancia %s precisa estar parada (status %s)", id, inst.Status)
+	}
+}
+
+func TestRepairGuardedByWithStopped(t *testing.T) {
+	e := setup(t, "dono_dayz")
+	ctx := context.Background()
+
+	// Vincula o mesmo mod em duas instancias (chernarus_1 e enoch_1) e baixa a versao inicial.
+	r1, err := e.m.Add(ctx, mods.AddRequest{Instance: "chernarus_1", Ref: "1559212036", Type: "mod"})
+	require.NoError(t, err)
+	_, err = e.m.Add(ctx, mods.AddRequest{Instance: "enoch_1", Ref: "1559212036", Type: "mod"})
+	require.NoError(t, err)
+	require.Equal(t, jobs.StatusCompleted, e.waitJob(t, r1.JobID).Status)
+	require.Equal(t, "1731004800", *e.instMod(t, "chernarus_1", "1559212036").ActiveVersion)
+	require.Equal(t, "1731004800", *e.instMod(t, "enoch_1", "1559212036").ActiveVersion)
+
+	// 1) chernarus_1 rodando, enoch_1 parada:
+	//    - gera versao imutavel <ts>-repair-<hash8>
+	//    - chernarus_1 e recusada por WithStopped (nao altera active_version nem chama Relink)
+	//    - enoch_1 executa SetActiveVersion + Relink sob a trava WithStopped.
+	_, err = e.st.Write.Exec(`UPDATE instances SET status = 'running' WHERE id = 'chernarus_1'`)
+	require.NoError(t, err)
+
+	locker := newTestInstanceLocker(e.st)
+	e.m.Sup = locker
+
+	var relinkMu sync.Mutex
+	var relinked []string
+	var relinkHeldLock atomic.Bool
+	e.m.Relink = func(_ context.Context, id string) (depot.RelinkResult, error) {
+		relinkHeldLock.Store(locker.isHeld(id))
+		relinkMu.Lock()
+		relinked = append(relinked, id)
+		relinkMu.Unlock()
+		return depot.RelinkResult{}, nil
+	}
+
+	rep, err := e.m.EnqueueRepair(ctx, "1559212036", "admin")
+	require.NoError(t, err)
+	require.Equal(t, jobs.StatusCompleted, e.waitJob(t, rep.JobID).Status)
+
+	assert.Equal(t, 1, locker.callCount("chernarus_1"))
+	assert.Equal(t, 1, locker.callCount("enoch_1"))
+	assert.Equal(t, "1731004800", *e.instMod(t, "chernarus_1", "1559212036").ActiveVersion, "instancia rodando nao pode ter active_version alterado")
+	assert.Contains(t, *e.instMod(t, "enoch_1", "1559212036").ActiveVersion, "-repair-", "instancia parada deve apontar para versao reparada")
+	relinkMu.Lock()
+	assert.Equal(t, []string{"enoch_1"}, relinked, "apenas instancia parada deve receber Relink")
+	relinkMu.Unlock()
+	assert.True(t, relinkHeldLock.Load(), "Relink deve executar enquanto a trava WithStopped esta adquirida")
+
+	// 2) Simula corrida com boot() concorrente em enoch_1:
+	//    enoch_1 estava parada no snapshot inicial, mas um boot() concorrente adquire a trava e muda
+	//    status para 'running' antes de WithStopped executar o reparo -> reparo recusa com seguranca.
+	_, err = e.st.Write.Exec(`UPDATE instance_mods SET active_version = '1731004800' WHERE instance_id = 'enoch_1' AND workshop_id = '1559212036'`)
+	require.NoError(t, err)
+	relinkMu.Lock()
+	relinked = nil
+	relinkMu.Unlock()
+
+	var bootOnce sync.Once
+	bootDone := make(chan struct{})
+	locker.beforeCheck = func(id string) {
+		if id != "enoch_1" {
+			return
+		}
+		bootOnce.Do(func() {
+			unlock, lerr := locker.acquire(ctx, "enoch_1")
+			if lerr == nil {
+				_, _ = e.st.Write.Exec(`UPDATE instances SET status = 'running' WHERE id = 'enoch_1'`)
+				unlock()
+			}
+			close(bootDone)
+		})
+	}
+
+	rep2, err := e.m.EnqueueRepair(ctx, "1559212036", "admin")
+	require.NoError(t, err)
+	require.Equal(t, jobs.StatusCompleted, e.waitJob(t, rep2.JobID).Status)
+	<-bootDone
+
+	assert.Equal(t, "1731004800", *e.instMod(t, "enoch_1", "1559212036").ActiveVersion, "boot concorrente impede alteracao de active_version")
+	relinkMu.Lock()
+	assert.Empty(t, relinked, "boot concorrente impede Relink na instancia que passou a running")
+	relinkMu.Unlock()
 }

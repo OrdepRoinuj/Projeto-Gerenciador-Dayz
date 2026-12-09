@@ -323,7 +323,7 @@ func (q *Queries) ListInstanceMods(ctx context.Context, instanceID string) ([]Li
 
 const saveRuntime = `-- name: SaveRuntime :exec
 UPDATE instances
-SET status = ?, desired_state = ?, crash_count = ?, restart_paused = ?, last_boot_failure_json = ?,
+SET status = ?, desired_state = ?, stop_reason = ?, crash_count = ?, restart_paused = ?, last_boot_failure_json = ?,
     pid = ?, pid_started_at = ?, pid_executable_path = ?, last_ready_ms = ?, updated_at = ?
 WHERE id = ?
 `
@@ -331,6 +331,7 @@ WHERE id = ?
 type SaveRuntimeParams struct {
 	Status              string
 	DesiredState        string
+	StopReason          string
 	CrashCount          int64
 	RestartPaused       int64
 	LastBootFailureJson *string
@@ -347,6 +348,7 @@ func (q *Queries) SaveRuntime(ctx context.Context, arg SaveRuntimeParams) error 
 	_, err := q.db.ExecContext(ctx, saveRuntime,
 		arg.Status,
 		arg.DesiredState,
+		arg.StopReason,
 		arg.CrashCount,
 		arg.RestartPaused,
 		arg.LastBootFailureJson,

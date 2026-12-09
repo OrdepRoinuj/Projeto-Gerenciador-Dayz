@@ -32,22 +32,64 @@ type Body func(ctx context.Context) error
 // PreShutdown desliga as instancias graciosamente; chamado quando o Windows vai desligar.
 type PreShutdown func(ctx context.Context)
 
+// DefaultStopTimeout e o prazo duro para o encerramento gracioso no Stop/Shutdown (M2).
+const DefaultStopTimeout = 20 * time.Second
+
+// RestartSelfTimeout e a janela maxima de espera/retentativa para subir o servico no restart-self (M2).
+const RestartSelfTimeout = 120 * time.Second
+
+const (
+	serviceDisplayName = "ToxicLoopZ Daemon"
+	serviceDescription = "Gerenciador de servidores DayZ — ORD Modding"
+)
+
+// RunOptions configura a execucao do daemon sob o SCM do Windows.
+type RunOptions struct {
+	Body          Body
+	Drain         func()
+	PreShutdown   PreShutdown
+	Timeout       time.Duration
+	StopTimeout   time.Duration
+	OnStopTimeout func()
+}
+
 // Run entrega o processo ao SCM. drain (opcional) e chamado no PRESHUTDOWN antes de pre.
 func Run(body Body, pre PreShutdown, preshutdownTimeout time.Duration, drain ...func()) error {
 	var drainFn func()
 	if len(drain) > 0 {
 		drainFn = drain[0]
 	}
-	return svc.Run(Name, &Handler{Body: body, Drain: drainFn, PreShutdown: pre, Timeout: preshutdownTimeout})
+	return RunWithOptions(RunOptions{
+		Body:        body,
+		Drain:       drainFn,
+		PreShutdown: pre,
+		Timeout:     preshutdownTimeout,
+		StopTimeout: DefaultStopTimeout,
+	})
+}
+
+// RunWithOptions entrega o processo ao SCM com opcoes completas de StopTimeout e OnStopTimeout (M2).
+func RunWithOptions(opt RunOptions) error {
+	return svc.Run(Name, &Handler{
+		Body:          opt.Body,
+		Drain:         opt.Drain,
+		PreShutdown:   opt.PreShutdown,
+		Timeout:       opt.Timeout,
+		StopTimeout:   opt.StopTimeout,
+		OnStopTimeout: opt.OnStopTimeout,
+	})
 }
 
 // Handler implementa svc.Handler. Exportado para os testes chamarem Execute com canais falsos.
 type Handler struct {
-	Body        Body
-	Drain       func() // opcional: entra em drenagem antes de PreShutdown (C1)
-	PreShutdown PreShutdown
-	Timeout     time.Duration // ORD_SHUTDOWN_TIMEOUT_SEC + 30 s
-	Tick        time.Duration // intervalo do StopPending; padrao 3 s (spec: <= 5 s)
+	Body          Body
+	Drain         func() // opcional: entra em drenagem antes de PreShutdown (C1)
+	PreShutdown   PreShutdown
+	Timeout       time.Duration // ORD_SHUTDOWN_TIMEOUT_SEC + 30 s
+	StopTimeout   time.Duration // prazo duro para encerramento gracioso no Stop/Shutdown; padrao 20 s (M2)
+	Tick          time.Duration // intervalo do StopPending; padrao 3 s (spec: <= 5 s)
+	OnStopTimeout func()        // opcional: log e fechamento seguro do banco antes da saida forcada (M2)
+	ExitFn        func(int)     // opcional: padrao os.Exit (injetavel em testes)
 }
 
 const accepts = svc.AcceptStop | svc.AcceptPreShutdown
@@ -58,6 +100,14 @@ func (h *Handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 	tick := h.Tick
 	if tick <= 0 {
 		tick = 3 * time.Second
+	}
+	stopTimeout := h.StopTimeout
+	if stopTimeout <= 0 {
+		stopTimeout = DefaultStopTimeout
+	}
+	exitFn := h.ExitFn
+	if exitFn == nil {
+		exitFn = os.Exit
 	}
 	status <- svc.Status{State: svc.StartPending}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -74,6 +124,8 @@ func (h *Handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 		cp := uint32(1)
 		t := time.NewTicker(tick)
 		defer t.Stop()
+		deadline := time.NewTimer(stopTimeout)
+		defer deadline.Stop()
 		for {
 			select {
 			case err := <-done:
@@ -84,6 +136,12 @@ func (h *Handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 			case <-t.C:
 				cp++
 				stopPending(cp, 2*tick)
+			case <-deadline.C:
+				if h.OnStopTimeout != nil {
+					h.OnStopTimeout()
+				}
+				exitFn(1)
+				return true, 1
 			}
 		}
 	}
@@ -144,22 +202,122 @@ var (
 
 const selfRestartAccessMask = windows.ACCESS_MASK(windows.SERVICE_START | windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS)
 
-func Install(exe string, args []string, preshutdown time.Duration) error {
+type scmService interface {
+	Config() (mgr.Config, error)
+	UpdateConfig(mgr.Config) error
+	SetPreshutdownTimeout(time.Duration) error
+	ApplySelfRestartDACL() error
+	SetRecoveryActions([]mgr.RecoveryAction, uint32) error
+	Delete() error
+	Close() error
+}
+
+type scmManager interface {
+	OpenService(name string) (scmService, error)
+	CreateService(name, exepath string, c mgr.Config, args ...string) (scmService, error)
+	Disconnect() error
+}
+
+type realSCMService struct{ s *mgr.Service }
+
+func (r *realSCMService) Config() (mgr.Config, error)     { return r.s.Config() }
+func (r *realSCMService) UpdateConfig(c mgr.Config) error { return r.s.UpdateConfig(c) }
+func (r *realSCMService) SetPreshutdownTimeout(d time.Duration) error {
+	return setPreshutdownTimeout(r.s.Handle, d)
+}
+func (r *realSCMService) ApplySelfRestartDACL() error { return ApplySelfRestartDACL(r.s.Handle) }
+func (r *realSCMService) SetRecoveryActions(a []mgr.RecoveryAction, resetPeriod uint32) error {
+	return r.s.SetRecoveryActions(a, resetPeriod)
+}
+func (r *realSCMService) Delete() error { return r.s.Delete() }
+func (r *realSCMService) Close() error  { return r.s.Close() }
+
+type realSCMManager struct{ m *mgr.Mgr }
+
+func (r *realSCMManager) OpenService(name string) (scmService, error) {
+	s, err := r.m.OpenService(name)
+	if err != nil {
+		return nil, err
+	}
+	return &realSCMService{s: s}, nil
+}
+
+func (r *realSCMManager) CreateService(name, exepath string, c mgr.Config, args ...string) (scmService, error) {
+	s, err := r.m.CreateService(name, exepath, c, args...)
+	if err != nil {
+		return nil, err
+	}
+	return &realSCMService{s: s}, nil
+}
+
+func (r *realSCMManager) Disconnect() error { return r.m.Disconnect() }
+
+func connectRealSCM() (scmManager, error) {
 	m, err := mgr.Connect()
+	if err != nil {
+		return nil, err
+	}
+	return &realSCMManager{m: m}, nil
+}
+
+func buildServiceBinaryPath(exe string, args []string) string {
+	cmd := make([]string, 0, 1+len(args))
+	cmd = append(cmd, exe)
+	cmd = append(cmd, args...)
+	return windows.ComposeCommandLine(cmd)
+}
+
+func defaultRecoveryActions() []mgr.RecoveryAction {
+	return []mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: time.Minute},
+	}
+}
+
+func Install(exe string, args []string, preshutdown time.Duration) error {
+	return installWithSCM(connectRealSCM, exe, args, preshutdown)
+}
+
+func installWithSCM(connect func() (scmManager, error), exe string, args []string, preshutdown time.Duration) error {
+	m, err := connect()
 	if err != nil {
 		return fmt.Errorf("service: conectando ao SCM (precisa de console elevado): %w", err)
 	}
 	defer func() { _ = m.Disconnect() }()
 	if s, err := m.OpenService(Name); err == nil {
 		defer func() { _ = s.Close() }()
-		if err := ApplySelfRestartDACL(s.Handle); err != nil {
+		cur, err := s.Config()
+		if err != nil {
+			return fmt.Errorf("service: lendo configuracao existente de %s: %w", Name, err)
+		}
+		if cur.ServiceType == 0 {
+			cur.ServiceType = windows.SERVICE_WIN32_OWN_PROCESS
+		}
+		if cur.SidType == windows.SERVICE_SID_TYPE_NONE {
+			cur.SidType = windows.SERVICE_SID_TYPE_UNRESTRICTED
+		}
+		cur.DisplayName = serviceDisplayName
+		cur.Description = serviceDescription
+		cur.StartType = mgr.StartAutomatic
+		cur.BinaryPathName = buildServiceBinaryPath(exe, args)
+		cur.ServiceStartName = Account
+		cur.Password = ""
+		if err := s.UpdateConfig(cur); err != nil {
+			return fmt.Errorf("service: atualizando configuracao de %s: %w", Name, err)
+		}
+		if err := s.SetPreshutdownTimeout(preshutdown); err != nil {
+			return err
+		}
+		if err := s.ApplySelfRestartDACL(); err != nil {
 			return fmt.Errorf("service: reparando DACL de restart-self: %w", err)
 		}
+		_ = s.SetRecoveryActions(defaultRecoveryActions(), 86400)
 		return fmt.Errorf("%w: %s", ErrAlreadyInstalled, Name)
 	}
 	s, err := m.CreateService(Name, exe, mgr.Config{
-		DisplayName:      "ToxicLoopZ Daemon",
-		Description:      "Gerenciador de servidores DayZ — ORD Modding",
+		DisplayName:      serviceDisplayName,
+		Description:      serviceDescription,
 		StartType:        mgr.StartAutomatic,
 		ServiceStartName: Account,
 	}, args...)
@@ -167,20 +325,16 @@ func Install(exe string, args []string, preshutdown time.Duration) error {
 		return fmt.Errorf("service: criando: %w", err)
 	}
 	defer func() { _ = s.Close() }()
-	if err := setPreshutdownTimeout(s.Handle, preshutdown); err != nil {
+	if err := s.SetPreshutdownTimeout(preshutdown); err != nil {
 		_ = s.Delete()
 		return err
 	}
-	if err := ApplySelfRestartDACL(s.Handle); err != nil {
+	if err := s.ApplySelfRestartDACL(); err != nil {
 		_ = s.Delete()
 		return err
 	}
 	// Reinicia o daemon se ele cair (as instancias seguem rodando de qualquer forma).
-	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
-		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: time.Minute},
-	}, 86400)
+	_ = s.SetRecoveryActions(defaultRecoveryActions(), 86400)
 	return nil
 }
 
@@ -377,14 +531,33 @@ func Stop() error {
 	return nil
 }
 
-// RestartSelf solicita parada limpa do servico no SCM, aguarda SERVICE_STOPPED (ate 30 s)
-// e o termino real de waitPID (se > 0), e chama Start() com ate 3 retentativas (spec §3.2).
+type restartService interface {
+	Query() (svc.Status, error)
+	Control(c svc.Cmd) (svc.Status, error)
+	Start(args ...string) error
+}
+
+// RestartSelf solicita parada limpa do servico no SCM, aguarda SERVICE_STOPPED e o termino real
+// de waitPID (se > 0), e retenta Start() dentro da janela de 120 s (spec §3.2, M2).
 func RestartSelf(waitPID int) error {
 	s, closeFn, err := openForControl(windows.SERVICE_START | windows.SERVICE_STOP | windows.SERVICE_QUERY_STATUS)
 	if err != nil {
 		return err
 	}
 	defer closeFn()
+	return restartSelfWith(s, waitPID, waitProcessExit, RestartSelfTimeout, 250*time.Millisecond, time.Second)
+}
+
+func restartSelfWith(s restartService, waitPID int, waitProc func(int, time.Duration) error, timeout, pollInterval, retryDelay time.Duration) error {
+	if timeout <= 0 {
+		timeout = RestartSelfTimeout
+	}
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
+	if retryDelay <= 0 {
+		retryDelay = time.Second
+	}
 
 	st, err := s.Query()
 	if err == nil && st.State != svc.Stopped {
@@ -393,7 +566,7 @@ func RestartSelf(waitPID int) error {
 		}
 	}
 
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for {
 		st, err = s.Query()
 		if err != nil {
@@ -403,31 +576,39 @@ func RestartSelf(waitPID int) error {
 			break
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("service: timeout (30s) aguardando %s parar (estado: %s)", Name, stateName(st.State))
+			return fmt.Errorf("service: timeout (%s) aguardando %s parar (estado: %s)", timeout, Name, stateName(st.State))
 		}
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(pollInterval)
 	}
 
 	if waitPID > 0 {
 		rem := time.Until(deadline)
-		if rem < 5*time.Second {
-			rem = 5 * time.Second
+		minWait := 5 * time.Second
+		if timeout < minWait {
+			minWait = timeout
 		}
-		if err := waitProcessExit(waitPID, rem); err != nil {
+		if rem < minWait {
+			rem = minWait
+		}
+		if err := waitProc(waitPID, rem); err != nil {
 			return err
 		}
 	}
 
 	var startErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		if startErr = s.Start(); startErr == nil {
+	attempts := 0
+	for {
+		attempts++
+		startErr = s.Start()
+		if startErr == nil || errors.Is(startErr, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 			return nil
 		}
-		if attempt < 3 {
-			time.Sleep(time.Second)
+		if attempts >= 3 && !time.Now().Before(deadline) {
+			break
 		}
+		time.Sleep(retryDelay)
 	}
-	return fmt.Errorf("service: iniciando %s apos 3 tentativas: %w", Name, startErr)
+	return fmt.Errorf("service: iniciando %s apos %d tentativas (janela %s): %w", Name, attempts, timeout, startErr)
 }
 
 func openForControl(access uint32) (*mgr.Service, func(), error) {

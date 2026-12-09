@@ -119,10 +119,15 @@ func (s *Supervisor) Restart(ctx context.Context, id string, opt RestartOptions)
 // stopLocked e a parada comum a Stop e Restart. desired e o desired_state final.
 func (s *Supervisor) stopLocked(ctx context.Context, inst *dbq.Instance, opt StopOptions, desired string) error {
 	id := inst.ID
+	reason := StopReasonNone
+	if desired == StatusStopped {
+		reason = StopReasonManual
+	}
 	switch inst.Status {
 	case StatusStopped, StatusCrashed, StatusCrashLoop:
-		if inst.DesiredState != desired {
+		if inst.DesiredState != desired || inst.StopReason != reason {
 			inst.DesiredState = desired
+			inst.StopReason = reason
 			s.saveBG(inst)
 		}
 		return nil
@@ -135,9 +140,8 @@ func (s *Supervisor) stopLocked(ctx context.Context, inst *dbq.Instance, opt Sto
 		if w != nil {
 			w.stopping.Store(true)
 		}
-		s.markStopped(inst, w)
-		inst.DesiredState = desired
-		s.saveBG(inst)
+		inst.StopReason = reason
+		s.markStoppedWithDesired(inst, w, desired)
 		return nil
 	}
 	if err != nil {
@@ -153,9 +157,8 @@ func (s *Supervisor) stopLocked(ctx context.Context, inst *dbq.Instance, opt Sto
 				w.stopping.Store(true)
 			}
 			s.killAndWait(p)
-			s.markStopped(inst, w)
-			inst.DesiredState = desired
-			s.saveBG(inst)
+			inst.StopReason = reason
+			s.markStoppedWithDesired(inst, w, desired)
 			return nil
 		}
 		return cli.WithCode(cli.ExitPrecondition,
@@ -171,13 +174,14 @@ func (s *Supervisor) stopLocked(ctx context.Context, inst *dbq.Instance, opt Sto
 	if w != nil {
 		w.stopping.Store(true)
 	}
-	inst.Status, inst.DesiredState = StatusStopping, desired
+	inst.Status, inst.DesiredState, inst.StopReason = StatusStopping, desired, reason
 	if err := s.save(ctx, inst); err != nil {
 		return err
 	}
-	err = s.shutdownAndWait(ctx, inst, w, p, client, opt.ForceAfter)
-	if inst.DesiredState != desired {
+	err = s.shutdownAndWait(ctx, inst, w, p, client, opt.ForceAfter, desired)
+	if inst.DesiredState != desired || inst.StopReason != reason {
 		inst.DesiredState = desired
+		inst.StopReason = reason
 		s.saveBG(inst)
 	}
 	return err
@@ -249,7 +253,7 @@ func (s *Supervisor) warn(ctx context.Context, inst dbq.Instance, client *rcon.C
 // (permitido porque o servidor aceitou o #shutdown) e devolve exit 8.
 // shutdownAndWait manda #lock e #shutdown e espera o processo sair; depois de wait (0 = o
 // ORD_SHUTDOWN_TIMEOUT_SEC) encerra a forca.
-func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w *watcher, p *proc.Process, client *rcon.Client, wait time.Duration) error {
+func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w *watcher, p *proc.Process, client *rcon.Client, wait time.Duration, desired string) error {
 	if wait < s.cfg.ShutdownTimeout {
 		wait = s.cfg.ShutdownTimeout
 	}
@@ -266,7 +270,7 @@ func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w 
 	switch {
 	case err == nil:
 		s.log.Info("instancia parada", "instance", inst.ID, "after", s.opt.Now().Sub(sent).Round(time.Second))
-		s.markStopped(inst, w)
+		s.markStoppedWithDesired(inst, w, desired)
 		return nil
 	case ctx.Err() != nil:
 		// O chamador (ou o daemon) desistiu: continua em stopping; a reconciliacao retoma.
@@ -275,7 +279,7 @@ func (s *Supervisor) shutdownAndWait(ctx context.Context, inst *dbq.Instance, w 
 		s.log.Error("ALERTA anomalous_shutdown: o servidor nao encerrou apos o #shutdown; encerrando a forca",
 			"alert", "anomalous_shutdown", "instance", inst.ID, "timeout", wait)
 		s.killAndWait(p)
-		s.markStopped(inst, w)
+		s.markStoppedWithDesired(inst, w, desired)
 		return cli.Codef(cli.ExitShutdownTimeout, "instancia %s nao encerrou em %s apos o #shutdown e foi encerrada a forca", inst.ID, wait)
 	}
 }
@@ -291,8 +295,12 @@ func (s *Supervisor) dialRCon(ctx context.Context, inst dbq.Instance) (*rcon.Cli
 }
 
 func (s *Supervisor) markStopped(inst *dbq.Instance, w *watcher) {
+	s.markStoppedWithDesired(inst, w, StatusStopped)
+}
+
+func (s *Supervisor) markStoppedWithDesired(inst *dbq.Instance, w *watcher, desired string) {
 	inst.Status = StatusStopped
-	inst.DesiredState = StatusStopped
+	inst.DesiredState = desired
 	clearIdentity(inst)
 	s.saveBG(inst)
 	removeActiveCfgs(filepath.Join(inst.RootPath, "battleye"))
@@ -303,26 +311,18 @@ func (s *Supervisor) markStopped(inst *dbq.Instance, w *watcher) {
 
 // Relink recria as junctions de mods a partir do banco (ord instance relink). Exige instancia parada.
 func (s *Supervisor) Relink(ctx context.Context, id string) (depot.RelinkResult, error) {
-	lctx, cancel := s.withLifecycle(ctx)
-	defer cancel()
-	unlock, err := s.lockCtx(lctx, id)
-	if err != nil {
-		if s.draining.Load() {
-			return depot.RelinkResult{}, ErrDraining
-		}
-		return depot.RelinkResult{}, err
-	}
-	defer unlock()
-	inst, err := s.load(lctx, id)
-	if err != nil {
-		return depot.RelinkResult{}, err
-	}
-	switch inst.Status {
-	case StatusStopped, StatusCrashed, StatusCrashLoop:
-	default:
-		return depot.RelinkResult{}, precondition("instancia %s precisa estar parada para recriar as junctions (status %s)", id, inst.Status)
-	}
-	mods, err := s.st.R.ListEnabledMods(ctx, id)
+	var res depot.RelinkResult
+	err := s.WithStopped(ctx, id, func(inst dbq.Instance) error {
+		var rerr error
+		res, rerr = s.RelinkLocked(ctx, inst)
+		return rerr
+	})
+	return res, err
+}
+
+// RelinkLocked recria as junctions de mods de uma instancia ja validada e travada por WithStopped (M2).
+func (s *Supervisor) RelinkLocked(ctx context.Context, inst dbq.Instance) (depot.RelinkResult, error) {
+	mods, err := s.st.R.ListEnabledMods(ctx, inst.ID)
 	if err != nil {
 		return depot.RelinkResult{}, err
 	}
