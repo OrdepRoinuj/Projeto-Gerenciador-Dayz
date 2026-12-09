@@ -169,23 +169,23 @@ describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () 
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("T-45: renderiza logo de assets/ e 4 linhas com ToxicLoopZ preservando maiusculas/minusculas exatas (omite versao quando ausente)", () => {
+  it("T-45: renderiza logo OrdModding Dev Lab e preserva ToxicLoopZ sem 'DIE · Divisão ADM' (omite versao quando ausente)", () => {
     const { container, rerender } = render(<BrandLogo version="0.1.0" />);
 
-    const img = screen.getByAltText("Logo ToxicLoopZ DIE") as HTMLImageElement;
-    expect(img.getAttribute("src")).toContain("logo-die");
+    const img = screen.getByAltText("ToxicLoopZ — OrdModding Dev Lab") as HTMLImageElement;
+    expect(img.getAttribute("src")).toContain("logo-ordmodding");
 
     const nameEl = container.querySelector(".brand-name");
     expect(nameEl?.textContent).toBe("ToxicLoopZ");
     expect(nameEl?.textContent).not.toBe("TOXICLOOPZ");
 
-    expect(screen.getByText("DIE · Divisão ADM")).toBeTruthy();
+    expect(screen.queryByText(/Divisão ADM/i)).toBeNull();
     expect(screen.getByText("by OrdepRoinuj")).toBeTruthy();
 
     const verEl = screen.getByText("v0.1.0");
     expect(verEl.className).toContain("mono");
 
-    // Sem versao (ex.: tela de login): omite o badge da 4a linha
+    // Sem versao (ex.: tela de login): omite o badge de versao
     rerender(<BrandLogo />);
     expect(container.querySelector(".brand-version")).toBeNull();
   });
