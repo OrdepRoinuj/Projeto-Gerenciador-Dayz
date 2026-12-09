@@ -189,7 +189,7 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		return err
 	}
 	if cfg.JWTSecret != "" {
-		authSvc, err := newDaemonAuth(cfg, st, box)
+		authSvc, err := newDaemonAuth(cfg, st, box, aud, al.Event)
 		if err != nil {
 			_ = st.Close()
 			return fail(cli.ExitConfig, err)
@@ -269,7 +269,7 @@ func (d *daemon) body(ctx context.Context) error {
 		return cli.WithCode(cli.ExitConflict, fmt.Errorf("abrindo %s (outro ordd rodando?): %w", d.pipe, err))
 	}
 	srv := &api.Server{Store: d.st, Sup: d.sup, Prov: d.prov, Jobs: d.q, Mods: d.mods, Updates: d.upd, Backups: d.bk, Settings: d.set, Audit: d.aud,
-		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, SteamStream: d.steamStream, Policies: d.policies, Log: d.log, Version: version}
+		Auth: d.auth, CORSOrigins: d.cfg.CORSOrigins, TrustedProxy: d.cfg.TrustedProxy, Web: web.Dist(), Content: d.cs, ContentMaxMB: d.cfg.ContentMaxFileMB, SteamStream: d.steamStream, Policies: d.policies, Log: d.log, Version: version}
 
 	httpBind := ""
 	if d.auth != nil {
@@ -557,12 +557,12 @@ func newBootJWTSecret(baseSecret string) ([]byte, error) {
 	return mac.Sum(nil), nil
 }
 
-func newDaemonAuth(cfg *config.Config, st *store.Store, box *secrets.Box) (*auth.Service, error) {
+func newDaemonAuth(cfg *config.Config, st *store.Store, box *secrets.Box, aud *audit.Logger, onEvent func(id, action string, meta map[string]any)) (*auth.Service, error) {
 	secret, err := newBootJWTSecret(cfg.JWTSecret)
 	if err != nil {
 		return nil, err
 	}
-	return &auth.Service{Store: st, Box: box, Secret: secret, AccessTTL: cfg.JWTAccessTTL, RefreshTTL: cfg.JWTRefreshTTL}, nil
+	return &auth.Service{Store: st, Box: box, Secret: secret, AccessTTL: cfg.JWTAccessTTL, RefreshTTL: cfg.JWTRefreshTTL, Audit: aud, OnEvent: onEvent}, nil
 }
 
 func newAuth(cfg *config.Config, st *store.Store, box *secrets.Box) *auth.Service {

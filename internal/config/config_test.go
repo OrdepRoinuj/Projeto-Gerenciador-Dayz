@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ func TestDefaults(t *testing.T) {
 	assert.Equal(t, 90*time.Second, c.ShutdownTimeout)
 	assert.Equal(t, 600*time.Second, c.ReadyTimeout)
 	assert.Equal(t, config.SlotPorts{Game: 2402, Query: 27026, RCon: 2410}, c.Ports.ForSlot(1))
+	assert.Equal(t, "none", c.TrustedProxy)
 	assert.Empty(t, c.ConfigFile)
 }
 
@@ -78,11 +80,18 @@ func TestValidation(t *testing.T) {
 		"stride pequeno sobrepoe":     {"ORD_PORT_STRIDE_GAME": "3"},
 		"env desconhecido":            {"ORD_ENV": "staging"},
 		"formato de log desconhecido": {"ORD_LOG_FORMAT": "xml"},
+		"trusted proxy invalido":      {"ORD_TRUSTED_PROXY": "nginx"},
 	}
 	for name, env := range cases {
 		env["ORD_DATA_DIR"] = dir
 		_, err := config.Load(nil, envOf(env))
 		require.ErrorIs(t, err, config.ErrInvalid, name)
+	}
+
+	for _, mode := range []string{"none", "cloudflare", "xff", "CLOUDFLARE", "XFF"} {
+		c, err := config.Load(nil, envOf(map[string]string{"ORD_DATA_DIR": dir, "ORD_TRUSTED_PROXY": mode}))
+		require.NoError(t, err, mode)
+		assert.Equal(t, strings.ToLower(mode), c.TrustedProxy)
 	}
 
 	_, err := config.Load(nil, envOf(map[string]string{"ORD_DATA_DIR": "relativo"}))

@@ -48,13 +48,14 @@ function Users() {
   const create = (e: FormEvent) => {
     e.preventDefault();
     op.mutate(async () => {
-      const res = await api<{ user: UserView; totp?: Enrollment }>("/v1/auth/users", { method: "POST", body: form });
+      const res = await withOTP((otp) => api<{ user: UserView; totp?: Enrollment }>("/v1/auth/users", { method: "POST", body: form, otp }));
       if (res.totp) setEnr({ who: res.user.username, e: res.totp });
       setForm({ username: "", password: "", totp: true });
       setEdit(res.user.id);
     });
   };
-  const setRoleFor = (u: UserView) => op.mutate(() => api(`/v1/auth/users/${u.id}/roles`, { method: "POST", body: { instance_id: scope, role } }));
+  const setRoleFor = (u: UserView) =>
+    op.mutate(() => withOTP((otp) => api(`/v1/auth/users/${u.id}/roles`, { method: "POST", body: { instance_id: scope, role }, otp })));
   const toggle = (u: UserView) => op.mutate(() => api(`/v1/auth/users/${u.id}/disabled`, { method: "POST", body: { disabled: !u.disabled } }));
   const resetPw = async (u: UserView) => {
     const pw = await confirm({ title: `Nova senha de ${u.username}`, message: "Nova senha (mínimo 12 caracteres). As sessões abertas dele caem.", input: "", confirmLabel: "Trocar" });

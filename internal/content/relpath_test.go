@@ -18,6 +18,8 @@ func TestCleanRelPath(t *testing.T) {
 		"db/CON.xml", "db/types.xml.", "db/TYPES~1.XML", "con", "lpt9.txt", "db/nul", "db/com1.json",
 		"../x.xml", "db/../../x", `db\types.xml`, "/db/types.xml", "C:/x.xml", "db/types.xml:ads",
 		"db//types.xml", "./db/types.xml", "db/tipo .xml ", "db/a|b.xml", "db/a?.xml", "db/\x01.xml", "",
+		"storage_1/players.db", "STORAGE_1/players.db", "storage_custom/data/types.xml", "storage_",
+		"profiles/DayZServer.RPT", "PROFILES/cfggameplay.json", "profiles",
 	} {
 		_, err := cleanRelPath(bad, true)
 		require.Error(t, err, "%q", bad)

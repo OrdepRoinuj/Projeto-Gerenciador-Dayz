@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
@@ -1054,7 +1055,16 @@ func (s *Server) contentSave(w http.ResponseWriter, r *http.Request) {
 	}
 	var req ContentSave
 	// JSON pode escapar cada byte: margem de 2x sobre o limite do arquivo
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*limit+4096)).Decode(&req); err != nil {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2*limit+4096))
+	if err != nil {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+		return
+	}
+	if !utf8.Valid(rawBody) {
+		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: conteudo nao e UTF-8 valido"))
+		return
+	}
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
 		return
 	}

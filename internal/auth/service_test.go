@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
@@ -228,10 +230,188 @@ func TestSetPasswordAndEnrollTOTP(t *testing.T) {
 	_, err = s.Refresh(ctx, sess.RefreshToken)
 	require.ErrorIs(t, err, auth.ErrUnauthenticated)
 
-	enr2, err := s.EnrollTOTP(ctx, u.ID)
+	// Enrolamento TOTP em duas etapas (C7): exige senha atual e gera segredo pendente sem ativar.
+	_, err = s.EnrollTOTP(ctx, u.ID, "", "127.0.0.1")
+	assert.Equal(t, cli.ExitUsage, cli.Code(err), "senha atual obrigatoria")
+	_, err = s.EnrollTOTP(ctx, u.ID, "senha-errada-1234", "127.0.0.1")
+	assert.Equal(t, cli.ExitAuth, cli.Code(err), "senha atual incorreta")
+
+	enr2, err := s.EnrollTOTP(ctx, u.ID, "nova-senha-valida-123", "127.0.0.1")
 	require.NoError(t, err)
 	assert.NotEqual(t, enr1.Secret, enr2.Secret)
-	code2, err := totp.GenerateCode(enr2.Secret, c.t)
+
+	// Antes da confirmacao, o segredo antigo continua ativo e o novo ainda nao valida via VerifyOTP.
+	code1, err := totp.GenerateCode(enr1.Secret, c.t)
 	require.NoError(t, err)
-	require.NoError(t, s.VerifyOTP(ctx, u.ID, code2))
+	require.NoError(t, s.VerifyOTP(ctx, u.ID, code1))
+
+	// Confirmacao com codigo invalido falha e nao ativa o segredo pendente.
+	require.Error(t, s.ConfirmTOTP(ctx, u.ID, "000000"))
+
+	// Confirmacao com codigo valido do segredo pendente ativa o novo TOTP e consome o passo.
+	c.t = c.t.Add(30 * time.Second)
+	confirmCode, err := totp.GenerateCode(enr2.Secret, c.t)
+	require.NoError(t, err)
+	require.NoError(t, s.ConfirmTOTP(ctx, u.ID, confirmCode))
+	require.Error(t, s.VerifyOTP(ctx, u.ID, confirmCode), "codigo de confirmacao nao pode ser reutilizado")
+
+	// No proximo passo, o novo segredo valida normalmente.
+	c.t = c.t.Add(30 * time.Second)
+	nextCode, err := totp.GenerateCode(enr2.Secret, c.t)
+	require.NoError(t, err)
+	require.NoError(t, s.VerifyOTP(ctx, u.ID, nextCode))
+
+	// ConfirmTOTP sem pendencia falha.
+	require.Error(t, s.ConfirmTOTP(ctx, u.ID, nextCode))
+
+	// ResetTOTP administrativo ativa imediatamente.
+	enr3, err := s.ResetTOTP(ctx, u.ID)
+	require.NoError(t, err)
+	assert.NotEqual(t, enr2.Secret, enr3.Secret)
+	c.t = c.t.Add(30 * time.Second)
+	code3, err := totp.GenerateCode(enr3.Secret, c.t)
+	require.NoError(t, err)
+	require.NoError(t, s.VerifyOTP(ctx, u.ID, code3))
+}
+
+func TestTOTPLockoutAuditAndAlert(t *testing.T) {
+	s, c := newService(t)
+	ctx := context.Background()
+
+	var events []string
+	var lastMeta map[string]any
+	s.OnEvent = func(_, action string, meta map[string]any) {
+		events = append(events, action)
+		lastMeta = meta
+	}
+
+	u, enr, err := s.InitOwner(ctx, "dono", pw)
+	require.NoError(t, err)
+
+	// 4 falhas consecutivas nao bloqueiam; uma validacao correta zera o contador.
+	for range 4 {
+		err = s.VerifyOTP(ctx, u.ID, "000000")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, auth.ErrMFALocked)
+	}
+	validCode, err := totp.GenerateCode(enr.Secret, c.t)
+	require.NoError(t, err)
+	require.NoError(t, s.VerifyOTP(ctx, u.ID, validCode))
+	assert.Empty(t, events, "sucesso zerou contador sem disparar lockout")
+
+	// Agora 5 falhas consecutivas bloqueiam por 15 minutos, gravam mfa.locked e disparam alerta.
+	for i := range 4 {
+		err = s.VerifyOTP(ctx, u.ID, "111111")
+		require.Error(t, err, "tentativa %d", i+1)
+		assert.NotErrorIs(t, err, auth.ErrMFALocked)
+	}
+	err = s.VerifyOTP(ctx, u.ID, "111111")
+	require.ErrorIs(t, err, auth.ErrMFALocked, "5a falha consecutiva dispara lockout")
+	require.Equal(t, []string{"mfa.locked"}, events)
+	assert.Equal(t, "dono", lastMeta["username"])
+	assert.Equal(t, 5, lastMeta["attempts"])
+	assert.Equal(t, 15, lastMeta["lockout_minutes"])
+
+	// Mesmo um codigo valido e recusado durante os 15 minutos de bloqueio.
+	c.t = c.t.Add(30 * time.Second)
+	validWhileLocked, err := totp.GenerateCode(enr.Secret, c.t)
+	require.NoError(t, err)
+	err = s.VerifyOTP(ctx, u.ID, validWhileLocked)
+	require.ErrorIs(t, err, auth.ErrMFALocked)
+
+	// Apos 15 minutos, o TOTP volta a funcionar normalmente.
+	c.t = c.t.Add(15 * time.Minute)
+	validAfter, err := totp.GenerateCode(enr.Secret, c.t)
+	require.NoError(t, err)
+	require.NoError(t, s.VerifyOTP(ctx, u.ID, validAfter))
+
+	// Auditoria registra mfa.locked sem vazar segredos/codigos e mantem cadeia SHA-256 integra.
+	n, err := audit.Verify(ctx, s.Store)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, n, 1)
+	rows, err := s.Store.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	found := false
+	for _, r := range rows {
+		if r.Action == "mfa.locked" {
+			found = true
+			assert.Equal(t, audit.ActorUser, r.ActorType)
+			assert.Equal(t, "dono", r.ActorID)
+			assert.Equal(t, audit.ResultDenied, r.Result)
+		}
+		assert.NotContains(t, r.MetadataJson, enr.Secret)
+		assert.NotContains(t, r.MetadataJson, "111111")
+		assert.NotContains(t, r.MetadataJson, validCode)
+	}
+	assert.True(t, found, "evento mfa.locked deve constar na auditoria")
+}
+
+func TestArgon2SemaphoreIPAndGlobalUserLimitsAndBoundedMap(t *testing.T) {
+	s, c := newService(t)
+	s.MaxFailureEntries = 32
+	ctx := context.Background()
+	_, _, err := s.InitOwner(ctx, "dono", pw)
+	require.NoError(t, err)
+
+	// 1. Semaforo Argon2id (2 slots): quando saturado, rejeita imediatamente com ErrAuthBusy sem contar falha.
+	rel1 := auth.AcquireArgonSlotForTest()
+	rel2 := auth.AcquireArgonSlotForTest()
+	_, err = s.Login(ctx, "dono", pw, "198.51.100.1")
+	require.ErrorIs(t, err, auth.ErrAuthBusy)
+	pairN, ipN, userN, _ := s.FailureSizesForTest()
+	assert.Zero(t, pairN+ipN+userN, "ErrAuthBusy nao deve incrementar contadores de falha")
+	rel2()
+	rel1()
+
+	// 2. Limite por IP (antes do Argon2id): 15 falhas de usuarios distintos bloqueiam o IP.
+	const sprayIP = "203.0.113.55"
+	for i := range 15 {
+		_, err = s.Login(ctx, fmt.Sprintf("aleatorio_%02d", i), "senha-errada-123", sprayIP)
+		require.ErrorIs(t, err, auth.ErrUnauthenticated)
+	}
+	// Mesmo com os 2 slots do Argon2 ocupados, o limite por IP rejeita ANTES do Argon2 com ErrRateLimited.
+	rel1 = auth.AcquireArgonSlotForTest()
+	rel2 = auth.AcquireArgonSlotForTest()
+	_, err = s.Login(ctx, "dono", pw, sprayIP)
+	rel2()
+	rel1()
+	require.ErrorIs(t, err, auth.ErrRateLimited, "IP bloqueado antes do Argon2id")
+
+	// 3. Limite global por usuario (20 falhas/hora independente do IP): bloqueia rotacao de IP.
+	for i := range 20 {
+		ip := fmt.Sprintf("198.51.100.%d", 100+i)
+		_, err = s.Login(ctx, "dono", "senha-errada-rotacao", ip)
+		require.ErrorIs(t, err, auth.ErrUnauthenticated)
+	}
+	// 21a tentativa de um novo IP e rejeitada ANTES do Argon2id mesmo com a senha certa.
+	rel1 = auth.AcquireArgonSlotForTest()
+	rel2 = auth.AcquireArgonSlotForTest()
+	_, err = s.Login(ctx, "dono", pw, "198.51.100.250")
+	rel2()
+	rel1()
+	require.ErrorIs(t, err, auth.ErrRateLimited, "limite global por usuario barra rotacao de IP")
+
+	// Apos 1 hora, o limite global expira e o login volta a funcionar.
+	c.t = c.t.Add(61 * time.Minute)
+	_, err = s.Login(ctx, "dono", pw, "198.51.100.250")
+	require.NoError(t, err)
+
+	// 4. Mapa failures limitado em memoria (cap = 32): 80 usuarios aleatorios nunca ultrapassam o teto.
+	for i := range 80 {
+		_, err = s.Login(ctx, fmt.Sprintf("randuser_%03d", i), "senha-errada-123", fmt.Sprintf("10.0.%d.%d", i/200, (i%200)+1))
+		require.ErrorIs(t, err, auth.ErrUnauthenticated)
+	}
+	pairN, ipN, userN, _ = s.FailureSizesForTest()
+	assert.LessOrEqual(t, pairN, 32, "mapa pair limitado")
+	assert.LessOrEqual(t, ipN, 32, "mapa ip limitado")
+	assert.LessOrEqual(t, userN, 32, "mapa user limitado")
+
+	// Limpeza periodica via Prune remove todas as entradas expiradas.
+	c.t = c.t.Add(2 * time.Hour)
+	require.NoError(t, s.Prune(ctx))
+	pairN, ipN, userN, totpN := s.FailureSizesForTest()
+	assert.Zero(t, pairN)
+	assert.Zero(t, ipN)
+	assert.Zero(t, userN)
+	assert.Zero(t, totpN)
 }

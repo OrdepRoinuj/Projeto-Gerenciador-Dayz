@@ -102,18 +102,20 @@ func TestAlerts(t *testing.T) {
 		VALUES ('J1','steamcmd','chernarus_1','download_mod','failed','system',1,?,'steam_guard: codigo necessario')`, now)
 	require.NoError(t, err)
 	svc.Event("chernarus_1", "instance.mem_restart", map[string]any{"private_mb": int64(9000), "limit_mb": int64(8000)})
+	svc.Event("", "mfa.locked", map[string]any{"user_id": "u1", "username": "dono", "attempts": 5, "lockout_minutes": 15})
 
 	require.Eventually(t, func() bool {
 		a := h.all()
 		return strings.Contains(a, "Crash loop · chernarus_1") && strings.Contains(a, "Missing addon X") &&
-			strings.Contains(a, "Job falhou: download_mod") && strings.Contains(a, "steam_guard") && strings.Contains(a, "Restart por memória")
+			strings.Contains(a, "Job falhou: download_mod") && strings.Contains(a, "steam_guard") && strings.Contains(a, "Restart por memória") &&
+			strings.Contains(a, "MFA bloqueado por falhas consecutivas") && strings.Contains(a, "dono")
 	}, 3*time.Second, 20*time.Millisecond, h.all())
 
 	_, err = st.Write.Exec(`UPDATE instances SET status='running' WHERE id='chernarus_1'`)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return strings.Contains(h.all(), "Instância recuperada") }, 3*time.Second, 20*time.Millisecond)
 	assert.NotContains(t, h.all(), "token-secreto")
-	assert.Contains(t, h.all(), "ToxicLoopZ · Ord Modding")
+	assert.Contains(t, h.all(), "ToxicLoopZ · ORD Modding")
 	assert.NotContains(t, h.all(), "DIE")
 	assert.NotContains(t, h.all(), "Divisão ADM")
 }

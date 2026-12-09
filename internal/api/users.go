@@ -162,6 +162,13 @@ func (s *Server) setUserRole(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if role >= auth.RoleAdmin {
+		if err := s.stepUp(r, principalOf(r)); err != nil {
+			s.recordDenied(r, req.InstanceID, "POST /v1/auth/users/{uid}/roles", err)
+			writeErr(w, err)
+			return
+		}
+	}
 	err := s.Auth.SetRole(s.opCtx(), uid, req.InstanceID, role)
 	s.record(r, req.InstanceID, "user.role", err, map[string]any{"user_id": uid, "role": role.String()})
 	if err != nil {
@@ -208,7 +215,7 @@ func (s *Server) resetUserTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := r.PathValue("uid")
-	enr, err := s.Auth.EnrollTOTP(s.opCtx(), uid)
+	enr, err := s.Auth.ResetTOTP(s.opCtx(), uid)
 	s.record(r, "", "user.totp_reset", err, map[string]any{"user_id": uid})
 	if err != nil {
 		writeErr(w, err)
