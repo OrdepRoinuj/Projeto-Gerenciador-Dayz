@@ -1,6 +1,6 @@
 # Manual Técnico — ToxicLoopZ
 
-Referência arquitetural, mapa de pacotes, invariantes internos e procedimentos de build/verificação do **ToxicLoopZ** (`ordd.exe`, `ord.exe` e `ord-web`).
+Referência arquitetural, mapa de pacotes (alinhado ao `REPO_MAP.md`), invariantes internos, identidade **ORD Modding** (`internal/alerts/alerts.go`, `internal/service/service_windows.go`, `cmd/ordd/main.go`) e procedimentos de build/SemVer do **ToxicLoopZ** (`ordd.exe`, `ord.exe` e `ord-web`).
 
 ---
 
@@ -211,6 +211,27 @@ Qualquer divergência de tamanho, truncamento ou `bits` inválido descarta o arq
 
 ---
 
+### 3.7 PWA, Cache Estático e Expiração de Sessão Standalone (`CR-004` + `v1.0.0-alpha.2`/`alpha.3`)
+
+- **Manifesto e Cache-Busting:** `web/index.html` referencia `<link rel="manifest" href="/manifest.webmanifest?v=2" crossorigin="use-credentials" />` (obrigatório para envio de cookies do Cloudflare Access) e ícones PNG versionados (`?v=2`) em `web/public/icons/`.
+- **Service Worker estritamente estático (`web/vite.config.ts` → `web/dist/sw.js`):**
+  - Faz precache exclusivamente de assets estáticos do SPA (`js`, `css`, `html`, `svg`, `png`, `woff2`) com hash SHA-256 por build e `registerType: "autoUpdate"`.
+  - Aplica `NetworkOnly` explícito e `navigateFallbackDenylist` para `/v1/*`, `/api/*` (REST, WebSockets e SSE `/api/events`) e `/cdn-cgi/*`, jamais armazenando respostas de API, cookies ou tokens no Cache Storage.
+- **Expiração ao fechar PWA standalone (`web/src/auth.tsx`):**
+  - Detecta modo instalado via `isStandalonePWA()` (`window.matchMedia("(display-mode: standalone)").matches` ou `navigator.standalone === true` no iOS Safari).
+  - Usa apenas a flag booleana não sensível `ord_pwa_session = "1"` em `sessionStorage` (zero tokens/segredos — ADR-05). Ao reabrir o PWA após fechamento na multitarefa, o `sessionStorage` vem vazio: o `AuthProvider` pula `refresh()`, limpa o estado em memória, dispara `POST /api/auth/logout` silenciosamente e redireciona para `Login.tsx`.
+
+---
+
+### 3.8 Gestão Avançada de Mods, Depósito e `purgeRoot`
+
+- **Agrupamento em lote SteamCMD (`internal/steamcmd/runner.go`):** downloads consecutivos na fila são agrupados em lote respeitando retentativas dinâmicas (`steamcmd_retries`) e stream sanitizado (`/api/steamcmd/console/ws`).
+- **Junctions sanitizadas `@<NomeDoMod>` (`internal/depot/`):** substitui espaços por `_`, suporta `RelinkPartial` (`POST /v1/instances/{id}/relink`) e `RemoveModDir`.
+- **Exclusão individual e em massa (`internal/mods/gc.go`, `internal/api/mods.go`):** valida vínculos de instância, jobs ativos e junctions antes de remover (`DELETE /v1/mods/{mod}` e `POST /v1/mods/delete-batch`), exigindo `force_unlink=true` para instâncias paradas e retornando `409 Conflict` se houver instância rodando.
+- **Proteção `purgeRoot` (`internal/provision/`):** ao excluir instância com `purge_files=true`, inspeciona entradas com `os.Lstat` + `depot.IsJunction` para remover apenas a árvore da instância sem seguir ou apagar diretórios do depósito compartilhado.
+
+---
+
 ## 4. Checklist de Build, Testes e Deploy
 
 > **Regra de segurança:** nenhum comando de teste, build ou lint abaixo interage com `C:\ToxicLoopZ\instances\` nem encerra `DayZServer_x64.exe` ou `ToxicLoopZDaemon`.
@@ -243,17 +264,18 @@ go test -race ./...
 
 *(Nota: caso o ambiente Windows não possua toolchain C/GCC instalada para o `-race`, instale MinGW-w64/TDM-GCC para habilitar o detector de corrida localmente tal como executado no CI; a compilação final dos binários usa sempre `CGO_ENABLED=0`.)*
 
-### 4.3 Compilação dos Binários de Produção (`ordd.exe` e `ord.exe`)
+### 4.3 Versionamento SemVer e Compilação dos Binários (`ordd.exe` e `ord.exe`)
 
-Execute sempre **após** `npm --prefix web run build` para que `web/embed.go` incorpore o `web/dist` atualizado:
+A versão de release é injetada via `-ldflags "-X main.version=..."`, exposta pelo daemon em `/v1/health` e exibida no Login e na sidebar (`web/src/version.ts`). Execute sempre **após** `npm --prefix web run build` para que `web/embed.go` incorpore o `web/dist` atualizado:
 
 ```powershell
 $env:CGO_ENABLED = "0"
 $commit = (git rev-parse --short HEAD)
-$version = "dev"
+$version = "v1.0.0-beta"
 
 go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit" -o .\ordd.exe .\cmd\ordd
 go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit" -o .\ord.exe  .\cmd\ord
+Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
 ```
 
 ### 4.4 Deploy Seguro no Host Windows 🛡

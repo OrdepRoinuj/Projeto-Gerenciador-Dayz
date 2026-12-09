@@ -1,6 +1,6 @@
 # ToxicLoopZ no Windows: instalação
 
-Guia da Divisão ADM do DIE para instalar o ToxicLoopZ (`ordd`, o daemon, e `ord`, a CLI) num servidor Windows. Os detalhes de cada regra estão na spec (`ToxicLoopZ-SPEC.md`). Este guia é o caminho prático.
+Guia da ORD Modding para instalar o ToxicLoopZ (`ordd`, o daemon, e `ord`, a CLI) num servidor Windows. Os detalhes de cada regra estão na spec (`ToxicLoopZ-SPEC.md`). Este guia é o caminho prático.
 
 > **Console elevado.** Os passos marcados com 🛡 precisam de um PowerShell aberto como Administrador. A CLI `ord` também roda elevada: o pipe local do daemon só aceita Administrators, SYSTEM e a conta do serviço.
 
