@@ -440,7 +440,7 @@ func TestCheckSummaryRedactsSensitiveErrors(t *testing.T) {
 	assert.NotContains(t, st.LastModResult.Error, "abc123")
 
 	// Simula falha classificada do SteamCMD (Steam Guard): apenas o codigo classificado entra no resumo.
-	t.Setenv("ORD_FAKE_STEAM_MODE", "guard")
+	t.Setenv("FAKE_STEAM_MODE", "guard")
 	e.svc.Runner = &steamcmd.Runner{Path: e.svc.Runner.Path}
 	e.svc.Queue = jobs.New(e.st, nil)
 	err = e.svc.CheckServer(ctx)

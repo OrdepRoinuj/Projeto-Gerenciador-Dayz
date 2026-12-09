@@ -45,10 +45,11 @@ func TestMain(m *testing.M) {
 }
 
 type harness struct {
-	pipe string
-	st   *store.Store
-	box  *secrets.Box
-	cs   *content.Service
+	pipe    string
+	dataDir string
+	st      *store.Store
+	box     *secrets.Box
+	cs      *content.Service
 }
 
 // testLife adapta o supervisor real a content.Lifecycle (o daemon usa contentLife).
@@ -65,8 +66,8 @@ func (l testLife) RestartBefore(ctx context.Context, id, reason string, before f
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	exe, _ := os.Executable()
-	t.Setenv("ORD_FAKE_STEAMCMD", "1")
-	t.Setenv("ORD_FAKE_STEAM_MODE", "ok")
+	t.Setenv("FAKE_STEAMCMD", "1")
+	t.Setenv("FAKE_STEAM_MODE", "ok")
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(dir, "ord.db"))
@@ -76,7 +77,7 @@ func newHarness(t *testing.T) *harness {
 	require.NoError(t, err)
 	key, _ := secrets.GenerateKey()
 	box, _ := secrets.NewBox(key)
-	cfg := &config.Config{ContentMaxFileMB: 5, ContentHistoryMax: 50, InstancesDir: filepath.Join(dir, "instances"), DepotDir: filepath.Join(dir, "depot"), SteamUser: "dono_dayz", ShutdownTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
+	cfg := &config.Config{DataDir: dir, ContentMaxFileMB: 5, ContentHistoryMax: 50, InstancesDir: filepath.Join(dir, "instances"), DepotDir: filepath.Join(dir, "depot"), SteamUser: "dono_dayz", ShutdownTimeout: 10 * time.Second, ReadyTimeout: time.Minute,
 		LivenessInterval: time.Hour, LivenessFailures: 2, CrashLoopMax: 3,
 		Ports: config.Ports{BaseGame: 2302, StrideGame: 100, BaseQuery: 27016, StrideQuery: 10, RConOffset: 8, MaxSlots: 5}}
 	q := jobs.New(st, nil)
@@ -128,7 +129,7 @@ func newHarness(t *testing.T) *harness {
 		Content: cs, ContentMaxMB: 5, Version: "teste"}
 	go func() { _ = srv.Serve(sctx, ln); done <- struct{}{} }()
 	t.Cleanup(func() { cancel(); <-done; <-done; sup.Close() })
-	return &harness{pipe: pipe, st: st, box: box, cs: cs}
+	return &harness{pipe: pipe, dataDir: dir, st: st, box: box, cs: cs}
 }
 
 // ord roda o comando com saida redirecionada (JSON, como num script).
@@ -198,7 +199,7 @@ func TestCreateWaitInspectAndQueue(t *testing.T) {
 
 func TestFailedDeployExitsSeven(t *testing.T) {
 	h := newHarness(t)
-	t.Setenv("ORD_FAKE_STEAM_MODE", "guard")
+	t.Setenv("FAKE_STEAM_MODE", "guard")
 	_, errOut, code := h.ord(t, "", "instance", "create", "guard_1", "--name", "G", "--map", "chernarusplus", "--wait")
 	assert.Equal(t, cli.ExitSteamCMD, code, errOut)
 	assert.Contains(t, errOut, "ord steam auth", "orienta o operador quando o Steam Guard e exigido")
@@ -253,7 +254,7 @@ func TestModCommands(t *testing.T) {
 	_, _, code = h.ord(t, "", "mod", "remove", "mods_1", "1564026768")
 	require.Zero(t, code)
 
-	src := filepath.Join(t.TempDir(), "tweaks")
+	src := filepath.Join(h.dataDir, "imports", "tweaks")
 	require.NoError(t, os.MkdirAll(src, 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(src, "mod.cpp"), []byte("x"), 0o640))
 	_, errOut, code = h.ord(t, "", "mod", "import-local", "tweaks", "--path", src)
@@ -266,7 +267,7 @@ func TestModCommands(t *testing.T) {
 
 func TestSteamAuthWithGuard(t *testing.T) {
 	h := newHarness(t)
-	t.Setenv("ORD_FAKE_STEAM_MODE", "needguard")
+	t.Setenv("FAKE_STEAM_MODE", "needguard")
 	_, errOut, code := h.ord(t, "certa\n12345\n", "steam", "auth", "--user", "dono_dayz", "--password-stdin")
 	require.Zero(t, code, errOut)
 	assert.Contains(t, errOut, "sessao Steam")
@@ -277,7 +278,7 @@ func TestSteamAuthWithGuard(t *testing.T) {
 	assert.Equal(t, cli.ExitUsage, code, "sem terminal exige --password-stdin")
 
 	// sem --user vale ORD_STEAM_USER; outra conta e recusada sem tentar na Steam (spec 15.6)
-	t.Setenv("ORD_FAKE_STEAM_MODE", "")
+	t.Setenv("FAKE_STEAM_MODE", "")
 	_, errOut, code = h.ord(t, "certa\n", "steam", "auth", "--password-stdin")
 	require.Zero(t, code, errOut)
 	assert.Contains(t, errOut, "sessao Steam de dono_dayz")

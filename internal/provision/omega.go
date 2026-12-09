@@ -154,7 +154,7 @@ type OmegaImported struct {
 // ModDepot e o que a importacao precisa do gerenciador de mods (mods.Manager).
 type ModDepot interface {
 	EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error)
-	ImportLocal(ctx context.Context, slug, path, name string) (string, string, error)
+	ImportLocalFromRoot(ctx context.Context, allowedRoot, slug, path, name string) (string, string, error)
 }
 
 // ---- validacao de caminhos ------------------------------------------------------------------
@@ -1142,7 +1142,7 @@ func (p *Provisioner) ImportOmega(ctx context.Context, req OmegaImportRequest) (
 			out.Warnings = append(out.Warnings, "mod local "+m.Directory+" ignorado (contem links/junctions ou e ilegivel)")
 			continue
 		}
-		id, ver, ierr := p.Mods.ImportLocal(ctx, m.localSlug, m.localPath, strings.TrimPrefix(m.Directory, "@"))
+		id, ver, ierr := p.Mods.ImportLocalFromRoot(ctx, ins.srv, m.localSlug, m.localPath, strings.TrimPrefix(m.Directory, "@"))
 		if ierr != nil {
 			cleanup()
 			return OmegaImported{}, fmt.Errorf("provision: importando mod local %s: %w", m.Directory, ierr)

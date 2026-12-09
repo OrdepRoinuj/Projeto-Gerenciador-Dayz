@@ -51,9 +51,9 @@ type env struct {
 func setup(t *testing.T, mode string) *env {
 	t.Helper()
 	exe, _ := os.Executable()
-	t.Setenv("ORD_FAKE_STEAMCMD", "1")
-	t.Setenv("ORD_FAKE_STEAM_MODE", mode)
-	t.Setenv("ORD_FAKE_STEAM_TEMPLATE_VER", "v1")
+	t.Setenv("FAKE_STEAMCMD", "1")
+	t.Setenv("FAKE_STEAM_MODE", mode)
+	t.Setenv("FAKE_STEAM_TEMPLATE_VER", "v1")
 
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -168,7 +168,7 @@ func TestRedeployKeepsCustomMissionAndAlertsTemplateChange(t *testing.T) {
 	custom := filepath.Join(i.RootPath, "server", "mpmissions", "ord.chernarusplus", "db", "types.xml")
 	require.NoError(t, os.WriteFile(custom, []byte("<types><!-- customizado pelo admin --></types>"), 0o640))
 
-	t.Setenv("ORD_FAKE_STEAM_TEMPLATE_VER", "v2") // update do vanilla
+	t.Setenv("FAKE_STEAM_TEMPLATE_VER", "v2") // update do vanilla
 	jid, err := e.prov.Redeploy(ctx, "cust_1", "teste")
 	require.NoError(t, err)
 	j := e.waitJob(t, jid)

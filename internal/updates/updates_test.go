@@ -157,8 +157,8 @@ func setup(t *testing.T, apiTime int64) *env {
 	t.Cleanup(api.Close)
 
 	exe, _ := os.Executable()
-	t.Setenv("ORD_FAKE_STEAMCMD", "1")
-	t.Setenv("ORD_FAKE_STEAM_MODE", "ok")
+	t.Setenv("FAKE_STEAMCMD", "1")
+	t.Setenv("FAKE_STEAM_MODE", "ok")
 	now := time.Date(2026, 11, 25, 10, 0, 0, 0, time.Local)
 	e := &env{st: st, sup: &fakeRestarter{}, dl: &fakeDownloader{}, dep: &fakeDeployer{st: st}, clock: &now}
 	e.svc = &updates.Service{Cfg: &config.Config{ClientUpdateMaxDelay: 30 * time.Minute}, Store: st, Sup: e.sup, Mods: e.dl,

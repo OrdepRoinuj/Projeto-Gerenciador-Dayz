@@ -72,6 +72,12 @@ func (s *Server) steamcmdConsoleWS(w http.ResponseWriter, r *http.Request) {
 		_ = c.Close(websocket.StatusPolicyViolation, "permissao insuficiente")
 		return
 	}
+	releaseWS, limitReason, ok := s.acquireWS(p, "")
+	if !ok {
+		_ = c.Close(websocket.StatusTryAgainLater, limitReason)
+		return
+	}
+	defer releaseWS()
 
 	s.consoleClients.Add(1)
 	defer s.consoleClients.Add(-1)

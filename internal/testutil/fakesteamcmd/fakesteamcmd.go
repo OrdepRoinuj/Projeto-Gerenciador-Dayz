@@ -1,16 +1,17 @@
-// Package fakesteamcmd imita o SteamCMD para testes: o binario de teste, com ORD_FAKE_STEAMCMD=1,
-// chama Main. Comportamento por ORD_FAKE_STEAM_MODE:
+// Package fakesteamcmd imita o SteamCMD para testes: o binario de teste, com FAKE_STEAMCMD=1,
+// chama Main. Comportamento por FAKE_STEAM_MODE:
 //
 //	ok              instala (cria uma arvore minima de servidor) e imprime Success!
 //	transient_once  a primeira execucao falha com "Timeout downloading item"; as seguintes funcionam
 //	guard           pede o codigo do Steam Guard e espera no stdin
 //	nosub           falha com "No subscription"
 //
-// ORD_FAKE_STEAM_STATE aponta um arquivo usado para lembrar execucoes anteriores.
-// ORD_FAKE_STEAM_TEMPLATE_VER muda o types.xml vanilla, simulando um update do template de missao.
+// FAKE_STEAM_STATE aponta um arquivo usado para lembrar execucoes anteriores.
+// FAKE_STEAM_TEMPLATE_VER muda o types.xml vanilla, simulando um update do template de missao.
 package fakesteamcmd
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 )
 
 // Enabled informa se o processo deve agir como o SteamCMD falso.
-func Enabled() bool { return os.Getenv("ORD_FAKE_STEAMCMD") == "1" }
+func Enabled() bool { return os.Getenv("FAKE_STEAMCMD") == "1" }
 
 // BuildID e o buildid que o falso grava e reporta.
 const BuildID = "16492811"
@@ -29,6 +30,12 @@ const BuildID = "16492811"
 // Main roda e encerra o processo.
 func Main() {
 	args := os.Args[1:]
+	if p := os.Getenv("FAKE_STEAM_ARGS_FILE"); p != "" {
+		_ = os.WriteFile(p, []byte(strings.Join(args, "\n")), 0o600)
+	}
+	if p := os.Getenv("FAKE_STEAM_ENV_FILE"); p != "" {
+		_ = os.WriteFile(p, []byte(strings.Join(os.Environ(), "\n")), 0o600)
+	}
 	var installDir, appID string
 	var workshopIDs []string
 	var login []string
@@ -52,7 +59,8 @@ func Main() {
 		}
 	}
 	if len(login) > 0 && login[0] != "anonymous" {
-		fakeLogin(login)
+		interactiveOnly := appID == "" && info == "" && len(workshopIDs) == 0
+		fakeLogin(login, interactiveOnly)
 	}
 	// Como a Steam real (validacao W4, spec 15.6): o DayZ Server nao baixa anonimo.
 	if (appID == "223350" || appID == "1042420") && info == "" && len(login) > 0 && login[0] == "anonymous" {
@@ -67,7 +75,7 @@ func Main() {
 	fmt.Println("Loading Steam API...OK")
 	fmt.Println("Connecting anonymously to Steam Public...OK")
 
-	switch os.Getenv("ORD_FAKE_STEAM_MODE") {
+	switch os.Getenv("FAKE_STEAM_MODE") {
 	case "guard":
 		fmt.Print("Steam Guard code:")
 		time.Sleep(time.Minute)
@@ -79,7 +87,7 @@ func Main() {
 		fmt.Printf("ERROR! Failed to install app '%s' (No subscription)\n", appID)
 		os.Exit(8)
 	case "transient_once":
-		state := os.Getenv("ORD_FAKE_STEAM_STATE")
+		state := os.Getenv("FAKE_STEAM_STATE")
 		if _, err := os.Stat(state); err != nil {
 			_ = os.WriteFile(state, []byte("1"), 0o600)
 			fmt.Println("ERROR! Timeout downloading item 223350")
@@ -114,7 +122,7 @@ func Main() {
 			platform.ServerBinary:                                                       "fake",
 			filepath.Join("battleye", platform.BattlEyeLib):                             "fake",
 			filepath.Join("mpmissions", "dayzOffline.chernarusplus", "init.c"):          "void main() {}",
-			filepath.Join("mpmissions", "dayzOffline.chernarusplus", "db", "types.xml"): "<types><!-- " + os.Getenv("ORD_FAKE_STEAM_TEMPLATE_VER") + " --></types>",
+			filepath.Join("mpmissions", "dayzOffline.chernarusplus", "db", "types.xml"): "<types><!-- " + os.Getenv("FAKE_STEAM_TEMPLATE_VER") + " --></types>",
 			filepath.Join("mpmissions", "dayzOffline.enoch", "init.c"):                  "void main() {}",
 			filepath.Join("steamapps", "appmanifest_"+appID+".acf"): fmt.Sprintf(
 				"\"AppState\"\n{\n\t\"appid\"\t\t\"%s\"\n\t\"StateFlags\"\t\t\"4\"\n\t\"installdir\"\t\t\"DayZServer\"\n\t\"buildid\"\t\t\"%s\"\n}\n", appID, BuildID),
@@ -132,17 +140,48 @@ func Main() {
 	os.Exit(0)
 }
 
-// fakeLogin: login com usuario e, opcionalmente, senha e codigo.
-//   - so usuario: com ORD_FAKE_STEAM_SESSION=none pede a senha (sem sessao em cache);
-//   - senha "errada": falha; senha certa sem codigo com modo needguard: pede o Steam Guard;
+// fakeLogin: login com usuario e senha via stdin (ao detectar "password: ") ou argumentos legados.
+//   - login interativo (+login <user> +quit) ou FAKE_STEAM_SESSION=none: imprime "password: " e le do stdin;
+//   - senha "errada": falha; senha certa sem codigo com modo needguard: pede o Steam Guard no stdin;
 //   - codigo "12345": aceito.
-func fakeLogin(l []string) {
+func fakeLogin(l []string, interactiveOnly bool) {
 	user := l[0]
 	if len(l) == 1 {
-		if os.Getenv("ORD_FAKE_STEAM_SESSION") == "none" {
+		if interactiveOnly || os.Getenv("FAKE_STEAM_SESSION") == "none" {
+			if os.Getenv("FAKE_STEAM_CACHED_MSG") == "1" {
+				fmt.Println("Cached credentials not found.")
+			}
 			fmt.Print("password: ")
-			time.Sleep(time.Minute)
-			os.Exit(5)
+			reader := bufio.NewReader(os.Stdin)
+			line, err := reader.ReadString('\n')
+			if err != nil && line == "" {
+				time.Sleep(time.Minute)
+				os.Exit(5)
+			}
+			pw := strings.TrimRight(line, "\r\n")
+			if pw == "errada" {
+				fmt.Printf("Logging in user '%s' to Steam Public...\nFAILED (Invalid Password)\n", user)
+				os.Exit(5)
+			}
+			if os.Getenv("FAKE_STEAM_MODE") == "needguard" {
+				fmt.Print("Steam Guard code:")
+				gline, gerr := reader.ReadString('\n')
+				if gerr != nil && gline == "" {
+					time.Sleep(time.Minute)
+					os.Exit(5)
+				}
+				code := strings.TrimRight(gline, "\r\n")
+				if code != "12345" {
+					fmt.Println("FAILED (Invalid Login Auth Code)")
+					os.Exit(5)
+				}
+				fmt.Println("Steam Guard code provided.")
+			}
+			fmt.Printf("Logging in user '%s' to Steam Public...OK\nWaiting for user info...OK\n", user)
+			if interactiveOnly {
+				os.Exit(0)
+			}
+			return
 		}
 		fmt.Printf("Logging in user '%s' to Steam Public...OK\n", user)
 		return
@@ -152,7 +191,7 @@ func fakeLogin(l []string) {
 		fmt.Printf("Logging in user '%s' to Steam Public...\nFAILED (Invalid Password)\n", user)
 		os.Exit(5)
 	}
-	if os.Getenv("ORD_FAKE_STEAM_MODE") == "needguard" && (len(l) < 3 || l[2] != "12345") {
+	if os.Getenv("FAKE_STEAM_MODE") == "needguard" && (len(l) < 3 || l[2] != "12345") {
 		fmt.Print("Steam Guard code:")
 		time.Sleep(time.Minute)
 		os.Exit(5)
@@ -167,18 +206,18 @@ func fakeLogin(l []string) {
 
 // fakeWorkshopBatch grava um ou mais itens no cache e atualiza appworkshop_221100.acf como o SteamCMD.
 // Variaveis de ambiente suportadas em testes:
-//   - ORD_FAKE_WS_TIME: define o timeupdated (padrao 1731004800)
-//   - ORD_FAKE_WS_FAIL_IDS: lista separada por virgula de IDs que sempre falham com Timeout
-//   - ORD_FAKE_WS_FAIL_ONCE_IDS: lista separada por virgula de IDs que falham apenas na 1a tentativa (usa ORD_FAKE_STEAM_STATE)
-//   - ORD_FAKE_WS_INVOCATIONS: arquivo onde cada invocacao acrescenta uma linha com os IDs recebidos
+//   - FAKE_WS_TIME: define o timeupdated (padrao 1731004800)
+//   - FAKE_WS_FAIL_IDS: lista separada por virgula de IDs que sempre falham com Timeout
+//   - FAKE_WS_FAIL_ONCE_IDS: lista separada por virgula de IDs que falham apenas na 1a tentativa (usa FAKE_STEAM_STATE)
+//   - FAKE_WS_INVOCATIONS: arquivo onde cada invocacao acrescenta uma linha com os IDs recebidos
 func fakeWorkshopBatch(cache string, ids []string) {
-	if logFile := os.Getenv("ORD_FAKE_WS_INVOCATIONS"); logFile != "" {
+	if logFile := os.Getenv("FAKE_WS_INVOCATIONS"); logFile != "" {
 		if f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 			_, _ = fmt.Fprintln(f, strings.Join(ids, ","))
 			_ = f.Close()
 		}
 	}
-	switch os.Getenv("ORD_FAKE_STEAM_MODE") {
+	switch os.Getenv("FAKE_STEAM_MODE") {
 	case "guard":
 		fmt.Print("Steam Guard code:")
 		time.Sleep(time.Minute)
@@ -194,13 +233,13 @@ func fakeWorkshopBatch(cache string, ids []string) {
 		os.Exit(7)
 	}
 
-	ts := os.Getenv("ORD_FAKE_WS_TIME")
+	ts := os.Getenv("FAKE_WS_TIME")
 	if ts == "" {
 		ts = "1731004800"
 	}
-	failAlways := csvSet(os.Getenv("ORD_FAKE_WS_FAIL_IDS"))
-	failOnce := csvSet(os.Getenv("ORD_FAKE_WS_FAIL_ONCE_IDS"))
-	stateDir := os.Getenv("ORD_FAKE_STEAM_STATE")
+	failAlways := csvSet(os.Getenv("FAKE_WS_FAIL_IDS"))
+	failOnce := csvSet(os.Getenv("FAKE_WS_FAIL_ONCE_IDS"))
+	stateDir := os.Getenv("FAKE_STEAM_STATE")
 
 	var acfItems strings.Builder
 	anyFailed := false
@@ -228,7 +267,7 @@ func fakeWorkshopBatch(cache string, ids []string) {
 		files := map[string]string{
 			filepath.Join("addons", "mod_"+id+".pbo"):                "pbo " + ts,
 			filepath.Join("addons", "mod_"+id+".pbo.k"+id+".bisign"): "sig",
-			filepath.Join("keys", "k"+id+".bikey"):                   "chave " + os.Getenv("ORD_FAKE_WS_KEY_"+id),
+			filepath.Join("keys", "k"+id+".bikey"):                   "chave " + os.Getenv("FAKE_WS_KEY_"+id),
 			"mod.cpp":                                                "name = \"mod " + id + "\";",
 		}
 		for rel, content := range files {

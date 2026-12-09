@@ -4,7 +4,10 @@
 // o Windows recicla PIDs, e sinalizar um PID reciclado mataria um processo alheio (T-2).
 package proc
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
 
 var (
 	// ErrNotRunning indica que nao ha processo vivo com aquele PID.
@@ -35,8 +38,27 @@ type SpawnSpec struct {
 	CommandLine string   // linha completa (gamecfg.Command.CommandLine), com o executavel entre aspas (Windows)
 	Args        []string // argumentos sem o executavel (gamecfg.Command.Args), usados no Linux
 	Dir         string   // working directory
+	Env         []string // ambiente explicito; nil usa os.Environ(); todas as variaveis ORD_* sao sempre removidas
 	Affinity    uint64   // mascara de CPU; 0 = nao altera
 	Suspended   bool     // cria com CREATE_SUSPENDED no Windows; chame Process.Resume apos persistir o PID (C10)
+}
+
+// FilteredEnv devolve uma copia de environ removendo todas as variaveis cujo nome comece com
+// "ORD_" (case-insensitive), preservando variaveis de sistema (PATH, SystemRoot, etc.) para
+// evitar vazamento de segredos do daemon para processos filhos (ADR-05).
+func FilteredEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if len(name) >= 4 && strings.EqualFold(name[:4], "ORD_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // SpawnResult traz a identidade e se o processo saiu do Job Object do daemon.

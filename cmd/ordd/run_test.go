@@ -303,7 +303,9 @@ func TestDaemonBootInvalidatesSessionsWithoutStoppingInstances(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = checkStore.Close() }()
 
-	nVerified, err := audit.Verify(ctx, checkStore)
+	auditKey, err := audit.DeriveKey(key)
+	require.NoError(t, err)
+	nVerified, err := audit.Verify(ctx, checkStore, auditKey)
 	require.NoError(t, err, "cadeia de auditoria deve permanecer integra")
 	assert.Greater(t, nVerified, 0)
 

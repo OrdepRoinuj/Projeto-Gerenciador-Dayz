@@ -1,9 +1,9 @@
 // Package fakedayz imita o DayZServer_x64.exe o suficiente para testar o supervisor sem o jogo:
 // le a linha de comando e os cfgs gerados, abre as portas do slot, responde A2S e RCon, escreve
 // um .RPT e trata #shutdown. So e usado por testes: o binario de teste e copiado como
-// server/DayZServer_x64.exe e, com ORD_FAKE_DAYZ=1 no ambiente, chama Main em vez dos testes.
+// server/DayZServer_x64.exe e, com FAKE_DAYZ=1 no ambiente, chama Main em vez dos testes.
 //
-// Comportamento por ORD_FAKE_MODE:
+// Comportamento por FAKE_DAYZ_MODE:
 //
 //	normal          sobe, responde e encerra limpo no #shutdown
 //	missing_addon   escreve um erro de addon no .RPT e sai antes de ficar pronto
@@ -12,7 +12,7 @@
 //	freeze_ready    fica pronto e para de responder a A2S e RCon (instancia travada)
 //	hang_shutdown   aceita o #shutdown mas nao encerra
 //
-// ORD_FAKE_RCON_DELAY_MS atrasa a abertura do RCon (padrao 300 ms), como o DayZ real.
+// FAKE_DAYZ_RCON_DELAY_MS atrasa a abertura do RCon (padrao 300 ms), como o DayZ real.
 package fakedayz
 
 import (
@@ -31,7 +31,7 @@ import (
 )
 
 // Enabled informa se o processo atual deve agir como o DayZ falso.
-func Enabled() bool { return os.Getenv("ORD_FAKE_DAYZ") == "1" }
+func Enabled() bool { return os.Getenv("FAKE_DAYZ") == "1" }
 
 type args struct {
 	config, profiles, bepath string
@@ -79,7 +79,7 @@ func readKV(path, sep string) map[string]string {
 // Main roda o servidor falso e nunca retorna.
 func Main() {
 	a := parseArgs()
-	mode := os.Getenv("ORD_FAKE_MODE")
+	mode := os.Getenv("FAKE_DAYZ_MODE")
 	if mode == "" {
 		mode = "normal"
 	}
@@ -134,7 +134,7 @@ func Main() {
 	go serveA2S(queryPort, cfg["hostname"], &frozen, logf)
 
 	delay := 300 * time.Millisecond
-	if v, err := strconv.Atoi(os.Getenv("ORD_FAKE_RCON_DELAY_MS")); err == nil {
+	if v, err := strconv.Atoi(os.Getenv("FAKE_DAYZ_RCON_DELAY_MS")); err == nil {
 		delay = time.Duration(v) * time.Millisecond
 	}
 	time.Sleep(delay)

@@ -181,6 +181,12 @@ func (s *Server) eventsWS(w http.ResponseWriter, r *http.Request) {
 		_ = c.Close(websocket.StatusPolicyViolation, "nao autenticado")
 		return
 	}
+	releaseWS, limitReason, ok := s.acquireWS(p, "")
+	if !ok {
+		_ = c.Close(websocket.StatusTryAgainLater, limitReason)
+		return
+	}
+	defer releaseWS()
 
 	s.startHub()
 	sub := &subscriber{p: p, ch: make(chan Event, 64)}

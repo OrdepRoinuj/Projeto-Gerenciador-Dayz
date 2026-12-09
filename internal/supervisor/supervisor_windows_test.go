@@ -79,8 +79,8 @@ type env struct {
 
 func newEnv(t *testing.T, mode string, tweak func(*config.Config)) *env {
 	t.Helper()
-	t.Setenv("ORD_FAKE_DAYZ", "1") // herdado pelo processo filho
-	t.Setenv("ORD_FAKE_MODE", mode)
+	t.Setenv("FAKE_DAYZ", "1") // herdado pelo processo filho
+	t.Setenv("FAKE_DAYZ_MODE", mode)
 
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -296,7 +296,7 @@ func TestCrashLoopPausesRestarts(t *testing.T) {
 	assert.EqualValues(t, 2, i.CrashCount)
 
 	// start manual tira do crash_loop (e cai de novo no mesmo modo, mas zera a contagem antes)
-	t.Setenv("ORD_FAKE_MODE", "normal")
+	t.Setenv("FAKE_DAYZ_MODE", "normal")
 	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
 	i = e.inst()
 	assert.Equal(t, supervisor.StatusRunning, i.Status)
@@ -311,7 +311,7 @@ func TestFrozenInstanceIsKilledAndRestarted(t *testing.T) {
 	})
 	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
 	first, _ := e.identity()
-	t.Setenv("ORD_FAKE_MODE", "normal") // o reinicio sobe saudavel
+	t.Setenv("FAKE_DAYZ_MODE", "normal") // o reinicio sobe saudavel
 	require.Eventually(t, func() bool {
 		i := e.inst()
 		id, ok := e.identity()

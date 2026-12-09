@@ -100,6 +100,10 @@ func (s *Server) consoleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	if s.wsInstanceFull(id) {
+		writeJSON(w, http.StatusTooManyRequests, Error{Message: "limite de conexoes WebSocket da instancia atingido", ExitCode: cli.ExitAuth})
+		return
+	}
 
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.originPatterns()})
 	if err != nil {
@@ -132,6 +136,13 @@ func (s *Server) consoleWS(w http.ResponseWriter, r *http.Request) {
 		_ = c.Close(websocket.StatusPolicyViolation, "instancia nao encontrada")
 		return
 	}
+	releaseWS, limitReason, ok := s.acquireWS(p, id)
+	if !ok {
+		_ = c.Close(websocket.StatusTryAgainLater, limitReason)
+		return
+	}
+	defer releaseWS()
+
 	canMod := role >= auth.RoleModerator
 	authReq := r.WithContext(withPrincipal(r.Context(), p))
 
