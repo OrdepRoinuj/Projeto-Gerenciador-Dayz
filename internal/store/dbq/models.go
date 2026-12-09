@@ -152,6 +152,7 @@ type Instance struct {
 	UpdatedAt            int64
 	AutoRestart          int64
 	PendingMissionFolder string
+	StopReason           string
 }
 
 type InstanceMod struct {

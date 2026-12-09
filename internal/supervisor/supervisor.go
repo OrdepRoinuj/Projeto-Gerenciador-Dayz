@@ -42,6 +42,13 @@ const (
 	StatusFrozen    = "frozen"
 )
 
+// Motivos de parada persistidos em instances.stop_reason (M2).
+const (
+	StopReasonNone            = ""
+	StopReasonManual          = "manual"
+	StopReasonHostPreShutdown = "host_preshutdown"
+)
+
 // ErrNotFound indica slug inexistente.
 var ErrNotFound = errors.New("supervisor: instancia nao encontrada")
 
@@ -346,7 +353,7 @@ func (s *Supervisor) load(ctx context.Context, id string) (dbq.Instance, error) 
 
 func (s *Supervisor) save(ctx context.Context, inst *dbq.Instance) error {
 	err := s.st.W.SaveRuntime(ctx, dbq.SaveRuntimeParams{
-		Status: inst.Status, DesiredState: inst.DesiredState, CrashCount: inst.CrashCount,
+		Status: inst.Status, DesiredState: inst.DesiredState, StopReason: inst.StopReason, CrashCount: inst.CrashCount,
 		RestartPaused: inst.RestartPaused, LastBootFailureJson: inst.LastBootFailureJson,
 		Pid: inst.Pid, PidStartedAt: inst.PidStartedAt, PidExecutablePath: inst.PidExecutablePath,
 		LastReadyMs: inst.LastReadyMs, UpdatedAt: s.opt.Now().UnixMilli(), ID: inst.ID,

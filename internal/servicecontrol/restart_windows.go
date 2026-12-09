@@ -5,21 +5,31 @@ package servicecontrol
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/service"
 )
 
+// BuildRestartSelfCommandLine monta de forma segura a linha de comando do helper restart-self
+// usando windows.ComposeCommandLine, evitando quebra quando caminhos terminam em '\'.
+func BuildRestartSelfCommandLine(exe string, pid int, dataDir, configFile string) string {
+	args := []string{exe, "service", "restart-self", "--wait-pid", strconv.Itoa(pid)}
+	if dataDir != "" {
+		args = append(args, "--data-dir", dataDir)
+	}
+	if configFile != "" {
+		args = append(args, "--config", configFile)
+	}
+	return windows.ComposeCommandLine(args)
+}
+
 // SpawnRestartSelf lanca o helper destacado "ordd service restart-self --wait-pid <pid>"
 // com --data-dir (e --config, se definido) e stdin/stdout/stderr em NUL (spec §3.2).
 func SpawnRestartSelf(exe string, pid int, dataDir, configFile string) error {
-	cmdLine := fmt.Sprintf(`"%s" service restart-self --wait-pid %d`, exe, pid)
-	if dataDir != "" {
-		cmdLine += fmt.Sprintf(` --data-dir "%s"`, dataDir)
-	}
-	if configFile != "" {
-		cmdLine += fmt.Sprintf(` --config "%s"`, configFile)
-	}
+	cmdLine := BuildRestartSelfCommandLine(exe, pid, dataDir, configFile)
 	res, err := proc.Spawn(proc.SpawnSpec{
 		Exe:         exe,
 		CommandLine: cmdLine,
@@ -33,7 +43,7 @@ func SpawnRestartSelf(exe string, pid int, dataDir, configFile string) error {
 }
 
 // RunRestartSelf solicita parada limpa no SCM, aguarda SERVICE_STOPPED + termino de waitPID
-// e reinicia o servico (ate 3 retentativas).
+// e reinicia o servico dentro da janela de 120 s (M2).
 func RunRestartSelf(waitPID int) error {
 	return service.RestartSelf(waitPID)
 }

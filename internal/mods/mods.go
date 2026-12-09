@@ -32,6 +32,12 @@ const LocalPrefix = "local_"
 
 var localSlugRe = regexp.MustCompile(`^[a-z0-9_]{2,40}$`)
 
+// InstanceLocker da acesso exclusivo a uma instancia parada (supervisor.WithStopped),
+// impedindo corrida entre reparo de mod (SetActiveVersion + Relink) e boot() concorrente (M2).
+type InstanceLocker interface {
+	WithStopped(ctx context.Context, id string, fn func(inst dbq.Instance) error) error
+}
+
 // Manager reune as operacoes de mods.
 type Manager struct {
 	Cfg      *config.Config
@@ -40,7 +46,8 @@ type Manager struct {
 	Queue    *jobs.Queue
 	Runner   *steamcmd.Runner
 	Workshop *workshop.Client
-	Relink   func(ctx context.Context, instanceID string) (depot.RelinkResult, error) // opcional: relink pos-reparo em instancias paradas
+	Sup      InstanceLocker                                                           // opcional: trava de instancia parada (WithStopped) para reparos seguros (M2)
+	Relink   func(ctx context.Context, instanceID string) (depot.RelinkResult, error) // opcional: relink pos-reparo em instancias paradas (chamado sob Sup.WithStopped)
 	Log      *slog.Logger
 	Now      func() time.Time
 
@@ -1245,25 +1252,12 @@ func (m *Manager) publishDownloadedMod(ctx context.Context, cache string, pl dow
 	if pl.Repair {
 		relinked, deferred := 0, 0
 		for _, inst := range linked {
-			if !isStoppedStatus(inst.Status) {
+			r, d := m.applyRepairToInstance(ctx, inst.InstanceID, pl.WorkshopID, it.TimeUpdated, publishedVersion)
+			if r {
+				relinked++
+			}
+			if d {
 				deferred++
-				continue
-			}
-			if publishedVersion != it.TimeUpdated && inst.PinnedVersion == nil && (inst.AutoUpdate == 1 || inst.ActiveVersion == nil) {
-				if serr := m.Store.W.SetActiveVersion(ctx, dbq.SetActiveVersionParams{
-					ActiveVersion: &publishedVersion,
-					InstanceID:    inst.InstanceID,
-					WorkshopID:    pl.WorkshopID,
-				}); serr != nil {
-					m.log().Warn("falha ao apontar versao reparada para instancia parada", "instance", inst.InstanceID, "workshop_id", pl.WorkshopID, "err", serr)
-				}
-			}
-			if m.Relink != nil && inst.Enabled == 1 {
-				if _, rerr := m.Relink(ctx, inst.InstanceID); rerr != nil {
-					m.log().Warn("relink pos-reparo falhou na instancia parada", "instance", inst.InstanceID, "workshop_id", pl.WorkshopID, "err", rerr)
-				} else {
-					relinked++
-				}
 			}
 		}
 		m.log().Info("reparo de mod concluido", "workshop_id", pl.WorkshopID, "version", publishedVersion,
@@ -1274,6 +1268,67 @@ func (m *Manager) publishDownloadedMod(ctx context.Context, cache string, pl dow
 	}
 	progress(100)
 	return nil
+}
+
+// applyRepairToInstance atualiza active_version (quando aplicavel) e recria as junctions da instancia
+// sob Sup.WithStopped para impedir corrida com boot() concorrente (ADR-03, M2).
+func (m *Manager) applyRepairToInstance(ctx context.Context, instID, workshopID, rawVersion, publishedVersion string) (relinked bool, deferred bool) {
+	applyLocked := func(cur dbq.Instance) error {
+		if !isStoppedStatus(cur.Status) {
+			deferred = true
+			return nil
+		}
+		im, err := m.Store.R.GetInstanceMod(ctx, dbq.GetInstanceModParams{
+			InstanceID: cur.ID,
+			WorkshopID: workshopID,
+		})
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if publishedVersion != rawVersion && im.PinnedVersion == nil && (im.AutoUpdate == 1 || im.ActiveVersion == nil) {
+			if serr := m.Store.W.SetActiveVersion(ctx, dbq.SetActiveVersionParams{
+				ActiveVersion: &publishedVersion,
+				InstanceID:    cur.ID,
+				WorkshopID:    workshopID,
+			}); serr != nil {
+				m.log().Warn("falha ao apontar versao reparada para instancia parada", "instance", cur.ID, "workshop_id", workshopID, "err", serr)
+			}
+		}
+		if m.Relink != nil && im.Enabled == 1 {
+			if _, rerr := m.Relink(ctx, cur.ID); rerr != nil {
+				m.log().Warn("relink pos-reparo falhou na instancia parada", "instance", cur.ID, "workshop_id", workshopID, "err", rerr)
+			} else {
+				relinked = true
+			}
+		}
+		return nil
+	}
+
+	if m.Sup != nil {
+		if err := m.Sup.WithStopped(ctx, instID, applyLocked); err != nil {
+			deferred = true
+			if cli.Code(err) != cli.ExitPrecondition {
+				m.log().Warn("reparo de mod adiado: instancia indisponivel sob trava do supervisor",
+					"instance", instID, "workshop_id", workshopID, "err", err)
+			}
+		}
+		return relinked, deferred
+	}
+
+	cur, err := m.Store.R.GetInstance(ctx, instID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			m.log().Warn("falha ao revalidar instancia no reparo de mod", "instance", instID, "workshop_id", workshopID, "err", err)
+		}
+		return false, true
+	}
+	if err := applyLocked(cur); err != nil {
+		m.log().Warn("falha ao aplicar reparo na instancia", "instance", instID, "workshop_id", workshopID, "err", err)
+	}
+	return relinked, deferred
 }
 
 // AuthResult e o resultado de um login interativo.

@@ -55,6 +55,7 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 	if s.draining.Load() {
 		return ErrDraining
 	}
+	inst.StopReason = StopReasonNone
 	slot := slotOf(*inst)
 	if err := netcheck.CheckFree(slot.All()); err != nil {
 		inst.Status = StatusStopped
@@ -75,6 +76,7 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 	}
 
 	inst.Status = StatusStarting
+	inst.StopReason = StopReasonNone
 	inst.LastBootFailureJson = nil
 	clearIdentity(inst)
 	if err := s.save(ctx, inst); err != nil {

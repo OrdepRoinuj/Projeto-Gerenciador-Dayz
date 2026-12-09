@@ -834,3 +834,110 @@ func TestC10ReconcileAdoptsOrphanProcessByExe(t *testing.T) {
 	evMu.Unlock()
 	assert.Contains(t, gotEvents, e.id+":instance.adopted_process")
 }
+
+// M2: reconciliacao de instancia em stopping cujo processo ja morreu deve preservar desired_state
+// quando stop_reason == 'host_preshutdown' e zerar desired_state em paradas manuais ou sem motivo.
+func TestReconcileStoppingDeadPreservesDesiredOnHostPreShutdown(t *testing.T) {
+	t.Run("host_preshutdown_auto_restart_off", func(t *testing.T) {
+		e := newEnv(t, "normal", nil)
+		_, err := e.st.Write.Exec(
+			`UPDATE instances SET status='stopping', desired_state='running', stop_reason=?, auto_restart=0, pid=999999, pid_started_at=1, pid_executable_path='C:\none.exe' WHERE id=?`,
+			supervisor.StopReasonHostPreShutdown, e.id,
+		)
+		require.NoError(t, err)
+
+		require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+		i := e.inst()
+		assert.Equal(t, supervisor.StatusStopped, i.Status)
+		assert.Equal(t, supervisor.StatusRunning, i.DesiredState, "desired_state deve ser preservado apos PRESHUTDOWN")
+		assert.Equal(t, supervisor.StopReasonNone, i.StopReason, "stop_reason limpo apos concluir transicao")
+		assert.Nil(t, i.Pid)
+	})
+
+	t.Run("host_preshutdown_auto_restart_on_restarts", func(t *testing.T) {
+		e := newEnv(t, "normal", nil)
+		_, err := e.st.Write.Exec(
+			`UPDATE instances SET status='stopping', desired_state='running', stop_reason=?, auto_restart=1, pid=999999, pid_started_at=1, pid_executable_path='C:\none.exe' WHERE id=?`,
+			supervisor.StopReasonHostPreShutdown, e.id,
+		)
+		require.NoError(t, err)
+
+		require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+		i := e.waitStatus(supervisor.StatusRunning, 30*time.Second)
+		assert.Equal(t, supervisor.StatusRunning, i.DesiredState)
+		assert.Equal(t, supervisor.StopReasonNone, i.StopReason)
+		require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+	})
+
+	for _, tc := range []struct {
+		name   string
+		reason string
+	}{
+		{name: "manual", reason: supervisor.StopReasonManual},
+		{name: "empty", reason: supervisor.StopReasonNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, "normal", nil)
+			_, err := e.st.Write.Exec(
+				`UPDATE instances SET status='stopping', desired_state='running', stop_reason=?, auto_restart=1, pid=999999, pid_started_at=1, pid_executable_path='C:\none.exe' WHERE id=?`,
+				tc.reason, e.id,
+			)
+			require.NoError(t, err)
+
+			require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+			i := e.inst()
+			assert.Equal(t, supervisor.StatusStopped, i.Status)
+			assert.Equal(t, supervisor.StatusStopped, i.DesiredState, "parada manual/legada deve zerar desired_state")
+			assert.Nil(t, i.Pid)
+		})
+	}
+}
+
+// M2: PRESHUTDOWN sem RCon persiste stop_reason='host_preshutdown' em stopping e, apos reboot,
+// a reconciliacao finaliza para stopped preservando desired_state='running'.
+func TestPreShutdownWithoutRConPersistsStopReasonAndPreservesDesiredOnReboot(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	assert.Equal(t, supervisor.StopReasonNone, e.inst().StopReason)
+
+	// Quebra a senha RCon no banco para simular RCon indisponivel durante PRESHUTDOWN.
+	wrong, err := e.box.Encrypt("senha-errada")
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`UPDATE instances SET rcon_password_enc = ? WHERE id = ?`, wrong, e.id)
+	require.NoError(t, err)
+
+	e.sup.ShutdownAll(ctxT(t, 15*time.Second))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopping, i.Status)
+	assert.Equal(t, supervisor.StatusRunning, i.DesiredState)
+	assert.Equal(t, supervisor.StopReasonHostPreShutdown, i.StopReason)
+
+	// Simula o Windows encerrando o processo e reiniciando o host.
+	e.sup.Close()
+	e.killLeftover()
+	e.sup = e.newSupervisor()
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+
+	i = e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	assert.Equal(t, supervisor.StatusRunning, i.DesiredState)
+	assert.Equal(t, supervisor.StopReasonNone, i.StopReason)
+	assert.Nil(t, i.Pid)
+}
+
+// M2: Stop manual grava stop_reason='manual' e o Start seguinte limpa stop_reason=”.
+func TestManualStopPersistsStopReasonAndStartClearsIt(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	assert.Equal(t, supervisor.StopReasonNone, e.inst().StopReason)
+
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	assert.Equal(t, supervisor.StatusStopped, i.DesiredState)
+	assert.Equal(t, supervisor.StopReasonManual, i.StopReason)
+
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	assert.Equal(t, supervisor.StopReasonNone, e.inst().StopReason)
+	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
+}

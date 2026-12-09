@@ -27,6 +27,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/doctor"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/firewall"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
@@ -92,7 +93,28 @@ func newRun(load loader) *cobra.Command {
 			defer func() { _ = d.st.Close() }()
 
 			if asService {
-				return service.Run(d.body, d.sup.ShutdownAll, cfg.ShutdownTimeout+30*time.Second, d.drain)
+				return service.RunWithOptions(service.RunOptions{
+					Body:        d.body,
+					Drain:       d.drain,
+					PreShutdown: d.sup.ShutdownAll,
+					Timeout:     cfg.ShutdownTimeout + 30*time.Second,
+					StopTimeout: service.DefaultStopTimeout,
+					OnStopTimeout: func() {
+						d.log.Error("timeout ao encerrar daemon graciosamente no Stop/Shutdown; fechando banco e forcando saida",
+							"timeout", service.DefaultStopTimeout)
+						closed := make(chan struct{})
+						go func() {
+							_ = d.st.Close()
+							close(closed)
+						}()
+						select {
+						case <-closed:
+						case <-time.After(4 * time.Second):
+							d.log.Error("timeout secundario ao fechar SQLite antes da saida forcada")
+						}
+						closeLog()
+					},
+				})
 			}
 			return d.body(cmd.Context())
 		},
@@ -182,7 +204,25 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	runner := &steamcmd.Runner{Path: cfg.SteamCMDPath, Retries: cfg.SteamCMDRetries, RetriesFunc: policies.SteamCMDRetries, Stream: steamStream, Log: log.With("component", "steamcmd")}
 	prov := &provision.Provisioner{Cfg: cfg, Store: st, Box: box, Queue: q, Runner: runner, Lock: sup, Log: log}
 	q.Register("deploy", prov.Deploy)
-	mm := &mods.Manager{Cfg: cfg, Store: st, Policies: policies, Queue: q, Runner: runner, Workshop: workshop.New(), Relink: sup.Relink, Log: log}
+	mm := &mods.Manager{
+		Cfg:      cfg,
+		Store:    st,
+		Policies: policies,
+		Queue:    q,
+		Runner:   runner,
+		Workshop: workshop.New(),
+		Sup:      sup,
+		// Relink roda ja dentro de Sup.WithStopped no reparo de mods; usa RelinkLocked para nao
+		// readquirir a trava nao reentrante da instancia.
+		Relink: func(ctx context.Context, instanceID string) (depot.RelinkResult, error) {
+			inst, err := st.R.GetInstance(ctx, instanceID)
+			if err != nil {
+				return depot.RelinkResult{}, err
+			}
+			return sup.RelinkLocked(ctx, inst)
+		},
+		Log: log,
+	}
 	prov.Mods = mm
 	q.Register("download_mod", mm.Download)
 	q.RegisterBatch("download_mod", jobs.DefaultMaxBatch, mm.DownloadBatch)
@@ -433,8 +473,8 @@ func newService(load loader) *cobra.Command {
 			pre := cfg.ShutdownTimeout + 30*time.Second
 			switch err := service.Install(exe, args, pre); {
 			case errors.Is(err, service.ErrAlreadyInstalled):
-				// rodar de novo serve de reparo: ACLs e firewall reaplicados acima e abaixo
-				fmt.Fprintf(out, "servico %s ja instalado: permissoes e firewall reaplicados\n", service.Name)
+				// rodar de novo serve de reparo: configuracao do servico, ACLs e firewall reaplicados acima e abaixo
+				fmt.Fprintf(out, "servico %s ja instalado: configuracao, permissoes e firewall reaplicados\n", service.Name)
 			case err != nil:
 				return err
 			default:

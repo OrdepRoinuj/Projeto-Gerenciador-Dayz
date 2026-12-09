@@ -121,6 +121,18 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 			s.resumeStop(id, p)
 			return
 		}
+		if inst.StopReason == StopReasonHostPreShutdown {
+			desired := inst.DesiredState
+			log.Info("parada por PRESHUTDOWN concluida enquanto o daemon estava fora; preservando desired_state",
+				"desired_state", desired)
+			inst.StopReason = StopReasonNone
+			s.markStoppedWithDesired(&inst, nil, desired)
+			if s.shouldAutoStartOnBoot(inst) {
+				log.Info("instancia parada por PRESHUTDOWN com auto_restart ligado e desired_state=running: iniciando")
+				s.scheduleBootRestart(id, "daemon_boot")
+			}
+			return
+		}
 		s.markStopped(&inst, nil)
 
 	case StatusFrozen:
@@ -211,8 +223,16 @@ func (s *Supervisor) resumeStop(id string, p *proc.Process) {
 		defer func() { _ = client.Close() }()
 		ctx, cancel := context.WithTimeout(s.lifecycleCtx, s.cfg.ShutdownTimeout+30*time.Second)
 		defer cancel()
-		if err := s.shutdownAndWait(ctx, &inst, nil, p, client, 0); err != nil {
+		desired := StatusStopped
+		if inst.StopReason == StopReasonHostPreShutdown {
+			desired = inst.DesiredState
+		}
+		if err := s.shutdownAndWait(ctx, &inst, nil, p, client, 0, desired); err != nil {
 			s.log.Warn("parada retomada terminou com erro", "instance", id, "err", err)
+		}
+		if inst.StopReason == StopReasonHostPreShutdown && inst.Status == StatusStopped {
+			inst.StopReason = StopReasonNone
+			s.saveBG(&inst)
 		}
 	}()
 }

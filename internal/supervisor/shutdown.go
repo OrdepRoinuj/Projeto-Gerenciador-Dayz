@@ -58,9 +58,8 @@ func (s *Supervisor) shutdownForHost(ctx context.Context, id string) {
 	p, err := proc.Open(ident)
 	if !ok || errors.Is(err, proc.ErrNotRunning) || errors.Is(err, proc.ErrMismatch) {
 		desired := inst.DesiredState
-		s.markStopped(&inst, w)
-		inst.DesiredState = desired
-		s.saveBG(&inst)
+		inst.StopReason = StopReasonNone
+		s.markStoppedWithDesired(&inst, w, desired)
 		return
 	}
 	if err != nil {
@@ -71,18 +70,26 @@ func (s *Supervisor) shutdownForHost(ctx context.Context, id string) {
 
 	desired := inst.DesiredState
 	inst.Status = StatusStopping
+	inst.StopReason = StopReasonHostPreShutdown
 	s.saveBG(&inst)
 	client, err := s.dialRCon(ctx, inst)
 	if err != nil {
 		// Sem RCon nao ha como parar com seguranca; o Windows vai encerrar o processo ao desligar.
+		// Mantem status='stopping', stop_reason='host_preshutdown' e desired_state preservado para
+		// a reconciliacao no proximo boot (M2).
 		s.log.Error("ALERTA host_shutdown_unsafe: RCon indisponivel durante o desligamento do host", "alert", "host_shutdown_unsafe", "instance", id, "err", err)
 		return
 	}
 	defer func() { _ = client.Close() }()
 	_, _ = client.Command(ctx, "say -1 O servidor esta sendo desligado para manutencao do host.")
-	if err := s.shutdownAndWait(ctx, &inst, w, p, client, 0); err != nil {
+	if err := s.shutdownAndWait(ctx, &inst, w, p, client, 0, desired); err != nil {
 		s.log.Warn("desligamento do host terminou com erro", "instance", id, "err", err)
 	}
-	inst.DesiredState = desired // shutdownAndWait marca stopped/stopped; o desejo do operador continua
+	inst.DesiredState = desired
+	if inst.Status == StatusStopped {
+		inst.StopReason = StopReasonNone
+	} else {
+		inst.StopReason = StopReasonHostPreShutdown
+	}
 	s.saveBG(&inst)
 }
