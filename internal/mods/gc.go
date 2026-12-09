@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/oklog/ulid/v2"
+
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
@@ -87,7 +89,7 @@ func (m *Manager) DepotStatus(ctx context.Context) ([]VersionInfo, error) {
 		}
 		out = append(out, VersionInfo{
 			WorkshopID: v.WorkshopID, Name: v.Name, Source: v.Source, Version: v.Version, Path: v.Path,
-			SizeBytes: v.SizeBytes, UsedBy: users, Collect: len(users) == 0 && rank[v.WorkshopID] > keep,
+			SizeBytes: v.SizeBytes, UsedBy: users, Collect: v.Status == "ready" && len(users) == 0 && rank[v.WorkshopID] > keep,
 			RemoteUpdatedAt: v.RemoteUpdatedAt, RemoteStatus: v.RemoteStatus, LastCheckedAt: v.LastCheckedAt,
 			UpdateAvailable: updateAvail,
 		})
@@ -104,8 +106,12 @@ func appendUnique(s []string, v string) []string {
 	return append(s, v)
 }
 
-// GC remove as versoes sem uso fora das ORD_DEPOT_KEEP_VERSIONS mais recentes de cada mod.
-// Com dryRun so lista. Apaga apenas pastas dentro de <depot>/mods.
+// GC remove atomicamente as versoes sem uso fora das ORD_DEPOT_KEEP_VERSIONS mais recentes (C11):
+//  1. Marca gc_pending de forma atomica com MarkVersionGCPendingIfUnused (pula se rows == 0);
+//  2. Confere que nenhuma junction ativa em disco aponta para a versao;
+//  3. Renomeia a pasta da versao para <versao>.gc-<ulid> (no Windows falha se houver arquivo aberto,
+//     revertendo o status para 'ready' e preservando a versao);
+//  4. Apaga a linha em mod_versions e somente depois executa os.RemoveAll na pasta .gc-<ulid>.
 func (m *Manager) GC(ctx context.Context, dryRun bool) ([]VersionInfo, error) {
 	st, err := m.DepotStatus(ctx)
 	if err != nil {
@@ -115,35 +121,104 @@ func (m *Manager) GC(ctx context.Context, dryRun bool) ([]VersionInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	var instances []dbq.Instance
+	if !dryRun {
+		instances, err = m.Store.R.ListInstances(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var removed []VersionInfo
 	for _, v := range st {
 		if !v.Collect {
 			continue
 		}
-		removed = append(removed, v)
 		if dryRun {
+			removed = append(removed, v)
 			continue
 		}
 		abs, err := filepath.Abs(v.Path)
 		if err != nil || !strings.HasPrefix(strings.ToLower(abs), strings.ToLower(modsRoot)+string(filepath.Separator)) {
 			return removed, fmt.Errorf("depot gc: %s esta fora de %s; nada removido", v.Path, modsRoot)
 		}
-		if err := m.Store.W.MarkVersionGCPending(ctx, dbq.MarkVersionGCPendingParams{WorkshopID: v.WorkshopID, Version: v.Version}); err != nil {
+		if m.beforeGCClaim != nil {
+			m.beforeGCClaim(v.WorkshopID, v.Version)
+		}
+		// 1. Reivindicacao atomica: so marca gc_pending se continuar ready e sem referencia em instance_mods.
+		claimed, err := m.Store.W.MarkVersionGCPendingIfUnused(ctx, dbq.MarkVersionGCPendingIfUnusedParams{
+			WorkshopID: v.WorkshopID,
+			Version:    v.Version,
+		})
+		if err != nil {
 			return removed, err
 		}
-		if err := os.RemoveAll(abs); err != nil {
-			return removed, fmt.Errorf("depot gc: removendo %s: %w", abs, err)
+		if claimed == 0 {
+			m.log().Info("versao pulada pelo GC (referenciada concorrentemente)", "workshop_id", v.WorkshopID, "version", v.Version)
+			continue
 		}
+		revertPending := func() {
+			_, _ = m.Store.W.RevertVersionGCPending(context.WithoutCancel(ctx), dbq.RevertVersionGCPendingParams{
+				WorkshopID: v.WorkshopID,
+				Version:    v.Version,
+			})
+		}
+
+		// 2. Confere se alguma junction ativa em disco aponta para esta versao.
+		inUseJunction := false
+		for _, inst := range instances {
+			linkName, found, jerr := depot.FindVersionJunction(filepath.Join(inst.RootPath, "server"), m.Cfg.DepotDir, v.WorkshopID, v.Version)
+			if jerr != nil {
+				revertPending()
+				return removed, jerr
+			}
+			if found {
+				m.log().Warn("versao pulada pelo GC (junction ativa em disco)", "workshop_id", v.WorkshopID, "version", v.Version, "instance", inst.ID, "link", linkName)
+				inUseJunction = true
+				break
+			}
+		}
+		if inUseJunction {
+			revertPending()
+			continue
+		}
+
+		// 3. Renomeia <versao> para <versao>.gc-<ulid> antes de apagar no banco ou remover arquivos.
+		var gcPath string
+		if _, statErr := os.Stat(abs); statErr == nil {
+			gcPath = abs + ".gc-" + strings.ToLower(ulid.Make().String())
+			if rerr := m.rename(abs, gcPath); rerr != nil {
+				revertPending()
+				m.log().Warn("versao pulada pelo GC (falha ao renomear pasta; possivel arquivo aberto)", "workshop_id", v.WorkshopID, "version", v.Version, "err", rerr)
+				continue
+			}
+		} else if !os.IsNotExist(statErr) {
+			revertPending()
+			return removed, fmt.Errorf("depot gc: inspecionando %s: %w", abs, statErr)
+		}
+
+		// 4. Apaga a linha em mod_versions e SOMENTE DEPOIS remove os arquivos em .gc-<ulid>.
 		if err := m.Store.W.DeleteModVersion(ctx, dbq.DeleteModVersionParams{WorkshopID: v.WorkshopID, Version: v.Version}); err != nil {
+			if gcPath != "" {
+				_ = os.Rename(gcPath, abs)
+			}
+			revertPending()
 			return removed, err
 		}
+		if gcPath != "" {
+			if err := os.RemoveAll(gcPath); err != nil {
+				m.log().Warn("depot gc: falha ao remover pasta renomeada apos excluir registro", "path", gcPath, "err", err)
+			}
+		}
+		removed = append(removed, v)
 		m.log().Info("versao removida pelo GC", "workshop_id", v.WorkshopID, "version", v.Version, "size", v.SizeBytes)
 	}
 	if !dryRun {
-		// Sobras de publicacoes interrompidas.
-		tmps, _ := filepath.Glob(filepath.Join(modsRoot, "*", "*.tmp"))
-		for _, t := range tmps {
-			_ = os.RemoveAll(t)
+		// Sobras de publicacoes ou coletas interrompidas.
+		for _, pat := range []string{"*.tmp", "*.gc-*"} {
+			leftovers, _ := filepath.Glob(filepath.Join(modsRoot, "*", pat))
+			for _, p := range leftovers {
+				_ = os.RemoveAll(p)
+			}
 		}
 	}
 	if removed == nil {

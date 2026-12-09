@@ -281,4 +281,5 @@ type Wipe struct {
 	UndoneAt       *int64
 	CreatedBy      string
 	CreatedAt      int64
+	Status         string
 }

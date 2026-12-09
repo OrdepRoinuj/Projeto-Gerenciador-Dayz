@@ -626,6 +626,32 @@ func (q *Queries) MarkVersionGCPending(ctx context.Context, arg MarkVersionGCPen
 	return err
 }
 
+const markVersionGCPendingIfUnused = `-- name: MarkVersionGCPendingIfUnused :execrows
+UPDATE mod_versions
+SET status = 'gc_pending'
+WHERE mod_versions.workshop_id = ?1
+  AND mod_versions.version = ?2
+  AND mod_versions.status = 'ready'
+  AND NOT EXISTS (
+      SELECT 1 FROM instance_mods im
+      WHERE im.workshop_id = ?1
+        AND (im.active_version = ?2 OR im.pinned_version = ?2)
+  )
+`
+
+type MarkVersionGCPendingIfUnusedParams struct {
+	WorkshopID string
+	Version    string
+}
+
+func (q *Queries) MarkVersionGCPendingIfUnused(ctx context.Context, arg MarkVersionGCPendingIfUnusedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markVersionGCPendingIfUnused, arg.WorkshopID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const modsOfType = `-- name: ModsOfType :many
 SELECT workshop_id FROM instance_mods WHERE instance_id = ? AND mod_type = ? ORDER BY load_order
 `
@@ -761,6 +787,27 @@ type PromoteModDownloadToRepairParams struct {
 
 func (q *Queries) PromoteModDownloadToRepair(ctx context.Context, arg PromoteModDownloadToRepairParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, promoteModDownloadToRepair, arg.PayloadJson, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const revertVersionGCPending = `-- name: RevertVersionGCPending :execrows
+UPDATE mod_versions
+SET status = 'ready'
+WHERE workshop_id = ?1
+  AND version = ?2
+  AND status = 'gc_pending'
+`
+
+type RevertVersionGCPendingParams struct {
+	WorkshopID string
+	Version    string
+}
+
+func (q *Queries) RevertVersionGCPending(ctx context.Context, arg RevertVersionGCPendingParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, revertVersionGCPending, arg.WorkshopID, arg.Version)
 	if err != nil {
 		return 0, err
 	}

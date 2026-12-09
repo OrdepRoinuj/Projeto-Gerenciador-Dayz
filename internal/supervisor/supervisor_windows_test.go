@@ -642,3 +642,28 @@ func TestMemoryRestartAndMetrics(t *testing.T) { // spec §5.5.2
 	}, 5*time.Second, 50*time.Millisecond, "metricas de CPU/RAM disponiveis")
 	require.NoError(t, e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}))
 }
+
+func TestPrepareRejectsGCPendingModVersion(t *testing.T) {
+	depotDir := t.TempDir()
+	e := newEnv(t, "ready", func(c *config.Config) {
+		c.DepotDir = depotDir
+	})
+
+	verDir := depot.VersionDir(depotDir, "900", "1")
+	require.NoError(t, os.MkdirAll(verDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(verDir, "mod.pbo"), []byte("pbo"), 0o640))
+
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('900', 'GCMod', 'steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, status, installed_at) VALUES ('900', '1', ?, 3, 'h', 'gc_pending', 1)`, verDir)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, enabled, copy_keys, auto_update, active_version, pinned_version) VALUES (?, '900', 'mod', 1, 1, 1, 0, '1', '1')`, e.id)
+	require.NoError(t, err)
+
+	err = e.sup.Start(ctxT(t, 15*time.Second), e.id)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	assert.Contains(t, err.Error(), "gc_pending")
+	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
+	assert.Nil(t, e.inst().Pid)
+}

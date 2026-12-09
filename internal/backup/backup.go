@@ -47,7 +47,15 @@ type Service struct {
 	Log      *slog.Logger
 	Now      func() time.Time
 
-	paused atomic.Bool
+	paused   atomic.Bool
+	renameFn func(oldpath, newpath string) error // opcional em testes para simular falha de os.Rename
+}
+
+func (s *Service) rename(oldpath, newpath string) error {
+	if s.renameFn != nil {
+		return s.renameFn(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
 }
 
 func (s *Service) logRetentionDays() int {
@@ -373,11 +381,12 @@ func (s *Service) Restore(ctx context.Context, id, backupID, by string) (Backup,
 			return fmt.Errorf("criando o pre_restore: %w", err)
 		}
 		mission := filepath.Join(inst.RootPath, "server", "mpmissions", inst.MissionFolder)
-		if err := swapDir(filepath.Join(staging, "mission"), mission); err != nil {
-			return fmt.Errorf("restaurando a missao: %w", err)
+		swaps := []dirSwap{
+			{src: filepath.Join(staging, "mission"), dst: mission},
+			{src: filepath.Join(staging, "keys_extra"), dst: filepath.Join(inst.RootPath, "keys_extra")},
 		}
-		if err := swapDir(filepath.Join(staging, "keys_extra"), filepath.Join(inst.RootPath, "keys_extra")); err != nil {
-			return fmt.Errorf("restaurando keys_extra: %w", err)
+		if err := swapDirs(swaps, s.rename); err != nil {
+			return fmt.Errorf("restaurando diretorios do backup: %w", err)
 		}
 		// profiles/: sobrescreve os arquivos do backup e preserva logs e o resto.
 		if err := mergeDir(filepath.Join(staging, "profiles"), filepath.Join(inst.RootPath, "profiles")); err != nil {
@@ -467,23 +476,121 @@ func extractVerified(zipPath, dst string) error {
 	return nil
 }
 
-// swapDir troca dst por src (se src existir), guardando o antigo ate a troca terminar.
+type dirSwap struct {
+	src string
+	dst string
+}
+
+type activeSwap struct {
+	src       string
+	dst       string
+	old       string
+	dstExists bool
+	oldExists bool
+}
+
+// swapDir troca dst por src (se src existir), guardando o antigo em dst.ord-old ate a troca
+// terminar. Nunca executa RemoveAll(dst.ord-old) se dst nao existir (C5).
 func swapDir(src, dst string) error {
-	if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
+	return swapDirs([]dirSwap{{src: src, dst: dst}}, os.Rename)
+}
+
+// swapDirs executa troca segura em 2 fases sobre todos os pares ativos (onde src existe):
+//   - Pre-checagem: recusa operar se dst nao existe mas dst.ord-old existe (protege a unica copia
+//     restante apos queda numa troca anterior).
+//   - Fase 1: renomeia todos os dst existentes para <dst>.ord-old (em erro, desfaz os ja movidos).
+//   - Fase 2: promove todos os src de staging para dst (em erro, devolve todos os promovidos para
+//     staging e restaura todos os .ord-old para dst).
+//   - Limpeza: so remove os .ord-old criados na fase 1 apos todas as promocoes terem sucesso.
+func swapDirs(pairs []dirSwap, rename func(oldpath, newpath string) error) error {
+	if rename == nil {
+		rename = os.Rename
+	}
+	active := make([]activeSwap, 0, len(pairs))
+	for _, p := range pairs {
+		if _, err := os.Stat(p.src); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		old := p.dst + ".ord-old"
+		_, dstErr := os.Stat(p.dst)
+		dstExists := dstErr == nil
+		if dstErr != nil && !errors.Is(dstErr, fs.ErrNotExist) {
+			return dstErr
+		}
+		_, oldErr := os.Stat(old)
+		oldExists := oldErr == nil
+		if oldErr != nil && !errors.Is(oldErr, fs.ErrNotExist) {
+			return oldErr
+		}
+		// Protecao C5: nunca apagar .ord-old quando dst nao existe (unica copia apos queda anterior).
+		if !dstExists && oldExists {
+			return precondition("destino %s ausente com copia anterior em %s; recupere ou remova %s antes de restaurar", p.dst, old, old)
+		}
+		active = append(active, activeSwap{
+			src:       p.src,
+			dst:       p.dst,
+			old:       old,
+			dstExists: dstExists,
+			oldExists: oldExists,
+		})
+	}
+	if len(active) == 0 {
 		return nil
 	}
-	old := dst + ".ord-old"
-	_ = os.RemoveAll(old)
-	if _, err := os.Stat(dst); err == nil {
-		if err := os.Rename(dst, old); err != nil {
+
+	// Fase 1: move todos os destinos existentes para <dst>.ord-old.
+	backedUp := make([]activeSwap, 0, len(active))
+	for _, a := range active {
+		if err := os.MkdirAll(filepath.Dir(a.dst), 0o750); err != nil {
+			rollbackSwapPhase1(backedUp)
+			return err
+		}
+		if !a.dstExists {
+			continue
+		}
+		if a.oldExists {
+			// Seguro: dst existe e contem os dados atuais.
+			if err := os.RemoveAll(a.old); err != nil {
+				rollbackSwapPhase1(backedUp)
+				return err
+			}
+		}
+		if err := rename(a.dst, a.old); err != nil {
+			rollbackSwapPhase1(backedUp)
+			return err
+		}
+		backedUp = append(backedUp, a)
+	}
+
+	// Fase 2: promove todos os diretorios de staging para os destinos finais.
+	promoted := make([]activeSwap, 0, len(active))
+	for _, a := range active {
+		if err := rename(a.src, a.dst); err != nil {
+			// Rollback completo: devolve os ja promovidos para staging e restaura todos os .ord-old.
+			for i := len(promoted) - 1; i >= 0; i-- {
+				_ = os.Rename(promoted[i].dst, promoted[i].src)
+			}
+			rollbackSwapPhase1(backedUp)
+			return err
+		}
+		promoted = append(promoted, a)
+	}
+
+	// Limpeza: apenas apos todas as promocoes terem sucesso.
+	for _, b := range backedUp {
+		if err := os.RemoveAll(b.old); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(src, dst); err != nil {
-		_ = os.Rename(old, dst)
-		return err
+	return nil
+}
+
+func rollbackSwapPhase1(backedUp []activeSwap) {
+	for i := len(backedUp) - 1; i >= 0; i-- {
+		_ = os.Rename(backedUp[i].old, backedUp[i].dst)
 	}
-	return os.RemoveAll(old)
 }
 
 func mergeDir(src, dst string) error {

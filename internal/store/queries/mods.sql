@@ -173,6 +173,25 @@ SELECT instance_id, workshop_id, active_version, pinned_version FROM instance_mo
 -- name: MarkVersionGCPending :exec
 UPDATE mod_versions SET status = 'gc_pending' WHERE workshop_id = ? AND version = ?;
 
+-- name: MarkVersionGCPendingIfUnused :execrows
+UPDATE mod_versions
+SET status = 'gc_pending'
+WHERE mod_versions.workshop_id = ?1
+  AND mod_versions.version = ?2
+  AND mod_versions.status = 'ready'
+  AND NOT EXISTS (
+      SELECT 1 FROM instance_mods im
+      WHERE im.workshop_id = ?1
+        AND (im.active_version = ?2 OR im.pinned_version = ?2)
+  );
+
+-- name: RevertVersionGCPending :execrows
+UPDATE mod_versions
+SET status = 'ready'
+WHERE workshop_id = ?1
+  AND version = ?2
+  AND status = 'gc_pending';
+
 -- name: DeleteModVersion :exec
 DELETE FROM mod_versions WHERE workshop_id = ? AND version = ?;
 

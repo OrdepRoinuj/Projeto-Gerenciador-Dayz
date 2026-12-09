@@ -17,10 +17,13 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
-// Modos de wipe (spec §5.8).
+// Modos e status do diario de wipe (spec §5.8 / C5).
 const (
-	WipeFull  = "full"
-	WipeWorld = "world"
+	WipeFull             = "full"
+	WipeWorld            = "world"
+	WipeStatusInProgress = "in_progress"
+	WipeStatusCompleted  = "completed"
+	WipeStatusFailed     = "failed"
 )
 
 // WipeResult descreve um wipe feito.
@@ -39,7 +42,10 @@ func storageRel(inst dbq.Instance, instanceIDCfg int64) string {
 // isPlayersDB: players.db e os auxiliares do SQLite (-wal, -shm, -journal) ficam no wipe world.
 func isPlayersDB(name string) bool { return strings.HasPrefix(strings.ToLower(name), "players.db") }
 
-// Wipe move a persistencia para <root>/wipes/<timestamp>/ (nunca apaga). Exige instancia parada.
+// Wipe move a persistencia para <root>/wipes/<timestamp>/ (nunca apaga) com diario em duas fases:
+// grava status='in_progress' no SQLite antes de mover qualquer arquivo, desfaz todos os moves e
+// marca 'failed' se qualquer rename falhar no meio, e so marca 'completed' ao concluir tudo (C5).
+// Exige instancia parada.
 func (s *Service) Wipe(ctx context.Context, id, mode, by string) (WipeResult, error) {
 	if mode != WipeFull && mode != WipeWorld {
 		return WipeResult{}, cli.Codef(cli.ExitUsage, "--mode precisa ser full ou world")
@@ -60,37 +66,162 @@ func (s *Service) Wipe(ctx context.Context, id, mode, by string) (WipeResult, er
 		wid := jobs.NewID()
 		dest := filepath.Join(inst.RootPath, "wipes", s.now().Format("20060102-150405")+"-"+strings.ToLower(wid[len(wid)-6:]))
 		target := filepath.Join(dest, filepath.Base(storage))
-		if err := os.MkdirAll(dest, 0o750); err != nil {
+
+		// Fase 1 (diario): persiste in_progress (com synchronous=FULL) antes de tocar no disco.
+		if err := s.Store.W.InsertWipe(ctx, dbq.InsertWipeParams{
+			ID: wid, InstanceID: id, Mode: mode, StorageRelPath: rel,
+			Path: dest, SizeBytes: 0, Status: WipeStatusInProgress,
+			CreatedBy: by, CreatedAt: s.now().UnixMilli(),
+		}); err != nil {
 			return err
 		}
+
+		markFailed := func(origErr error) error {
+			_ = s.Store.W.FinishWipe(context.WithoutCancel(ctx), dbq.FinishWipeParams{
+				Status: WipeStatusFailed, SizeBytes: 0, ID: wid,
+			})
+			_ = os.Remove(target)
+			_ = os.Remove(dest)
+			return origErr
+		}
+
+		if err := os.MkdirAll(dest, 0o750); err != nil {
+			return markFailed(err)
+		}
+
+		type movedPair struct {
+			src string
+			dst string
+		}
+		var moved []movedPair
+		rollbackMoves := func() {
+			for i := len(moved) - 1; i >= 0; i-- {
+				_ = os.Rename(moved[i].dst, moved[i].src)
+			}
+		}
+
 		switch mode {
 		case WipeFull:
-			if err := os.Rename(storage, target); err != nil {
-				return fmt.Errorf("movendo %s: %w", rel, err)
+			if err := s.rename(storage, target); err != nil {
+				return markFailed(fmt.Errorf("movendo %s: %w", rel, err))
 			}
+			moved = append(moved, movedPair{src: storage, dst: target})
 		case WipeWorld:
 			if err := os.MkdirAll(target, 0o750); err != nil {
-				return err
+				return markFailed(err)
 			}
 			for _, e := range entries {
 				if isPlayersDB(e.Name()) {
 					continue
 				}
-				if err := os.Rename(filepath.Join(storage, e.Name()), filepath.Join(target, e.Name())); err != nil {
-					return fmt.Errorf("movendo %s: %w", e.Name(), err)
+				srcPath := filepath.Join(storage, e.Name())
+				dstPath := filepath.Join(target, e.Name())
+				if err := s.rename(srcPath, dstPath); err != nil {
+					rollbackMoves()
+					return markFailed(fmt.Errorf("movendo %s: %w", e.Name(), err))
 				}
+				moved = append(moved, movedPair{src: srcPath, dst: dstPath})
 			}
 		}
+
 		size := dirSize(target)
-		if err := s.Store.W.InsertWipe(ctx, dbq.InsertWipeParams{ID: wid, InstanceID: id, Mode: mode, StorageRelPath: rel,
-			Path: dest, SizeBytes: size, CreatedBy: by, CreatedAt: s.now().UnixMilli()}); err != nil {
-			return err
+		// Fase 2 (conclusao): so marca completed depois que todos os moves concluiram.
+		if err := s.Store.W.FinishWipe(context.WithoutCancel(ctx), dbq.FinishWipeParams{
+			Status: WipeStatusCompleted, SizeBytes: size, ID: wid,
+		}); err != nil {
+			rollbackMoves()
+			return markFailed(err)
 		}
 		out = WipeResult{ID: wid, Mode: mode, StorageRelPath: rel, Path: dest, SizeBytes: size}
 		s.log().Info("wipe", "instance", id, "mode", mode, "snapshot", dest)
 		return nil
 	})
 	return out, err
+}
+
+// RecoverWipes resolve, no boot do daemon, registros de wipe que ficaram em status='in_progress'
+// apos uma queda de energia (padrao semelhante a content.Recover). Se todos os arquivos ja foram
+// movidos para o destino, conclui o registro como 'completed'; se a operacao foi interrompida no
+// meio, devolve os arquivos ja movidos para storage_* e marca o registro como 'failed'.
+func (s *Service) RecoverWipes(ctx context.Context) error {
+	pending, err := s.Store.R.ListInProgressWipes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, w := range pending {
+		inst, err := s.Store.R.GetInstance(ctx, w.InstanceID)
+		if err != nil {
+			_ = s.Store.W.FinishWipe(ctx, dbq.FinishWipeParams{Status: WipeStatusFailed, SizeBytes: 0, ID: w.ID})
+			continue
+		}
+		storage := filepath.Join(inst.RootPath, filepath.FromSlash(w.StorageRelPath))
+		target := filepath.Join(w.Path, filepath.Base(storage))
+
+		switch w.Mode {
+		case WipeFull:
+			_, storageErr := os.Stat(storage)
+			_, targetErr := os.Stat(target)
+			if targetErr == nil && errors.Is(storageErr, fs.ErrNotExist) {
+				size := dirSize(target)
+				if err := s.Store.W.FinishWipe(ctx, dbq.FinishWipeParams{Status: WipeStatusCompleted, SizeBytes: size, ID: w.ID}); err != nil {
+					return err
+				}
+				s.log().Warn("wipe interrompido concluido na recuperacao", "instance", w.InstanceID, "wipe", w.ID, "mode", w.Mode)
+				continue
+			}
+			_ = os.Remove(target)
+			_ = os.Remove(w.Path)
+			if err := s.Store.W.FinishWipe(ctx, dbq.FinishWipeParams{Status: WipeStatusFailed, SizeBytes: 0, ID: w.ID}); err != nil {
+				return err
+			}
+			s.log().Warn("wipe interrompido revertido na recuperacao", "instance", w.InstanceID, "wipe", w.ID, "mode", w.Mode)
+
+		case WipeWorld:
+			targetEntries, targetErr := os.ReadDir(target)
+			if targetErr != nil {
+				_ = os.Remove(w.Path)
+				if err := s.Store.W.FinishWipe(ctx, dbq.FinishWipeParams{Status: WipeStatusFailed, SizeBytes: 0, ID: w.ID}); err != nil {
+					return err
+				}
+				s.log().Warn("wipe world sem destino marcado como failed na recuperacao", "instance", w.InstanceID, "wipe", w.ID)
+				continue
+			}
+			storageEntries, storageErr := os.ReadDir(storage)
+			remainingWorld := 0
+			if storageErr == nil {
+				for _, e := range storageEntries {
+					if !isPlayersDB(e.Name()) {
+						remainingWorld++
+					}
+				}
+			}
+			if remainingWorld == 0 && len(targetEntries) > 0 {
+				size := dirSize(target)
+				if err := s.Store.W.FinishWipe(ctx, dbq.FinishWipeParams{Status: WipeStatusCompleted, SizeBytes: size, ID: w.ID}); err != nil {
+					return err
+				}
+				s.log().Warn("wipe world interrompido concluido na recuperacao", "instance", w.InstanceID, "wipe", w.ID)
+				continue
+			}
+			// Interrompido no meio: devolve cada entrada ja movida para storage_* sem sobrescrever.
+			_ = os.MkdirAll(storage, 0o750)
+			for _, e := range targetEntries {
+				dstPath := filepath.Join(storage, e.Name())
+				if _, statErr := os.Stat(dstPath); errors.Is(statErr, fs.ErrNotExist) {
+					if rerr := os.Rename(filepath.Join(target, e.Name()), dstPath); rerr != nil {
+						return fmt.Errorf("recuperando wipe %s (%s): %w", w.ID, e.Name(), rerr)
+					}
+				}
+			}
+			_ = os.Remove(target)
+			_ = os.Remove(w.Path)
+			if err := s.Store.W.FinishWipe(ctx, dbq.FinishWipeParams{Status: WipeStatusFailed, SizeBytes: 0, ID: w.ID}); err != nil {
+				return err
+			}
+			s.log().Warn("wipe world parcial revertido na recuperacao", "instance", w.InstanceID, "wipe", w.ID, "restored_entries", len(targetEntries))
+		}
+	}
+	return nil
 }
 
 // WipeUndo desfaz o ultimo wipe se a instancia esta parada, nao houve boot depois e ele ainda
@@ -263,9 +394,17 @@ func (s *Service) Cleanup(ctx context.Context, id string, cat Categories, dryRun
 			return res, err
 		}
 		limit := now.Add(-time.Duration(s.wipeRetentionDays()) * 24 * time.Hour).UnixMilli()
-		for i, w := range wipes {
-			if i == 0 || w.CreatedAt >= limit {
-				continue // o snapshot mais recente fica sempre
+		keptLatestCompleted := false
+		for _, w := range wipes {
+			if w.Status == WipeStatusInProgress {
+				continue // em andamento: nao remover
+			}
+			if w.Status == WipeStatusCompleted && !keptLatestCompleted {
+				keptLatestCompleted = true
+				continue // o snapshot concluido mais recente fica sempre
+			}
+			if w.CreatedAt >= limit {
+				continue
 			}
 			if _, err := os.Stat(w.Path); err == nil {
 				before := len(res.Items)

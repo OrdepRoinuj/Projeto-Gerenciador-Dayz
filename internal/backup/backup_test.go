@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -392,4 +393,139 @@ func TestCleanupDynamicRetentionPauseAndRace(t *testing.T) {
 	assert.NoFileExists(t, midLog)
 	assert.NoDirExists(t, w1.Path)
 	assert.DirExists(t, w2.Path, "wipe mais recente permanece protegido")
+}
+
+func TestWipeWorldPartialFailureRollsBackAndMarksFailed(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	storage := filepath.Join(e.root, "server", "mpmissions", "ord.chernarusplus", "storage_1")
+	write(t, filepath.Join(storage, "z_extra", "state.bin"), "estado-extra")
+
+	// Simula falha no 2o os.Rename durante wipe world (ex.: bloqueio de antivirus no Windows).
+	renameCalls := 0
+	e.svc.SetRenameForTest(func(oldpath, newpath string) error {
+		renameCalls++
+		if renameCalls == 2 {
+			return errors.New("simulado: arquivo bloqueado por antivirus")
+		}
+		return os.Rename(oldpath, newpath)
+	})
+	defer e.svc.SetRenameForTest(nil)
+
+	_, err := e.svc.Wipe(ctx, "i1", backup.WipeWorld, "admin")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bloqueado")
+
+	// Todos os arquivos ja movidos foram restaurados para storage_1 e players.db segue intacto.
+	assert.Equal(t, "mundo", read(t, filepath.Join(storage, "data", "dynamic_000.bin")))
+	assert.Equal(t, "estado-extra", read(t, filepath.Join(storage, "z_extra", "state.bin")))
+	assert.Equal(t, "jogadores", read(t, filepath.Join(storage, "players.db")))
+
+	// O registro de diario ficou marcado como 'failed' e WipeUndo nao pode desfaze-lo.
+	wipes, err := e.st.R.ListWipes(ctx, "i1")
+	require.NoError(t, err)
+	require.Len(t, wipes, 1)
+	assert.Equal(t, backup.WipeStatusFailed, wipes[0].Status)
+	assert.NoDirExists(t, wipes[0].Path)
+
+	_, err = e.svc.WipeUndo(ctx, "i1", "admin")
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+}
+
+func TestRecoverWipesOnBoot(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	storage := filepath.Join(e.root, "server", "mpmissions", "ord.chernarusplus", "storage_1")
+	write(t, filepath.Join(storage, "z_extra", "state.bin"), "estado-extra")
+
+	// 1. Wipe world interrompido no meio: 'data' ja movida para o snapshot, 'z_extra' ainda em storage_1.
+	snapPartial := filepath.Join(e.root, "wipes", "20261208-partial")
+	targetPartial := filepath.Join(snapPartial, "storage_1")
+	require.NoError(t, os.MkdirAll(targetPartial, 0o750))
+	require.NoError(t, os.Rename(filepath.Join(storage, "data"), filepath.Join(targetPartial, "data")))
+	require.NoError(t, e.st.W.InsertWipe(ctx, dbq.InsertWipeParams{
+		ID: "WIPE_PARTIAL", InstanceID: "i1", Mode: backup.WipeWorld,
+		StorageRelPath: "server/mpmissions/ord.chernarusplus/storage_1",
+		Path:           snapPartial, SizeBytes: 0, Status: backup.WipeStatusInProgress,
+		CreatedBy: "admin", CreatedAt: 1000,
+	}))
+
+	require.NoError(t, e.svc.RecoverWipes(ctx))
+	assert.Equal(t, "mundo", read(t, filepath.Join(storage, "data", "dynamic_000.bin")), "pasta parcialmente movida deve voltar para storage_1")
+	assert.Equal(t, "estado-extra", read(t, filepath.Join(storage, "z_extra", "state.bin")))
+	assert.NoDirExists(t, snapPartial)
+
+	wipes, err := e.st.R.ListWipes(ctx, "i1")
+	require.NoError(t, err)
+	require.Len(t, wipes, 1)
+	assert.Equal(t, backup.WipeStatusFailed, wipes[0].Status)
+
+	// 2. Wipe full que concluiu no disco antes da queda de energia: RecoverWipes finaliza como 'completed'.
+	snapFull := filepath.Join(e.root, "wipes", "20261208-full")
+	targetFull := filepath.Join(snapFull, "storage_1")
+	require.NoError(t, os.MkdirAll(snapFull, 0o750))
+	require.NoError(t, os.Rename(storage, targetFull))
+	require.NoError(t, e.st.W.InsertWipe(ctx, dbq.InsertWipeParams{
+		ID: "WIPE_FULL_DONE", InstanceID: "i1", Mode: backup.WipeFull,
+		StorageRelPath: "server/mpmissions/ord.chernarusplus/storage_1",
+		Path:           snapFull, SizeBytes: 0, Status: backup.WipeStatusInProgress,
+		CreatedBy: "admin", CreatedAt: 2000,
+	}))
+
+	require.NoError(t, e.svc.RecoverWipes(ctx))
+	latest, err := e.st.R.LatestWipe(ctx, "i1")
+	require.NoError(t, err)
+	assert.Equal(t, "WIPE_FULL_DONE", latest.ID)
+	assert.Equal(t, backup.WipeStatusCompleted, latest.Status)
+	assert.Positive(t, latest.SizeBytes)
+}
+
+func TestSwapDirProtectsOrphanOldAndRestoreRollsBackOnPromotionFailure(t *testing.T) {
+	// 1. swapDir quando dst NAO existe e dst.ord-old EXISTE: nunca apagar .ord-old (protege unica copia).
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "staging", "mission")
+	dst := filepath.Join(tmp, "mission")
+	old := dst + ".ord-old"
+	write(t, filepath.Join(src, "types.xml"), "<new/>")
+	write(t, filepath.Join(old, "types.xml"), "<unica-copia-anterior/>")
+
+	err := backup.SwapDirForTest(src, dst)
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	assert.Equal(t, "<unica-copia-anterior/>", read(t, filepath.Join(old, "types.xml")), "dst.ord-old nao pode ser apagado quando dst nao existe")
+	assert.Equal(t, "<new/>", read(t, filepath.Join(src, "types.xml")))
+	assert.NoDirExists(t, dst)
+
+	// 2. Restore em 2 fases: se a promocao de keys_extra falhar depois que mission foi promovida,
+	// ambos (mission e keys_extra) sofrem rollback completo para o estado original.
+	e := setup(t)
+	ctx := context.Background()
+	b, err := e.svc.Create(ctx, "i1", backup.KindManual, "base", false, "a")
+	require.NoError(t, err)
+
+	mission := filepath.Join(e.root, "server", "mpmissions", "ord.chernarusplus")
+	keysExtra := filepath.Join(e.root, "keys_extra")
+	write(t, filepath.Join(mission, "db", "types.xml"), "<types>atual-antes-restore</types>")
+	write(t, filepath.Join(keysExtra, "manual.bikey"), "chave-atual")
+
+	// Fase 1: 2 renames (mission -> .ord-old, keys_extra -> .ord-old).
+	// Fase 2: 3o rename promove staging/mission -> mission; 4o rename promove staging/keys_extra -> keys_extra (falha!).
+	calls := 0
+	e.svc.SetRenameForTest(func(oldpath, newpath string) error {
+		calls++
+		if calls == 4 {
+			return errors.New("simulado: falha ao promover keys_extra")
+		}
+		return os.Rename(oldpath, newpath)
+	})
+	defer e.svc.SetRenameForTest(nil)
+
+	_, err = e.svc.Restore(ctx, "i1", b.ID, "a")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "keys_extra")
+
+	assert.Equal(t, "<types>atual-antes-restore</types>", read(t, filepath.Join(mission, "db", "types.xml")), "mission restaurada no rollback")
+	assert.Equal(t, "chave-atual", read(t, filepath.Join(keysExtra, "manual.bikey")), "keys_extra restaurado no rollback")
+	assert.NoDirExists(t, mission+".ord-old")
+	assert.NoDirExists(t, keysExtra+".ord-old")
 }

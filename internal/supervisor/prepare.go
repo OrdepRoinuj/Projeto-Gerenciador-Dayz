@@ -71,6 +71,7 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	}
 	// Com a instancia parada, cada mod passa para a versao alvo: a fixada (pin) ou, com auto_update,
 	// a mais recente publicada. E aqui que uma versao nova baixada "entra" (spec §4.3).
+	// Versoes com status != 'ready' (ex.: gc_pending) sao recusadas antes de alterar links (C11).
 	var changed []string
 	for i, m := range mods {
 		target := m.ActiveVersion
@@ -80,6 +81,15 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 		case m.AutoUpdate == 1:
 			if v, err := s.st.R.LatestReadyVersion(ctx, m.WorkshopID); err == nil {
 				target = &v
+			}
+		}
+		if target != nil {
+			mv, err := s.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: m.WorkshopID, Version: *target})
+			if err != nil {
+				return diag(bootdiag.MissingAddon, "versao %s de %s ausente no deposito", *target, m.WorkshopID)
+			}
+			if mv.Status != "ready" {
+				return diag(bootdiag.MissingAddon, "versao %s de %s esta marcada para remocao (%s) e nao pode ser usada no boot", *target, m.WorkshopID, mv.Status)
 			}
 		}
 		if target != nil && (m.ActiveVersion == nil || *m.ActiveVersion != *target) {
@@ -117,6 +127,9 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 		mv, err := s.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: m.WorkshopID, Version: *m.ActiveVersion})
 		if err != nil {
 			return prepared{}, nil, fmt.Errorf("supervisor: versao %s de %s: %w", *m.ActiveVersion, m.WorkshopID, err)
+		}
+		if mv.Status != "ready" {
+			return diag(bootdiag.MissingAddon, "versao %s de %s esta marcada para remocao (%s) e nao pode ser usada no boot", *m.ActiveVersion, m.WorkshopID, mv.Status)
 		}
 		var idx []depot.BiKey
 		_ = json.Unmarshal([]byte(mv.BikeysJson), &idx)
