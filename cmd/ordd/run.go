@@ -278,6 +278,9 @@ func (d *daemon) body(ctx context.Context) error {
 				} else if len(removed) > 0 {
 					d.log.Info("GC do deposito", "removidas", len(removed))
 				}
+				if err := d.st.CheckpointTruncate(uctx); err != nil {
+					d.log.Warn("checkpoint WAL diario falhou", "err", err)
+				}
 			}
 		}
 	}()

@@ -36,8 +36,14 @@ type Service struct {
 	// EnableGameplay grava enableCfgGameplayFile = 1 na publicacao (spec 13.2, Gameplay).
 	EnableGameplay func(ctx context.Context, id, by string) error
 
+	modTypesCache  modTypesCache
+	catalogFlight  flightGroup[[]Item]
+	modFilesFlight flightGroup[[]modTypesFile]
+
 	faultAfterSwap func(i int) error      // testes: simula falha entre as trocas
 	faultPatchFile func(rel string) error // testes: simula falha de patch em lote no rascunho
+	onModXMLParse  func(rel string)       // testes: chamado apenas em cache miss no streaming XML
+	onCatalogBuild func(id string)        // testes: chamado apenas quando buildCatalogBase executa
 }
 
 func (s *Service) now() time.Time {

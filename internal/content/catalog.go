@@ -1,8 +1,14 @@
 package content
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
 	"os"
 	"path"
@@ -10,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content/xmlpatch"
@@ -32,58 +39,380 @@ type Item struct {
 	InMission bool     `json:"in_mission"` // o item ja tem entrada na economia da missao
 }
 
-// modTypesFile e um arquivo XML plano de tipos dentro da versao ativa de um mod.
-type modTypesFile struct {
-	ModID, ModName, Rel, Abs string
-	Doc                      *xmlpatch.Doc
+const defaultModTypesCacheMaxEntries = 256
+
+// modTypeSummary guarda apenas os campos leves extraidos em streaming de cada <type> de mod.
+type modTypeSummary struct {
+	Name     string
+	Category string
+	Usage    []string
+	Value    []string
+	Tag      []string
+	Nominal  *int
+	Min      *int
 }
 
-// modTypesFiles procura *types*.xml (raiz <types>) nas versoes ativas dos mods da instancia. Nao
-// desempacota .pbo nem desbinariza config.bin (spec §13.6).
-func (s *Service) modTypesFiles(ctx context.Context, inst dbq.Instance) ([]modTypesFile, error) {
-	mods, err := s.Store.R.ListInstanceMods(ctx, inst.ID)
+type modTypesCacheEntry struct {
+	isTypes bool
+	types   []modTypeSummary
+}
+
+// modTypesCache armazena o resultado do parse em streaming indexado pelo SHA-256 do XML,
+// com teto fixo de entradas (evicao FIFO) para evitar crescimento ilimitado em RAM.
+type modTypesCache struct {
+	mu      sync.RWMutex
+	maxSize int
+	entries map[string]modTypesCacheEntry
+	order   []string
+}
+
+func (c *modTypesCache) limit() int {
+	if c.maxSize > 0 {
+		return c.maxSize
+	}
+	return defaultModTypesCacheMaxEntries
+}
+
+func (c *modTypesCache) get(sum string) (modTypesCacheEntry, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	e, ok := c.entries[sum]
+	return e, ok
+}
+
+func (c *modTypesCache) set(sum string, entry modTypesCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]modTypesCacheEntry{}
+	}
+	if _, exists := c.entries[sum]; exists {
+		c.entries[sum] = entry
+		return
+	}
+	lim := c.limit()
+	for len(c.entries) >= lim && len(c.order) > 0 {
+		evict := c.order[0]
+		c.order[0] = ""
+		c.order = c.order[1:]
+		delete(c.entries, evict)
+	}
+	if cap(c.order) > 2*lim && len(c.order) <= lim {
+		c.order = append(make([]string, 0, lim), c.order...)
+	}
+	c.entries[sum] = entry
+	c.order = append(c.order, sum)
+}
+
+type flightCall[T any] struct {
+	wg  sync.WaitGroup
+	val T
+	err error
+}
+
+// flightGroup deduplica chamadas concorrentes pela mesma chave (equivalente a singleflight).
+type flightGroup[T any] struct {
+	mu    sync.Mutex
+	calls map[string]*flightCall[T]
+}
+
+func (g *flightGroup[T]) Do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = map[string]*flightCall[T]{}
+	}
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return c.val, c.err
+	}
+	c := &flightCall[T]{}
+	c.wg.Add(1)
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		c.wg.Done()
+	}()
+
+	c.val, c.err = fn(context.WithoutCancel(ctx))
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	return c.val, c.err
+}
+
+// modTypesFile e um arquivo XML plano de tipos dentro da versao ativa de um mod.
+type modTypesFile struct {
+	ModID, ModName, ModRoot, Rel, Abs, SHA256 string
+	Types                                     []modTypeSummary
+}
+
+func attrNameOrUser(attrs []xml.Attr) (string, bool) {
+	var userVal string
+	hasUser := false
+	for _, a := range attrs {
+		switch a.Name.Local {
+		case "name":
+			return a.Value, true
+		case "user":
+			if !hasUser {
+				userVal = a.Value
+				hasUser = true
+			}
+		}
+	}
+	if hasUser {
+		return userVal + " (grupo)", true
+	}
+	return "", false
+}
+
+// parseModTypesStream faz parse em streaming (xml.Decoder) de um *types*.xml de mod sem
+// construir DOM em memoria, extraindo apenas os campos necessarios para catalogo e validacao.
+func parseModTypesStream(r io.Reader) ([]modTypeSummary, bool, error) {
+	dec := xml.NewDecoder(r)
+	var (
+		out          []modTypeSummary
+		depth        int
+		sawRoot      bool
+		inType       bool
+		cur          modTypeSummary
+		seenNominal  bool
+		seenMin      bool
+		captureField string
+		textBuf      strings.Builder
+	)
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch depth {
+			case 0:
+				if t.Name.Local != "types" {
+					return nil, false, nil
+				}
+				sawRoot = true
+			case 1:
+				if t.Name.Local == "type" {
+					inType = true
+					cur = modTypeSummary{}
+					seenNominal, seenMin = false, false
+					for _, a := range t.Attr {
+						if a.Name.Local == "name" {
+							cur.Name = a.Value
+							break
+						}
+					}
+				}
+			case 2:
+				if inType {
+					switch t.Name.Local {
+					case "category":
+						if cur.Category == "" {
+							for _, a := range t.Attr {
+								if a.Name.Local == "name" {
+									cur.Category = a.Value
+									break
+								}
+							}
+						}
+					case "usage":
+						if v, ok := attrNameOrUser(t.Attr); ok {
+							cur.Usage = append(cur.Usage, v)
+						}
+					case "value":
+						if v, ok := attrNameOrUser(t.Attr); ok {
+							cur.Value = append(cur.Value, v)
+						}
+					case "tag":
+						if v, ok := attrNameOrUser(t.Attr); ok {
+							cur.Tag = append(cur.Tag, v)
+						}
+					case "nominal":
+						if !seenNominal {
+							captureField = "nominal"
+							textBuf.Reset()
+						}
+					case "min":
+						if !seenMin {
+							captureField = "min"
+							textBuf.Reset()
+						}
+					}
+				}
+			}
+			depth++
+		case xml.CharData:
+			if depth == 3 && captureField != "" {
+				textBuf.Write(t)
+			}
+		case xml.EndElement:
+			if depth == 3 && captureField != "" {
+				raw := strings.TrimSpace(textBuf.String())
+				switch captureField {
+				case "nominal":
+					seenNominal = true
+					if v, convErr := strconv.Atoi(raw); convErr == nil {
+						cur.Nominal = &v
+					}
+				case "min":
+					seenMin = true
+					if v, convErr := strconv.Atoi(raw); convErr == nil {
+						cur.Min = &v
+					}
+				}
+				captureField = ""
+				textBuf.Reset()
+			}
+			if depth == 2 && inType {
+				if cur.Name != "" {
+					out = append(out, cur)
+				}
+				inType = false
+			}
+			depth--
+		}
+	}
+	if !sawRoot {
+		return nil, false, nil
+	}
+	return out, true, nil
+}
+
+func (s *Service) readModTypesFile(root *os.Root, rel string) (modTypesCacheEntry, string, error) {
+	f, err := root.Open(filepath.FromSlash(rel))
 	if err != nil {
-		return nil, err
+		return modTypesCacheEntry{}, "", err
 	}
-	var out []modTypesFile
-	for _, m := range mods {
-		if m.Enabled != 1 || m.ActiveVersion == nil {
-			continue
-		}
-		mv, err := s.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: m.WorkshopID, Version: *m.ActiveVersion})
+	defer func() { _ = f.Close() }()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return modTypesCacheEntry{}, "", err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if cached, ok := s.modTypesCache.get(sum); ok {
+		return cached, sum, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return modTypesCacheEntry{}, "", err
+	}
+	if s.onModXMLParse != nil {
+		s.onModXMLParse(rel)
+	}
+	h2 := sha256.New()
+	br := bufio.NewReaderSize(io.TeeReader(f, h2), 32*1024)
+	if bom, err := br.Peek(3); err == nil && len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		_, _ = br.Discard(3)
+	}
+	types, isTypes, err := parseModTypesStream(br)
+	if err != nil {
+		return modTypesCacheEntry{}, "", err
+	}
+	entry := modTypesCacheEntry{isTypes: isTypes, types: types}
+	cacheKey := sum
+	if isTypes {
+		cacheKey = hex.EncodeToString(h2.Sum(nil))
+	}
+	s.modTypesCache.set(cacheKey, entry)
+	return entry, cacheKey, nil
+}
+
+// modTypesFiles procura *types*.xml (raiz <types>) nas versoes ativas dos mods da instancia
+// usando parser em streaming, cache SHA-256 e singleflight por instancia. Nao desempacota .pbo
+// nem desbinariza config.bin (spec §13.6).
+func (s *Service) modTypesFiles(ctx context.Context, inst dbq.Instance) ([]modTypesFile, error) {
+	return s.modFilesFlight.Do(ctx, inst.ID, func(fctx context.Context) ([]modTypesFile, error) {
+		mods, err := s.Store.R.ListInstanceMods(fctx, inst.ID)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		// os.Root: a leitura fica presa a pasta da versao do mod, sem seguir links para fora
-		root, err := os.OpenRoot(mv.Path)
-		if err != nil {
-			continue
-		}
-		_ = iofs.WalkDir(root.FS(), ".", func(p string, d iofs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
+		var out []modTypesFile
+		for _, m := range mods {
+			if m.Enabled != 1 || m.ActiveVersion == nil {
+				continue
 			}
-			name := strings.ToLower(d.Name())
-			if !strings.HasSuffix(name, ".xml") || !strings.Contains(name, "type") || strings.Contains(name, "spawnable") {
-				return nil
-			}
-			if info, err := d.Info(); err != nil || info.Size() > int64(s.Cfg.ContentMaxFileMB)<<20 {
-				return nil
-			}
-			b, err := iofs.ReadFile(root.FS(), p)
+			mv, err := s.Store.R.GetModVersion(fctx, dbq.GetModVersionParams{WorkshopID: m.WorkshopID, Version: *m.ActiveVersion})
 			if err != nil {
-				return nil
+				continue
 			}
-			doc, err := xmlpatch.Parse(b)
-			if err != nil || doc.Root == nil || doc.Root.Name != "types" {
-				return nil
+			// os.Root: a leitura fica presa a pasta da versao do mod, sem seguir links para fora
+			root, err := os.OpenRoot(mv.Path)
+			if err != nil {
+				continue
 			}
-			out = append(out, modTypesFile{ModID: m.WorkshopID, ModName: m.Name, Rel: p, Abs: filepath.Join(mv.Path, filepath.FromSlash(p)), Doc: doc})
-			return nil
-		})
-		_ = root.Close()
+			_ = iofs.WalkDir(root.FS(), ".", func(p string, d iofs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return nil
+				}
+				name := strings.ToLower(d.Name())
+				if !strings.HasSuffix(name, ".xml") || !strings.Contains(name, "type") || strings.Contains(name, "spawnable") {
+					return nil
+				}
+				if info, err := d.Info(); err != nil || info.Size() > int64(s.Cfg.ContentMaxFileMB)<<20 {
+					return nil
+				}
+				entry, sum, err := s.readModTypesFile(root, p)
+				if err != nil || !entry.isTypes {
+					return nil
+				}
+				out = append(out, modTypesFile{
+					ModID:   m.WorkshopID,
+					ModName: m.Name,
+					ModRoot: mv.Path,
+					Rel:     p,
+					Abs:     filepath.Join(mv.Path, filepath.FromSlash(p)),
+					SHA256:  sum,
+					Types:   entry.types,
+				})
+				return nil
+			})
+			_ = root.Close()
+		}
+		return out, nil
+	})
+}
+
+func itemOfSummary(t modTypeSummary) Item {
+	it := Item{
+		Name:     t.Name,
+		Category: t.Category,
 	}
-	return out, nil
+	if len(t.Usage) > 0 {
+		it.Usage = append([]string(nil), t.Usage...)
+	}
+	if len(t.Value) > 0 {
+		it.Value = append([]string(nil), t.Value...)
+	}
+	if len(t.Tag) > 0 {
+		it.Tag = append([]string(nil), t.Tag...)
+	}
+	if t.Nominal != nil {
+		v := *t.Nominal
+		it.Nominal = &v
+	}
+	if t.Min != nil {
+		v := *t.Min
+		it.Min = &v
+	}
+	return it
 }
 
 func itemOf(t *xmlpatch.Node) Item {
@@ -117,7 +446,34 @@ func itemOf(t *xmlpatch.Node) Item {
 }
 
 // Catalog lista os itens dos arquivos de tipos da missao (com o rascunho) e dos mods ativos.
+// A construcao base por instancia e deduplicada via singleflight para evitar picos concorrentes.
 func (s *Service) Catalog(ctx context.Context, id, q string) ([]Item, error) {
+	base, err := s.catalogFlight.Do(ctx, id, func(fctx context.Context) ([]Item, error) {
+		return s.buildCatalogBase(fctx, id)
+	})
+	if err != nil {
+		return nil, err
+	}
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" {
+		out := make([]Item, len(base))
+		copy(out, base)
+		return out, nil
+	}
+	filtered := make([]Item, 0)
+	for _, it := range base {
+		hay := strings.ToLower(strings.Join(append([]string{it.Name, it.Category, it.ModName}, append(append(append([]string(nil), it.Usage...), it.Value...), it.Tag...)...), " "))
+		if strings.Contains(hay, q) {
+			filtered = append(filtered, it)
+		}
+	}
+	return filtered, nil
+}
+
+func (s *Service) buildCatalogBase(ctx context.Context, id string) ([]Item, error) {
+	if s.onCatalogBuild != nil {
+		s.onCatalogBuild(id)
+	}
 	inst, err := s.instance(ctx, id)
 	if err != nil {
 		return nil, err
@@ -146,8 +502,8 @@ func (s *Service) Catalog(ctx context.Context, id, q string) ([]Item, error) {
 		return nil, err
 	}
 	for _, mf := range mfs {
-		for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-			it := itemOf(t)
+		for _, t := range mf.Types {
+			it := itemOfSummary(t)
 			if it.Name == "" {
 				continue
 			}
@@ -155,16 +511,6 @@ func (s *Service) Catalog(ctx context.Context, id, q string) ([]Item, error) {
 			it.InMission = inMission[strings.ToLower(it.Name)]
 			out = append(out, it)
 		}
-	}
-	if q = strings.ToLower(strings.TrimSpace(q)); q != "" {
-		filtered := out[:0]
-		for _, it := range out {
-			hay := strings.ToLower(strings.Join(append([]string{it.Name, it.Category, it.ModName}, append(append(it.Usage, it.Value...), it.Tag...)...), " "))
-			if strings.Contains(hay, q) {
-				filtered = append(filtered, it)
-			}
-		}
-		out = filtered
 	}
 	sort.SliceStable(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	return out, nil
@@ -352,8 +698,8 @@ func findRegisteredModGroupTarget(fs *fileSet, mg modTypesGroup, baseNames map[s
 		overlap := 0
 		seen := map[string]bool{}
 		for _, mf := range mg.Files {
-			for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-				n, _ := t.Attr("name")
+			for _, t := range mf.Types {
+				n := t.Name
 				if n == "" {
 					continue
 				}
@@ -412,7 +758,6 @@ func buildConsolidatedTypesXML(frags []string) []byte {
 
 type modMissingItem struct {
 	name string
-	frag string
 }
 
 func modGroupPath(mg modTypesGroup) string {
@@ -427,9 +772,8 @@ func modGroupPath(mg modTypesGroup) string {
 func collectModGroupItems(mg modTypesGroup, inMission map[string]bool) (total int, missing []modMissingItem) {
 	seenAll := map[string]bool{}
 	for _, mf := range mg.Files {
-		for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-			n, _ := t.Attr("name")
-			n = strings.TrimSpace(n)
+		for _, t := range mf.Types {
+			n := strings.TrimSpace(t.Name)
 			if n == "" {
 				continue
 			}
@@ -439,11 +783,73 @@ func collectModGroupItems(mg modTypesGroup, inMission map[string]bool) (total in
 			}
 			seenAll[ln] = true
 			if !inMission[ln] {
-				missing = append(missing, modMissingItem{name: n, frag: dedentTypeBlock(mf.Doc, t)})
+				missing = append(missing, modMissingItem{name: n})
 			}
 		}
 	}
 	return len(seenAll), missing
+}
+
+// extractModTypeFragments le sob demanda os blocos <type> brutos (via xmlpatch) apenas quando o
+// usuario aciona importacao ou autofix de consolidacao de mod, evitando manter DOMs em memoria.
+func extractModTypeFragments(files []modTypesFile, wantedNames []string) ([]string, error) {
+	want := make(map[string]bool, len(wantedNames))
+	for _, n := range wantedNames {
+		if ln := strings.ToLower(strings.TrimSpace(n)); ln != "" {
+			want[ln] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	fragsByKey := make(map[string]string, len(want))
+	for _, mf := range files {
+		needed := false
+		for _, t := range mf.Types {
+			ln := strings.ToLower(strings.TrimSpace(t.Name))
+			if want[ln] && fragsByKey[ln] == "" {
+				needed = true
+				break
+			}
+		}
+		if !needed {
+			continue
+		}
+		root, err := os.OpenRoot(mf.ModRoot)
+		if err != nil {
+			return nil, fmt.Errorf("content: abrindo mod %s: %w", mf.ModID, err)
+		}
+		b, readErr := iofs.ReadFile(root.FS(), mf.Rel)
+		_ = root.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("content: lendo %s do mod %s: %w", mf.Rel, mf.ModID, readErr)
+		}
+		doc, parseErr := xmlpatch.Parse(b)
+		if parseErr != nil || doc.Root == nil || doc.Root.Name != "types" {
+			continue
+		}
+		for _, t := range doc.Root.ChildrenNamed("type") {
+			n, _ := t.Attr("name")
+			ln := strings.ToLower(strings.TrimSpace(n))
+			if !want[ln] || fragsByKey[ln] != "" {
+				continue
+			}
+			fragsByKey[ln] = dedentTypeBlock(doc, t)
+		}
+	}
+	out := make([]string, 0, len(wantedNames))
+	seen := make(map[string]bool, len(wantedNames))
+	for _, n := range wantedNames {
+		ln := strings.ToLower(strings.TrimSpace(n))
+		if ln == "" || seen[ln] {
+			continue
+		}
+		seen[ln] = true
+		if frag, ok := fragsByKey[ln]; ok {
+			out = append(out, frag)
+		}
+	}
+	return out, nil
 }
 
 // checkModItems: itens de mods ativos sem nenhuma entrada na economia (spec §13.5).
@@ -505,10 +911,8 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 		}
 
 		names := make([]string, 0, len(missing))
-		frags := make([]string, 0, len(missing))
 		for _, it := range missing {
 			names = append(names, it.name)
-			frags = append(frags, it.frag)
 		}
 		sample := names
 		if len(sample) > 5 {
@@ -516,8 +920,8 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 		}
 		fileName := resolveModFileName("custom", mg.ModName, mg.ModID, usedPaths)
 		target := path.Join("custom", fileName)
-		consolidated := buildConsolidatedTypesXML(frags)
 		modPath := modGroupPath(mg)
+		mgFiles := append([]modTypesFile(nil), mg.Files...)
 		p := Problem{
 			Rule:     RuleModNoEconomy,
 			Path:     modPath,
@@ -534,7 +938,11 @@ func (s *Service) checkModItems(ctx context.Context, fs *fileSet, inMission map[
 			if b.fs.exists(target) {
 				return cli.Codef(cli.ExitConflict, "content: %s ja existe na missao", target)
 			}
-			b.created[b.fs.key(target)] = consolidated
+			frags, err := extractModTypeFragments(mgFiles, names)
+			if err != nil {
+				return err
+			}
+			b.created[b.fs.key(target)] = buildConsolidatedTypesXML(frags)
 			return b.register(target, "types")
 		})
 		fs.add(p)

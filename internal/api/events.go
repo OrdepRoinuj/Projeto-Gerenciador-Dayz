@@ -161,6 +161,7 @@ func (s *Server) eventsWS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errAuthUnavailable)
 		return
 	}
+	clearReadDeadline(w)
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.originPatterns()})
 	if err != nil {
 		return // Accept ja respondeu (ex.: origem recusada)
