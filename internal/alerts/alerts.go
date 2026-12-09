@@ -138,6 +138,12 @@ func (s *Service) Event(id, action string, meta map[string]any) {
 	case "mfa.locked":
 		s.Notify(Message{Title: "MFA bloqueado por falhas consecutivas", Color: colorBad,
 			Text: fmt.Sprintf("Usuário %v atingiu %v falhas consecutivas de TOTP; MFA bloqueado por %v minutos.", meta["username"], meta["attempts"], meta["lockout_minutes"])})
+	case "instance.adopted_process":
+		s.Notify(Message{Title: "Processo órfão adotado", Instance: id, Color: colorWarn,
+			Text: fmt.Sprintf("Processo DayZServer encontrado sem tupla registrada (PID %v) e adotado automaticamente na reconciliação.", meta["pid"])})
+	case "update_timeout":
+		s.Notify(Message{Title: "Timeout na atualização do servidor", Instance: id, Color: colorBad,
+			Text: fmt.Sprintf("Job %v excedeu o prazo (%vs); job cancelado e instância iniciada novamente com os binários atuais.", meta["job_id"], meta["timeout_sec"])})
 	}
 }
 

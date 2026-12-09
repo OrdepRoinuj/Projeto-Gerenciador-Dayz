@@ -32,6 +32,7 @@ type MissionInfo struct {
 // MissionsView e a visao somente leitura das missoes disponiveis para uma instancia.
 type MissionsView struct {
 	Current         string        `json:"current"`
+	PendingMission  string        `json:"pending_mission,omitempty"`
 	HasContentDraft bool          `json:"has_content_draft"`
 	Missions        []MissionInfo `json:"missions"`
 }
@@ -58,6 +59,7 @@ func (s *Service) ListMissions(ctx context.Context, instanceID string) (Missions
 	}
 	out := MissionsView{
 		Current:         inst.MissionFolder,
+		PendingMission:  inst.PendingMissionFolder,
 		HasContentDraft: hasDraft,
 		Missions:        []MissionInfo{},
 	}
@@ -106,8 +108,28 @@ func (s *Service) ListMissions(ctx context.Context, instanceID string) (Missions
 	return out, nil
 }
 
+func isStoppedStatus(status string) bool {
+	return status == "stopped" || status == "crashed" || status == "crash_loop"
+}
+
+func (s *Service) currentRev(ctx context.Context, instanceID string) (int64, error) {
+	nextRev, err := s.Store.R.NextRevision(ctx, instanceID)
+	if err != nil {
+		return 0, err
+	}
+	if nextRev <= 1 {
+		return 0, nil
+	}
+	return nextRev - 1, nil
+}
+
 // SetMission altera exclusivamente o diretorio da missao ativa de uma instancia, sem modificar
 // outros parametros nem tocar nos arquivos de mpmissions/ ou no processo do servidor.
+//
+// C4:
+//   - Instancia rodando: grava apenas pending_mission_folder + config_pending_restart = 1 no banco,
+//     sem alterar mission_folder nem serverDZ.cfg (a promocao acontece no proximo prepare/boot).
+//   - Instancia parada: envolve em Sup.WithStopped e grava serverDZ.cfg atomicamente fora do InTx.
 func (s *Service) SetMission(ctx context.Context, instanceID, missionName, actor string) (MissionResult, error) {
 	unlock, ok := s.Store.InstanceLocks().TryLockExclusive(instanceID)
 	if !ok {
@@ -140,14 +162,116 @@ func (s *Service) SetMission(ctx context.Context, instanceID, missionName, actor
 		return MissionResult{}, err
 	}
 
-	if missionName == inst.MissionFolder {
-		nextRev, err := s.Store.R.NextRevision(ctx, instanceID)
+	if !isStoppedStatus(inst.Status) {
+		return s.setMissionRunning(ctx, inst, missionName, actor)
+	}
+
+	var result MissionResult
+	var startedConcurrently bool
+	runStopped := func(lockedInst dbq.Instance) error {
+		if !isStoppedStatus(lockedInst.Status) {
+			startedConcurrently = true
+			inst = lockedInst
+			return nil
+		}
+		var err error
+		result, err = s.setMissionStoppedLocked(ctx, lockedInst, missionName, actor)
+		return err
+	}
+
+	if s.Sup != nil {
+		err = s.Sup.WithStopped(ctx, instanceID, runStopped)
+		if err != nil && cli.Code(err) == cli.ExitPrecondition {
+			// A instancia subiu concorrentemente entre a leitura inicial e WithStopped: trata como rodando.
+			fresh, gerr := s.Store.R.GetInstance(ctx, instanceID)
+			if gerr == nil && !isStoppedStatus(fresh.Status) {
+				return s.setMissionRunning(ctx, fresh, missionName, actor)
+			}
+			return MissionResult{}, err
+		}
 		if err != nil {
 			return MissionResult{}, err
 		}
-		curRev := nextRev - 1
-		if curRev < 0 {
-			curRev = 0
+		if startedConcurrently {
+			return s.setMissionRunning(ctx, inst, missionName, actor)
+		}
+		return result, nil
+	}
+
+	if err := runStopped(inst); err != nil {
+		return MissionResult{}, err
+	}
+	if startedConcurrently {
+		return s.setMissionRunning(ctx, inst, missionName, actor)
+	}
+	return result, nil
+}
+
+// setMissionRunning grava apenas pending_mission_folder + config_pending_restart = 1 no banco,
+// mantendo mission_folder em uso e sem escrever serverDZ.cfg ate o proximo boot (C4).
+func (s *Service) setMissionRunning(ctx context.Context, inst dbq.Instance, missionName, actor string) (MissionResult, error) {
+	effective := inst.PendingMissionFolder
+	if effective == "" {
+		effective = inst.MissionFolder
+	}
+	if missionName == effective {
+		curRev, err := s.currentRev(ctx, inst.ID)
+		if err != nil {
+			return MissionResult{}, err
+		}
+		return MissionResult{
+			Rev:             curRev,
+			Changed:         false,
+			PreviousMission: inst.MissionFolder,
+			Mission:         effective,
+			PendingRestart:  inst.ConfigPendingRestart == 1 || inst.PendingMissionFolder != "",
+		}, nil
+	}
+
+	if s.beforeWrite != nil {
+		s.beforeWrite(inst.ID)
+	}
+
+	pendingVal := missionName
+	if missionName == inst.MissionFolder {
+		pendingVal = ""
+	}
+	now := s.now().UnixMilli()
+	var rev int64
+	err := s.Store.InTx(ctx, func(q *dbq.Queries) error {
+		if err := checkNoPendingContent(ctx, q, inst.ID); err != nil {
+			return err
+		}
+		if err := q.SetPendingMissionFolder(ctx, dbq.SetPendingMissionFolderParams{
+			PendingMissionFolder: pendingVal,
+			UpdatedAt:            now,
+			ID:                   inst.ID,
+		}); err != nil {
+			return err
+		}
+		var recErr error
+		rev, _, recErr = s.record(ctx, q, inst.ID, fmt.Sprintf("missao alterada: %s -> %s", inst.MissionFolder, missionName), actor, nil)
+		return recErr
+	})
+	if err != nil {
+		return MissionResult{}, err
+	}
+	return MissionResult{
+		Rev:             rev,
+		Changed:         true,
+		PreviousMission: inst.MissionFolder,
+		Mission:         missionName,
+		PendingRestart:  true,
+	}, nil
+}
+
+// setMissionStoppedLocked aplica a troca imediatamente sob Sup.WithStopped, gravando serverDZ.cfg
+// atomicamente fora da transacao SQLite (InTx) para nao segurar o lock de escrita durante I/O (C4).
+func (s *Service) setMissionStoppedLocked(ctx context.Context, inst dbq.Instance, missionName, actor string) (MissionResult, error) {
+	if missionName == inst.MissionFolder && inst.PendingMissionFolder == "" {
+		curRev, err := s.currentRev(ctx, inst.ID)
+		if err != nil {
+			return MissionResult{}, err
 		}
 		return MissionResult{
 			Rev:             curRev,
@@ -159,7 +283,7 @@ func (s *Service) SetMission(ctx context.Context, instanceID, missionName, actor
 	}
 
 	if s.beforeWrite != nil {
-		s.beforeWrite(instanceID)
+		s.beforeWrite(inst.ID)
 	}
 
 	cfgPath := filepath.Join(inst.RootPath, "configs", "serverDZ.cfg")
@@ -193,45 +317,40 @@ func (s *Service) SetMission(ctx context.Context, instanceID, missionName, actor
 		}
 	}
 
+	// C4: escrita atomica em disco acontece FORA de s.Store.InTx.
+	if err := writeFileAtomic(cfgPath, newCfg); err != nil {
+		return MissionResult{}, fmt.Errorf("settings: gravando serverDZ.cfg atomicamente: %w", err)
+	}
+
 	prevMission := inst.MissionFolder
 	now := s.now().UnixMilli()
 	var rev int64
-	wroteFile := false
 	err = s.Store.InTx(ctx, func(q *dbq.Queries) error {
-		if err := checkNoPendingContent(ctx, q, instanceID); err != nil {
+		if err := checkNoPendingContent(ctx, q, inst.ID); err != nil {
 			return err
 		}
 		if err := q.UpdateInstanceMissionFolder(ctx, dbq.UpdateInstanceMissionFolderParams{
 			MissionFolder: missionName,
 			UpdatedAt:     now,
-			ID:            instanceID,
+			ID:            inst.ID,
 		}); err != nil {
 			return err
 		}
 		if err := q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{
 			UpdatedAt: now,
-			ID:        instanceID,
+			ID:        inst.ID,
 		}); err != nil {
 			return err
 		}
 		var recErr error
-		rev, _, recErr = s.record(ctx, q, instanceID, fmt.Sprintf("missao alterada: %s -> %s", prevMission, missionName), actor, nil)
-		if recErr != nil {
-			return recErr
-		}
-		if err := writeFileAtomic(cfgPath, newCfg); err != nil {
-			return fmt.Errorf("settings: gravando serverDZ.cfg atomicamente: %w", err)
-		}
-		wroteFile = true
-		return nil
+		rev, _, recErr = s.record(ctx, q, inst.ID, fmt.Sprintf("missao alterada: %s -> %s", prevMission, missionName), actor, nil)
+		return recErr
 	})
 	if err != nil {
-		if wroteFile {
-			if existedCfg {
-				_ = writeFileAtomic(cfgPath, existingCfg)
-			} else {
-				_ = os.Remove(cfgPath)
-			}
+		if existedCfg {
+			_ = writeFileAtomic(cfgPath, existingCfg)
+		} else {
+			_ = os.Remove(cfgPath)
 		}
 		return MissionResult{}, err
 	}
@@ -241,7 +360,7 @@ func (s *Service) SetMission(ctx context.Context, instanceID, missionName, actor
 		Changed:         true,
 		PreviousMission: prevMission,
 		Mission:         missionName,
-		PendingRestart:  inst.Status != "stopped" && inst.Status != "crashed" && inst.Status != "crash_loop",
+		PendingRestart:  false,
 	}, nil
 }
 

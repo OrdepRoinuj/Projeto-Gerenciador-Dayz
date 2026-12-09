@@ -8,11 +8,11 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 )
 
-// ShutdownAll e o desligamento do host (PRESHUTDOWN, spec §3.2): para todas as instancias em
-// paralelo, sem avisos progressivos (say -1, #lock, #shutdown direto), e mantem desired_state,
-// para que voltem sozinhas quando o daemon subir depois do reboot.
-// progress e chamado periodicamente por quem reporta StopPending ao SCM; aqui so a instancia importa.
+// ShutdownAll e o desligamento do host (PRESHUTDOWN, spec §3.2): entra em drenagem, para todas
+// as instancias em paralelo sem avisos progressivos (say -1, #lock, #shutdown direto) e mantem
+// desired_state, para que voltem sozinhas quando o daemon subir depois do reboot.
 func (s *Supervisor) ShutdownAll(ctx context.Context) {
+	s.Drain()
 	insts, err := s.st.R.ListInstances(ctx)
 	if err != nil {
 		s.log.Error("desligamento do host: listando instancias", "err", err)
@@ -35,8 +35,17 @@ func (s *Supervisor) ShutdownAll(ctx context.Context) {
 }
 
 func (s *Supervisor) shutdownForHost(ctx context.Context, id string) {
-	unlock := s.lock(id)
-	defer unlock()
+	// C1: tenta adquirir a trava com timeout curto (~5 s). Se outra rotina ainda nao liberou,
+	// prossegue sem a trava: o desligamento do host tem precedencia e revalida a tupla PID.
+	lctx, lcancel := context.WithTimeout(ctx, s.opt.ShutdownLockTimeout)
+	unlock, lockErr := s.lockCtx(lctx, id)
+	lcancel()
+	if lockErr == nil {
+		defer unlock()
+	} else {
+		s.log.Warn("desligamento do host: trava da instancia nao obtida no prazo; prosseguindo com revalidacao de PID",
+			"instance", id, "timeout", s.opt.ShutdownLockTimeout, "err", lockErr)
+	}
 	inst, err := s.load(ctx, id)
 	if err != nil {
 		return

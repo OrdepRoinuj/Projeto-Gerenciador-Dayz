@@ -189,7 +189,10 @@ func (s *Supervisor) rconPump(ctx context.Context, w *watcher, id string) {
 }
 
 func (s *Supervisor) resetCrashCount(id string) {
-	unlock := s.lock(id)
+	unlock, err := s.lockCtx(s.ctx, id)
+	if err != nil {
+		return
+	}
 	defer unlock()
 	inst, err := s.load(s.ctx, id)
 	if err != nil || inst.Status != StatusRunning || inst.CrashCount == 0 {
@@ -202,13 +205,16 @@ func (s *Supervisor) resetCrashCount(id string) {
 
 // onExit trata a saida de um processo que o daemon nao mandou parar.
 func (s *Supervisor) onExit(w *watcher, id string) {
-	if w.stopping.Load() {
+	if w.stopping.Load() || s.draining.Load() {
 		return
 	}
-	unlock := s.lock(id)
+	unlock, err := s.lockCtx(s.ctx, id)
+	if err != nil {
+		return
+	}
 	defer unlock()
-	// Stop pode ter comecado enquanto esperavamos a trava.
-	if w.stopping.Load() || s.currentWatcher(id) != w {
+	// Stop ou PRESHUTDOWN podem ter comecado enquanto esperavamos a trava.
+	if w.stopping.Load() || s.draining.Load() || s.currentWatcher(id) != w {
 		return
 	}
 	s.dropWatcher(id, w)
@@ -235,9 +241,15 @@ func (s *Supervisor) onExit(w *watcher, id string) {
 
 // onFrozen encerra uma instancia travada (A2S e RCon sem resposta). Aqui o kill e permitido (spec §5.5).
 func (s *Supervisor) onFrozen(w *watcher, id string, p *proc.Process) {
-	unlock := s.lock(id)
+	if s.draining.Load() {
+		return
+	}
+	unlock, err := s.lockCtx(s.ctx, id)
+	if err != nil {
+		return
+	}
 	defer unlock()
-	if w.stopping.Load() || s.currentWatcher(id) != w {
+	if w.stopping.Load() || s.draining.Load() || s.currentWatcher(id) != w {
 		return
 	}
 	s.dropWatcher(id, w)

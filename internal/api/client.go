@@ -13,9 +13,11 @@ import (
 	"os"
 	"os/user"
 	"strings"
+	"time"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/provision"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/servicecontrol"
@@ -164,14 +166,69 @@ func (c *Client) GetInstance(ctx context.Context, id string) (Instance, error) {
 	return out, c.do(ctx, http.MethodGet, "/v1/instances/"+id, nil, &out)
 }
 
-func (c *Client) Start(ctx context.Context, id string) (Instance, error) {
-	var out Instance
+// StartAsync solicita o start (202 Accepted) e devolve o job_id para acompanhamento.
+func (c *Client) StartAsync(ctx context.Context, id string) (JobRef, error) {
+	var out JobRef
 	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/start", nil, &out)
 }
 
+// StopAsync solicita a parada (202 Accepted) e devolve o job_id para acompanhamento.
+func (c *Client) StopAsync(ctx context.Context, id string, req StopRequest) (JobRef, error) {
+	var out JobRef
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", req, &out)
+}
+
+// RestartAsync solicita o restart (202 Accepted) e devolve o job_id para acompanhamento.
+func (c *Client) RestartAsync(ctx context.Context, id string, req RestartRequest) (JobRef, error) {
+	var out JobRef
+	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/restart", req, &out)
+}
+
+// WaitInstanceJob aguarda um job da fila 'instance' (start/stop/restart) terminar e devolve o estado atualizado da instancia.
+func (c *Client) WaitInstanceJob(ctx context.Context, instanceID, jobID string) (Instance, error) {
+	wait := 25 * time.Millisecond
+	for {
+		j, err := c.GetJob(ctx, jobID)
+		if err != nil {
+			return Instance{}, err
+		}
+		if jobs.Terminal(j.Status) {
+			if j.Status != jobs.StatusCompleted {
+				code := j.ExitCode
+				if code == 0 {
+					code = cli.ExitError
+				}
+				msg := "operacao falhou"
+				if j.Error != nil && *j.Error != "" {
+					msg = *j.Error
+				}
+				return Instance{}, cli.Codef(code, "%s", msg)
+			}
+			return c.GetInstance(ctx, instanceID)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return Instance{}, ctx.Err()
+		case <-t.C:
+		}
+		if wait < 250*time.Millisecond {
+			wait = min(wait*2, 250*time.Millisecond)
+		}
+	}
+}
+
+func (c *Client) Start(ctx context.Context, id string) (Instance, error) {
+	ref, err := c.StartAsync(ctx, id)
+	if err != nil {
+		return Instance{}, err
+	}
+	return c.WaitInstanceJob(ctx, id, ref.JobID)
+}
+
 func (c *Client) Stop(ctx context.Context, id string, force bool) (Instance, error) {
-	var out Instance
-	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", StopRequest{Force: force}, &out)
+	return c.StopWith(ctx, id, StopRequest{Force: force})
 }
 
 func (c *Client) Relink(ctx context.Context, id string) (RelinkResult, error) {
@@ -300,13 +357,19 @@ func (c *Client) SteamAuth(ctx context.Context, req SteamAuth) (AuthResult, erro
 
 // StopWith para com avisos e/ou forca.
 func (c *Client) StopWith(ctx context.Context, id string, req StopRequest) (Instance, error) {
-	var out Instance
-	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/stop", req, &out)
+	ref, err := c.StopAsync(ctx, id, req)
+	if err != nil {
+		return Instance{}, err
+	}
+	return c.WaitInstanceJob(ctx, id, ref.JobID)
 }
 
 func (c *Client) Restart(ctx context.Context, id string, req RestartRequest) (Instance, error) {
-	var out Instance
-	return out, c.do(ctx, http.MethodPost, "/v1/instances/"+id+"/restart", req, &out)
+	ref, err := c.RestartAsync(ctx, id, req)
+	if err != nil {
+		return Instance{}, err
+	}
+	return c.WaitInstanceJob(ctx, id, ref.JobID)
 }
 
 // DepotVersion espelha mods.VersionInfo.

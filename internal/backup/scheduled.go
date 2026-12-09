@@ -23,7 +23,7 @@ func (s *Service) RunScheduled(ctx context.Context, every time.Duration) {
 			return
 		case <-t.C:
 		}
-		if s.paused.Load() {
+		if s.paused.Load() || s.draining.Load() {
 			continue
 		}
 		now := s.now()

@@ -125,10 +125,16 @@ export interface Job {
   workshop_id?: string;
   repair?: boolean;
   error: string | null;
+  exit_code?: number;
   requested_by: string;
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+}
+
+export interface JobRef {
+  instance_id: string;
+  job_id: string;
 }
 
 export interface AuditEvent {
@@ -419,6 +425,7 @@ export interface InstanceMission {
 
 export interface InstanceMissionsResponse {
   current: string;
+  pending_mission?: string;
   has_content_draft: boolean;
   missions: InstanceMission[];
 }

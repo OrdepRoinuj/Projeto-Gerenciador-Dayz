@@ -307,17 +307,18 @@ func TestInstanceMissionEndpointsRBACMFAAuditAndExclusivity(t *testing.T) {
 	assert.True(t, res.PendingRestart)
 	assert.Positive(t, res.Rev)
 
-	// DB atualizado sem parar a instancia.
+	// C4: instancia rodando grava apenas pending_mission_folder + config_pending_restart=1 sem alterar mission_folder nem serverDZ.cfg.
 	inst, err := h.st.R.GetInstance(ctx, "chernarus_1")
 	require.NoError(t, err)
-	assert.Equal(t, "custom.chernarusplus", inst.MissionFolder)
+	assert.Equal(t, "dayzOffline.chernarusplus", inst.MissionFolder)
+	assert.Equal(t, "custom.chernarusplus", inst.PendingMissionFolder)
 	assert.Equal(t, int64(1), inst.ConfigPendingRestart)
 	assert.Equal(t, "running", inst.Status)
 
-	// serverDZ.cfg atualizado atomicamente preservando demais parametros.
+	// serverDZ.cfg nao e alterado enquanto a instancia roda (sera regerado na promocao no proximo boot).
 	cfgAfter, err := os.ReadFile(h.cfgPath)
 	require.NoError(t, err)
-	assert.Contains(t, string(cfgAfter), `template = "custom.chernarusplus";`)
+	assert.Contains(t, string(cfgAfter), `template = "dayzOffline.chernarusplus";`)
 	assert.Contains(t, string(cfgAfter), `hostname = "ToxicLoopZ Teste";`)
 
 	// storage_1 na pasta anterior intacto e nenhuma pasta storage_1 criada na nova missao.
@@ -385,7 +386,8 @@ func TestInstanceMissionEndpointsRBACMFAAuditAndExclusivity(t *testing.T) {
 	// Garante que a missao no banco nao mudou durante o conflito.
 	inst, err = h.st.R.GetInstance(ctx, "chernarus_1")
 	require.NoError(t, err)
-	assert.Equal(t, "custom.chernarusplus", inst.MissionFolder)
+	assert.Equal(t, "dayzOffline.chernarusplus", inst.MissionFolder)
+	assert.Equal(t, "custom.chernarusplus", inst.PendingMissionFolder)
 }
 
 func TestInstanceConfigAutoRestartAndJoinPasswordSecurity(t *testing.T) {

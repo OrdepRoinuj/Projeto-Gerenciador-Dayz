@@ -45,6 +45,12 @@ const (
 // ErrNotFound indica slug inexistente.
 var ErrNotFound = errors.New("supervisor: instancia nao encontrada")
 
+// ErrDraining indica que o daemon entrou em modo de drenagem (PRESHUTDOWN) e recusa trabalho novo.
+var ErrDraining = cli.Codef(cli.ExitConflict, "supervisor: daemon em modo de drenagem (PRESHUTDOWN)")
+
+// instLock e uma trava por instancia baseada em canal (capacidade 1) para suportar cancelamento por contexto e TryLock.
+type instLock chan struct{}
+
 // Options configura o Supervisor. Os campos de tempo zerados recebem os padroes da spec.
 type Options struct {
 	Config *config.Config
@@ -52,11 +58,12 @@ type Options struct {
 	Box    *secrets.Box
 	Logger *slog.Logger
 
-	RestartBackoff  time.Duration // espera antes de um reinicio automatico; padrao 5 s
-	StableAfter     time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
-	WarnUnit        time.Duration // unidade dos avisos de restart; padrao 1 min (testes usam menos)
-	AfterBoot       AfterBootFunc // opcional; chamado depois de cada boot que chega a running
-	MetricsInterval time.Duration // amostragem de CPU/RAM; padrao 5 s
+	RestartBackoff      time.Duration // espera antes de um reinicio automatico; padrao 5 s
+	StableAfter         time.Duration // tempo em running que zera crash_count; padrao 10 min (spec §5.5)
+	WarnUnit            time.Duration // unidade dos avisos de restart; padrao 1 min (testes usam menos)
+	ShutdownLockTimeout time.Duration // espera maxima pela trava no PRESHUTDOWN; padrao 5 s (C1)
+	AfterBoot           AfterBootFunc // opcional; chamado depois de cada boot que chega a running
+	MetricsInterval     time.Duration // amostragem de CPU/RAM; padrao 5 s
 	// OnEvent recebe acontecimentos que nao viram mudanca de status (ex.: restart por memoria),
 	// para auditoria e alertas. Opcional.
 	OnEvent func(id, action string, meta map[string]any)
@@ -73,16 +80,20 @@ type Supervisor struct {
 	log *slog.Logger
 	opt Options
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx             context.Context
+	cancel          context.CancelFunc
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	draining        atomic.Bool
+	wg              sync.WaitGroup
 
 	mu             sync.Mutex
-	locks          map[string]*sync.Mutex
+	locks          map[string]instLock
 	watchers       map[string]*watcher
 	live           map[string]LiveInfo // ultimo A2S bem-sucedido de cada instancia vigiada
 	brokers        map[string]*rcon.Broker
 	livenessPaused atomic.Bool
+	saveIdentityFn func(ctx context.Context, inst *dbq.Instance) error // gancho de teste (C10)
 }
 
 // ConsoleBroker devolve o broker RCon 0x02 (ring buffer 500 eventos / 256 KB) da instancia.
@@ -214,6 +225,9 @@ func New(o Options) *Supervisor {
 	if o.WarnUnit <= 0 {
 		o.WarnUnit = time.Minute
 	}
+	if o.ShutdownLockTimeout <= 0 {
+		o.ShutdownLockTimeout = 5 * time.Second
+	}
 	if o.MetricsInterval <= 0 {
 		o.MetricsInterval = 5 * time.Second
 	}
@@ -224,10 +238,11 @@ func New(o Options) *Supervisor {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	lifecycleCtx, lifecycleCancel := context.WithCancel(ctx)
 	return &Supervisor{
 		cfg: o.Config, st: o.Store, box: o.Box, log: o.Logger.With("component", "supervisor"), opt: o,
-		ctx: ctx, cancel: cancel,
-		locks: map[string]*sync.Mutex{}, watchers: map[string]*watcher{}, live: map[string]LiveInfo{},
+		ctx: ctx, cancel: cancel, lifecycleCtx: lifecycleCtx, lifecycleCancel: lifecycleCancel,
+		locks: map[string]instLock{}, watchers: map[string]*watcher{}, live: map[string]LiveInfo{},
 	}
 }
 
@@ -243,21 +258,67 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 // Close encerra o monitoramento e as tarefas em segundo plano. Nao para nenhuma instancia.
 func (s *Supervisor) Close() {
+	s.lifecycleCancel()
 	s.cancel()
 	s.wg.Wait()
 }
 
-// lock serializa as operacoes de ciclo de vida de uma instancia (spec §3.3, trava por instancia).
-func (s *Supervisor) lock(id string) func() {
+// Drain entra em modo de drenagem (PRESHUTDOWN): recusa novos boots/restarts e cancela
+// lifecycleCtx para que warn(), awaitReady() e esperas de trava liberem em menos de 1 s (C1).
+func (s *Supervisor) Drain() {
+	s.draining.Store(true)
+	s.lifecycleCancel()
+}
+
+// Draining informa se o supervisor esta em modo de drenagem (PRESHUTDOWN).
+func (s *Supervisor) Draining() bool { return s.draining.Load() }
+
+// withLifecycle combina ctx do chamador com s.lifecycleCtx sem vazar goroutines.
+func (s *Supervisor) withLifecycle(ctx context.Context) (context.Context, context.CancelFunc) {
+	lctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.lifecycleCtx, cancel)
+	return lctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (s *Supervisor) getLock(id string) instLock {
 	s.mu.Lock()
-	m := s.locks[id]
-	if m == nil {
-		m = &sync.Mutex{}
-		s.locks[id] = m
+	l := s.locks[id]
+	if l == nil {
+		l = make(instLock, 1)
+		s.locks[id] = l
 	}
 	s.mu.Unlock()
-	m.Lock()
-	return m.Unlock
+	return l
+}
+
+// lockCtx adquire a trava da instancia respeitando cancelamento/timeout de ctx (spec §3.3, C1).
+func (s *Supervisor) lockCtx(ctx context.Context, id string) (func(), error) {
+	l := s.getLock(id)
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// tryLock tenta adquirir a trava da instancia sem bloquear (C1/C2).
+func (s *Supervisor) tryLock(id string) (func(), bool) {
+	l := s.getLock(id)
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, true
+	default:
+		return nil, false
+	}
+}
+
+// TryLock tenta adquirir a trava da instancia sem bloquear (usado pela API para 409 operation_in_progress).
+func (s *Supervisor) TryLock(id string) (func(), bool) {
+	return s.tryLock(id)
 }
 
 func (s *Supervisor) currentWatcher(id string) *watcher {
@@ -388,19 +449,33 @@ func (s *Supervisor) scheduleBootRestart(id, reason string) {
 }
 
 func (s *Supervisor) scheduleRestartWith(id, reason string, fromBoot bool) {
+	if s.draining.Load() {
+		return
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		t := time.NewTimer(s.opt.RestartBackoff)
 		defer t.Stop()
 		select {
+		case <-s.lifecycleCtx.Done():
+			return
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
 		}
-		unlock := s.lock(id)
+		if s.draining.Load() {
+			return
+		}
+		unlock, err := s.lockCtx(s.lifecycleCtx, id)
+		if err != nil {
+			return
+		}
 		defer unlock()
-		inst, err := s.load(s.ctx, id)
+		if s.draining.Load() {
+			return
+		}
+		inst, err := s.load(s.lifecycleCtx, id)
 		if err != nil {
 			return
 		}
@@ -412,7 +487,7 @@ func (s *Supervisor) scheduleRestartWith(id, reason string, fromBoot bool) {
 			return
 		}
 		s.log.Info("reinicio automatico", "instance", id, "reason", reason)
-		if err := s.boot(s.ctx, &inst); err != nil && s.ctx.Err() == nil {
+		if err := s.boot(s.lifecycleCtx, &inst); err != nil && s.lifecycleCtx.Err() == nil && s.ctx.Err() == nil {
 			s.log.Error("reinicio automatico falhou", "instance", id, "err", err)
 		}
 	}()
@@ -425,11 +500,19 @@ func precondition(format string, a ...any) error {
 }
 
 // WithStopped roda fn com a trava da instancia, exigindo que ela esteja parada (exit 9 caso contrario).
-// Usado por backup consistente, restore e wipe, para que nenhum start aconteca no meio.
+// Usado por backup consistente, restore, wipe e troca de missao, para que nenhum start aconteca no meio.
 func (s *Supervisor) WithStopped(ctx context.Context, id string, fn func(inst dbq.Instance) error) error {
-	unlock := s.lock(id)
+	lctx, cancel := s.withLifecycle(ctx)
+	defer cancel()
+	unlock, err := s.lockCtx(lctx, id)
+	if err != nil {
+		if s.draining.Load() {
+			return ErrDraining
+		}
+		return err
+	}
 	defer unlock()
-	inst, err := s.load(ctx, id)
+	inst, err := s.load(lctx, id)
 	if err != nil {
 		return err
 	}

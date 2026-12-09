@@ -48,6 +48,7 @@ type Service struct {
 	Now      func() time.Time
 
 	paused   atomic.Bool
+	draining atomic.Bool
 	renameFn func(oldpath, newpath string) error // opcional em testes para simular falha de os.Rename
 }
 
@@ -83,6 +84,12 @@ func (s *Service) SetPaused(p bool) { s.paused.Store(p) }
 
 // Paused informa se os backups agendados e limpezas diarias estao pausados.
 func (s *Service) Paused() bool { return s.paused.Load() }
+
+// Drain entra em modo de drenagem (PRESHUTDOWN): impede novos backups agendados e limpezas (C1).
+func (s *Service) Drain() {
+	s.draining.Store(true)
+	s.paused.Store(true)
+}
 
 func (s *Service) now() time.Time {
 	if s.Now != nil {

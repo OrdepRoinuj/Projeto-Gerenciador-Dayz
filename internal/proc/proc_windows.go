@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unsafe"
@@ -20,11 +21,14 @@ var (
 	procSetProcessAffinityMask  = kernel32.NewProc("SetProcessAffinityMask")
 	procGetProcessAffinityMask  = kernel32.NewProc("GetProcessAffinityMask")
 	procK32GetProcessMemoryInfo = kernel32.NewProc("K32GetProcessMemoryInfo")
+
+	openProcessFn = windows.OpenProcess // substituivel em testes (C9)
 )
 
 // Process e um handle aberto para um processo identificado.
 type Process struct {
 	h  windows.Handle
+	th windows.Handle // handle da thread principal quando criado com CREATE_SUSPENDED (C10)
 	id Identity
 }
 
@@ -86,6 +90,9 @@ func Spawn(spec SpawnSpec) (*SpawnResult, error) {
 
 	base := uint32(windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW |
 		windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT)
+	if spec.Suspended {
+		base |= windows.CREATE_SUSPENDED
+	}
 	var pi windows.ProcessInformation
 	brokeAway := true
 	err = windows.CreateProcess(exe, cmdline, nil, nil, true, base|windows.CREATE_BREAKAWAY_FROM_JOB, nil, dir, &si.StartupInfo, &pi)
@@ -97,9 +104,14 @@ func Spawn(spec SpawnSpec) (*SpawnResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("proc: CreateProcess %s: %w", spec.Exe, err)
 	}
-	_ = windows.CloseHandle(pi.Thread)
+	var th windows.Handle
+	if spec.Suspended {
+		th = pi.Thread
+	} else {
+		_ = windows.CloseHandle(pi.Thread)
+	}
 
-	p := &Process{h: pi.Process}
+	p := &Process{h: pi.Process, th: th}
 	if spec.Affinity != 0 {
 		if r, _, e := procSetProcessAffinityMask.Call(uintptr(pi.Process), uintptr(spec.Affinity)); r == 0 {
 			_ = windows.TerminateProcess(pi.Process, 1)
@@ -140,15 +152,57 @@ func imagePath(h windows.Handle) (string, error) {
 
 const openAccess = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE | windows.PROCESS_TERMINATE
 
+// Resume libera a thread principal de um processo criado com SpawnSpec.Suspended (C10).
+func (p *Process) Resume() error {
+	if p.th == 0 {
+		return nil
+	}
+	_, err := windows.ResumeThread(p.th)
+	_ = windows.CloseHandle(p.th)
+	p.th = 0
+	if err != nil {
+		return fmt.Errorf("proc: ResumeThread(%d): %w", p.id.PID, err)
+	}
+	return nil
+}
+
 // Open reabre um processo pela tupla e so devolve o handle se os tres campos coincidirem.
 func Open(id Identity) (*Process, error) {
 	if id.PID <= 0 {
 		return nil, ErrNotRunning
 	}
-	h, err := windows.OpenProcess(openAccess, false, uint32(id.PID))
+	h, err := openProcessFn(openAccess, false, uint32(id.PID))
 	if err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return nil, ErrNotRunning
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// C9: PID reciclado para processo privilegiado do Windows devolve ERROR_ACCESS_DENIED.
+			// Tenta consulta minima para confirmar identidade; se nao bater ou continuar negado,
+			// devolve ErrMismatch para reconciliacao/Stop limpos sem "running fantasma".
+			lh, lerr := openProcessFn(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(id.PID))
+			if lerr != nil {
+				if errors.Is(lerr, windows.ERROR_INVALID_PARAMETER) {
+					return nil, ErrNotRunning
+				}
+				if errors.Is(lerr, windows.ERROR_ACCESS_DENIED) {
+					return nil, fmt.Errorf("%w: acesso negado ao PID %d (%w)", ErrMismatch, id.PID, lerr)
+				}
+				return nil, fmt.Errorf("proc: OpenProcess(%d): %w", id.PID, lerr)
+			}
+			defer func() { _ = windows.CloseHandle(lh) }()
+			lp := &Process{h: lh}
+			if !lp.alive() {
+				return nil, ErrNotRunning
+			}
+			cur, ierr := identityOf(lh, id.PID)
+			if ierr != nil {
+				return nil, fmt.Errorf("%w: identidade indisponivel para PID %d: %w", ErrMismatch, id.PID, ierr)
+			}
+			if !cur.Matches(id) {
+				return nil, fmt.Errorf("%w: gravado %+v, atual %+v", ErrMismatch, id, cur)
+			}
+			return nil, fmt.Errorf("proc: OpenProcess(%d) sem permissao de controle: %w", id.PID, err)
 		}
 		return nil, fmt.Errorf("proc: OpenProcess(%d): %w", id.PID, err)
 	}
@@ -168,6 +222,46 @@ func Open(id Identity) (*Process, error) {
 	}
 	p.id = cur
 	return p, nil
+}
+
+// FindByExe procura um processo vivo cujo caminho completo do executavel corresponda a exePath (C10).
+// Usado na reconciliacao para adotar processos orfaos quando a tupla PID esta ausente no banco.
+func FindByExe(exePath string) (*Process, error) {
+	if exePath == "" {
+		return nil, ErrNotRunning
+	}
+	wantBase := filepath.Base(exePath)
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, fmt.Errorf("proc: CreateToolhelp32Snapshot: %w", err)
+	}
+	defer func() { _ = windows.CloseHandle(snap) }()
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return nil, ErrNotRunning
+	}
+	for {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if strings.EqualFold(name, wantBase) && entry.ProcessID > 0 {
+			h, oerr := openProcessFn(openAccess, false, entry.ProcessID)
+			if oerr == nil {
+				p := &Process{h: h}
+				if p.alive() {
+					if cur, ierr := identityOf(h, int(entry.ProcessID)); ierr == nil && SameExe(cur.Exe, exePath) {
+						p.id = cur
+						return p, nil
+					}
+				}
+				p.Close()
+			}
+		}
+		if err := windows.Process32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	return nil, ErrNotRunning
 }
 
 // ExePath devolve o executavel de um PID qualquer (usado para nomear o dono de uma porta).
@@ -274,6 +368,10 @@ func (p *Process) Affinity() (uint64, error) {
 
 // Close libera o handle. O processo continua rodando.
 func (p *Process) Close() {
+	if p.th != 0 {
+		_ = windows.CloseHandle(p.th)
+		p.th = 0
+	}
 	if p.h != 0 {
 		_ = windows.CloseHandle(p.h)
 		p.h = 0

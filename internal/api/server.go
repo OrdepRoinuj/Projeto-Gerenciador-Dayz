@@ -23,6 +23,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
@@ -72,6 +73,16 @@ type Server struct {
 	ctx            context.Context
 	events         hub // WebSocket /api/events
 	consoleClients atomic.Int32
+
+	opMu         sync.Mutex
+	inFlight     map[string]bool
+	jobExitCodes map[string]int
+	opWG         sync.WaitGroup
+}
+
+// tryLocker e satisfeito por *supervisor.Supervisor para checagem nao bloqueante na borda (C2).
+type tryLocker interface {
+	TryLock(id string) (func(), bool)
 }
 
 // Handler e a API do pipe local: toda chamada e do Owner local (spec §3.4).
@@ -162,6 +173,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, h http.Handler, cer
 		if err := <-errc; err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.Log.Warn("API encerrou com erro", "err", err)
 		}
+		s.opWG.Wait()
 		return nil
 	case err := <-errc:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -266,10 +278,18 @@ func (s *Server) record(r *http.Request, id, action string, opErr error, meta ma
 
 // recordResult grava a auditoria com o principal da requisicao (usuario, API key ou CLI local).
 func (s *Server) recordResult(r *http.Request, id, action, res string, meta map[string]any) {
+	p := principalOf(r)
+	actorIP := p.IP
+	if actorIP == "" && p.Kind != auth.KindLocal {
+		actorIP = s.clientIP(r)
+	}
+	s.recordPrincipalResult(p, actorIP, id, action, res, meta)
+}
+
+func (s *Server) recordPrincipalResult(p auth.Principal, actorIP, id, action, res string, meta map[string]any) {
 	if s.Audit == nil {
 		return
 	}
-	p := principalOf(r)
 	actorType := audit.ActorLocalCLI
 	switch p.Kind {
 	case auth.KindUser:
@@ -281,10 +301,6 @@ func (s *Server) recordResult(r *http.Request, id, action, res string, meta map[
 	if name == "" {
 		name = "desconhecido"
 	}
-	actorIP := p.IP
-	if actorIP == "" && p.Kind != auth.KindLocal {
-		actorIP = s.clientIP(r)
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.opCtx()), 5*time.Second)
 	defer cancel()
 	if err := s.Audit.Record(ctx, audit.Entry{ActorType: actorType, ActorID: name, ActorIP: actorIP,
@@ -293,11 +309,156 @@ func (s *Server) recordResult(r *http.Request, id, action, res string, meta map[
 	}
 }
 
+func (s *Server) setJobExitCode(jobID string, code int) {
+	if jobID == "" || code == 0 {
+		return
+	}
+	s.opMu.Lock()
+	if s.jobExitCodes == nil {
+		s.jobExitCodes = map[string]int{}
+	}
+	if len(s.jobExitCodes) > 256 {
+		clear(s.jobExitCodes)
+	}
+	s.jobExitCodes[jobID] = code
+	s.opMu.Unlock()
+}
+
+func (s *Server) jobExitCode(jobID string) int {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.jobExitCodes[jobID]
+}
+
+// WaitAsyncOps aguarda operacoes assincronas de ciclo de vida em andamento (usado em testes).
+func (s *Server) WaitAsyncOps() { s.opWG.Wait() }
+
+func (s *Server) tryBeginInstanceOp(id string) (func(), bool) {
+	s.opMu.Lock()
+	if s.inFlight == nil {
+		s.inFlight = map[string]bool{}
+	}
+	if s.inFlight[id] {
+		s.opMu.Unlock()
+		return nil, false
+	}
+	if tl, ok := s.Sup.(tryLocker); ok {
+		supUnlock, acquired := tl.TryLock(id)
+		if !acquired {
+			s.opMu.Unlock()
+			return nil, false
+		}
+		supUnlock()
+	}
+	s.inFlight[id] = true
+	s.opMu.Unlock()
+	return func() {
+		s.opMu.Lock()
+		delete(s.inFlight, id)
+		s.opMu.Unlock()
+	}, true
+}
+
+func (s *Server) beginInstanceJob(ctx context.Context, jobType, instanceID, requestedBy string, payload any) (string, func(error), error) {
+	if s.Jobs != nil {
+		return s.Jobs.BeginInstanceJob(ctx, jobType, instanceID, requestedBy, payload)
+	}
+	if s.Store == nil {
+		return jobs.NewID(), func(error) {}, nil
+	}
+	b, _ := json.Marshal(payload)
+	if payload == nil {
+		b = []byte("{}")
+	}
+	id := jobs.NewID()
+	now := time.Now().UnixMilli()
+	if _, err := s.Store.W.InsertJob(ctx, dbq.InsertJobParams{
+		ID: id, Queue: jobs.QueueInstance, InstanceID: &instanceID, JobType: jobType,
+		PayloadJson: string(b), RequestedBy: requestedBy, CreatedAt: now,
+	}); err != nil {
+		return "", nil, fmt.Errorf("jobs: registrando %s: %w", jobType, err)
+	}
+	_, _ = s.Store.W.StartJob(ctx, dbq.StartJobParams{StartedAt: &now, ID: id})
+	var once sync.Once
+	finish := func(runErr error) {
+		once.Do(func() {
+			status, msg := jobs.StatusCompleted, (*string)(nil)
+			if runErr != nil {
+				status = jobs.StatusFailed
+				m := runErr.Error()
+				msg = &m
+			}
+			fin := time.Now().UnixMilli()
+			_ = s.Store.W.FinishJob(context.WithoutCancel(ctx), dbq.FinishJobParams{
+				Status: status, ErrorMessage: msg, FinishedAt: &fin, ID: id,
+			})
+		})
+	}
+	return id, finish, nil
+}
+
+// launchInstanceOp valida existencia/concorrencia (TryLock -> 409 operation_in_progress), registra o
+// job na fila 'instance' e dispara a operacao em segundo plano, respondendo 202 Accepted + job_id (C2).
+func (s *Server) launchInstanceOp(
+	w http.ResponseWriter,
+	r *http.Request,
+	id, jobType, auditAction string,
+	payload any,
+	auditMeta map[string]any,
+	run func(ctx context.Context) error,
+) {
+	if s.Store != nil {
+		if _, err := s.Store.R.GetInstance(r.Context(), id); err != nil {
+			writeErr(w, fmt.Errorf("%w: %s", supervisor.ErrNotFound, id))
+			return
+		}
+	}
+	opUnlock, ok := s.tryBeginInstanceOp(id)
+	if !ok {
+		writeErr(w, cli.Codef(cli.ExitConflict, "operation_in_progress: ja existe uma operacao em andamento na instancia %s", id))
+		return
+	}
+	p := principalOf(r)
+	actorIP := p.IP
+	if actorIP == "" && p.Kind != auth.KindLocal {
+		actorIP = s.clientIP(r)
+	}
+	opCtx := s.opCtx()
+	jobID, finishJob, err := s.beginInstanceJob(opCtx, jobType, id, actorOf(r), payload)
+	if err != nil {
+		opUnlock()
+		writeErr(w, err)
+		return
+	}
+	metaCopy := make(map[string]any, len(auditMeta)+2)
+	for k, v := range auditMeta {
+		metaCopy[k] = v
+	}
+	metaCopy["job_id"] = jobID
+
+	s.opWG.Add(1)
+	go func() {
+		defer s.opWG.Done()
+		defer opUnlock()
+		runErr := run(opCtx)
+		if runErr != nil {
+			s.setJobExitCode(jobID, cli.Code(runErr))
+			metaCopy["error"] = runErr.Error()
+			s.recordPrincipalResult(p, actorIP, id, auditAction, audit.ResultFailure, metaCopy)
+		} else {
+			s.recordPrincipalResult(p, actorIP, id, auditAction, audit.ResultSuccess, metaCopy)
+		}
+		finishJob(runErr)
+	}()
+
+	writeJSON(w, http.StatusAccepted, JobRef{InstanceID: id, JobID: jobID})
+}
+
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	err := s.Sup.Start(s.opCtx(), id)
-	s.record(r, id, "instance.start", err, nil)
-	s.respondInstance(w, r, id, err)
+	s.launchInstanceOp(w, r, id, "start", "instance.start", nil, nil, func(ctx context.Context) error {
+		return s.Sup.Start(ctx, id)
+	})
 }
 
 func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
@@ -316,18 +477,22 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.ForceAfterSec < 0 {
-		writeErr(w, cli.Codef(cli.ExitUsage, "force_after_sec negativo"))
+	if err := req.Validate(); err != nil {
+		writeErr(w, err)
 		return
 	}
-	err := s.Sup.Stop(s.opCtx(), id, supervisor.StopOptions{Force: req.Force, WarnMins: req.WarnMins, Reason: req.Reason,
-		ForceAfter: time.Duration(req.ForceAfterSec) * time.Second})
 	action := "instance.stop"
 	if req.Force {
 		action = "instance.force_kill"
 	}
-	s.record(r, id, action, err, map[string]any{"force": req.Force, "force_after_sec": req.ForceAfterSec})
-	s.respondInstance(w, r, id, err)
+	meta := map[string]any{"force": req.Force, "force_after_sec": req.ForceAfterSec}
+	payload := map[string]any{"force": req.Force, "warn_mins": req.WarnMins, "reason": req.Reason, "force_after_sec": req.ForceAfterSec}
+	s.launchInstanceOp(w, r, id, "stop", action, payload, meta, func(ctx context.Context) error {
+		return s.Sup.Stop(ctx, id, supervisor.StopOptions{
+			Force: req.Force, WarnMins: req.WarnMins, Reason: req.Reason,
+			ForceAfter: time.Duration(req.ForceAfterSec) * time.Second,
+		})
+	})
 }
 
 func (s *Server) relink(w http.ResponseWriter, r *http.Request) {
@@ -485,25 +650,25 @@ func (s *Server) restart(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 && !decode(w, r, &req) {
 		return
 	}
+	if err := req.Validate(); err != nil {
+		writeErr(w, err)
+		return
+	}
 	var warn []int
 	if req.WarnMins != nil {
 		warn = *req.WarnMins
-	} else if inst, err := s.Store.R.GetInstance(r.Context(), id); err == nil {
-		_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
+	} else if s.Store != nil {
+		if inst, err := s.Store.R.GetInstance(r.Context(), id); err == nil {
+			_ = json.Unmarshal([]byte(inst.ShutdownWarnMinsJson), &warn)
+		}
 	}
 	reason := req.Reason
 	if reason == "" {
 		reason = "manutencao"
 	}
-	run := func(ctx context.Context) error {
+	payload := map[string]any{"reason": reason, "warn_mins": warn}
+	meta := map[string]any{"reason": reason}
+	s.launchInstanceOp(w, r, id, "restart", "instance.restart", payload, meta, func(ctx context.Context) error {
 		return s.Sup.Restart(ctx, id, supervisor.RestartOptions{WarnMins: warn, Reason: reason})
-	}
-	var err error
-	if s.Jobs != nil {
-		err = s.Jobs.Track(s.opCtx(), "restart", id, actorOf(r), map[string]any{"reason": reason, "warn_mins": warn}, run)
-	} else {
-		err = run(s.opCtx())
-	}
-	s.record(r, id, "instance.restart", err, map[string]any{"reason": reason})
-	s.respondInstance(w, r, id, err)
+	})
 }

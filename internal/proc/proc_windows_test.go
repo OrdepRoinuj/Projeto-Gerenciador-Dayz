@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"golang.org/x/sys/windows"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 )
@@ -115,4 +116,31 @@ func TestAffinity(t *testing.T) {
 func TestOpenUnknownPID(t *testing.T) {
 	_, err := proc.Open(proc.Identity{PID: 0})
 	require.ErrorIs(t, err, proc.ErrNotRunning)
+}
+
+func TestC9OpenAccessDeniedMapsToErrMismatch(t *testing.T) {
+	// Caso 1: tanto openAccess quanto PROCESS_QUERY_LIMITED_INFORMATION retornam ERROR_ACCESS_DENIED -> ErrMismatch.
+	restore := proc.SetOpenProcessForTest(func(_ uint32, _ bool, _ uint32) (windows.Handle, error) {
+		return 0, windows.ERROR_ACCESS_DENIED
+	})
+	_, err := proc.Open(proc.Identity{PID: 4, StartedAt: 1, Exe: `C:\ToxicLoopZ\instances\i1\server\DayZServer_x64.exe`})
+	restore()
+	require.ErrorIs(t, err, proc.ErrMismatch)
+
+	// Caso 2: openAccess retorna ERROR_ACCESS_DENIED, mas PROCESS_QUERY_LIMITED_INFORMATION abre o processo atual
+	// cuja identidade nao bate com o DayZServer gravado -> ErrMismatch.
+	selfPID := os.Getpid()
+	restore = proc.SetOpenProcessForTest(func(access uint32, inherit bool, pid uint32) (windows.Handle, error) {
+		if access != windows.PROCESS_QUERY_LIMITED_INFORMATION {
+			return 0, windows.ERROR_ACCESS_DENIED
+		}
+		return windows.OpenProcess(access, inherit, pid)
+	})
+	defer restore()
+	_, err = proc.Open(proc.Identity{
+		PID:       selfPID,
+		StartedAt: 1,
+		Exe:       `C:\ToxicLoopZ\instances\i1\server\DayZServer_x64.exe`,
+	})
+	require.ErrorIs(t, err, proc.ErrMismatch)
 }

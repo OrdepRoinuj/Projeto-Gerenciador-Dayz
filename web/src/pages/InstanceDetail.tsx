@@ -264,9 +264,9 @@ function Header({ inst, role, isOwner }: { inst: Instance; role: RoleName; isOwn
           </button>
         )}
       </div>
-      {relinkRes && (
+      {(act.notice || relinkRes) && (
         <p className="ok small full" role="status">
-          {formatRelinkResult(relinkRes)}
+          {act.notice ?? (relinkRes ? formatRelinkResult(relinkRes) : null)}
         </p>
       )}
       {(act.error || relinkErr) && (

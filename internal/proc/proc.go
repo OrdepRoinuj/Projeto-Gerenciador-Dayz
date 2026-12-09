@@ -36,6 +36,7 @@ type SpawnSpec struct {
 	Args        []string // argumentos sem o executavel (gamecfg.Command.Args), usados no Linux
 	Dir         string   // working directory
 	Affinity    uint64   // mascara de CPU; 0 = nao altera
+	Suspended   bool     // cria com CREATE_SUSPENDED no Windows; chame Process.Resume apos persistir o PID (C10)
 }
 
 // SpawnResult traz a identidade e se o processo saiu do Job Object do daemon.

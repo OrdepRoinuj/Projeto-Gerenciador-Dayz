@@ -27,7 +27,7 @@ type prepared struct {
 
 // prepare gera serverDZ.cfg, BEServer_x64.cfg e launch_params.txt a partir do banco (spec §4.5, §4.6)
 // e confere as pre-condicoes do boot. Erros vem com o diagnostico ja classificado.
-func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, *bootdiag.Diagnosis, error) {
+func (s *Supervisor) prepare(ctx context.Context, inst *dbq.Instance) (prepared, *bootdiag.Diagnosis, error) {
 	root := inst.RootPath
 	server := filepath.Join(root, "server")
 	diag := func(code, format string, a ...any) (prepared, *bootdiag.Diagnosis, error) {
@@ -41,6 +41,21 @@ func (s *Supervisor) prepare(ctx context.Context, inst dbq.Instance) (prepared, 
 	// §4.6 passo 1: so verificar; o proprio DayZ copia a DLL para o -BEpath (S-4).
 	if _, err := os.Stat(filepath.Join(server, "battleye", platform.BattlEyeLib)); err != nil {
 		return diag(bootdiag.BattlEyeInit, "server/battleye/%s ausente: rode app_update validate", platform.BattlEyeLib)
+	}
+	// C4: promove troca de missao agendada enquanto a instancia rodava antes de regerar serverDZ.cfg.
+	if inst.PendingMissionFolder != "" {
+		if _, err := os.Stat(filepath.Join(server, "mpmissions", inst.PendingMissionFolder)); err != nil {
+			return diag(bootdiag.Unknown, "missao pendente %s ausente em server/mpmissions", inst.PendingMissionFolder)
+		}
+		if err := s.st.W.PromotePendingMissionFolder(ctx, dbq.PromotePendingMissionFolderParams{
+			UpdatedAt: s.opt.Now().UnixMilli(),
+			ID:        inst.ID,
+		}); err != nil {
+			return prepared{}, nil, fmt.Errorf("supervisor: promovendo missao pendente de %s: %w", inst.ID, err)
+		}
+		s.log.Info("missao pendente promovida no boot", "instance", inst.ID, "from", inst.MissionFolder, "to", inst.PendingMissionFolder)
+		inst.MissionFolder = inst.PendingMissionFolder
+		inst.PendingMissionFolder = ""
 	}
 	if _, err := os.Stat(filepath.Join(server, "mpmissions", inst.MissionFolder)); err != nil {
 		return diag(bootdiag.Unknown, "missao da instancia %s ausente em server/mpmissions", inst.MissionFolder)

@@ -48,7 +48,7 @@ func (s *Supervisor) sampleMetrics(ctx context.Context, w *watcher, id string, p
 	mb := int64(priv >> 20)
 	s.setMetrics(id, pct, mb)
 
-	if w.stopping.Load() || w.memRestart.Load() || s.livenessPaused.Load() {
+	if w.stopping.Load() || w.memRestart.Load() || s.livenessPaused.Load() || s.draining.Load() {
 		return
 	}
 	inst, err := s.load(ctx, id)

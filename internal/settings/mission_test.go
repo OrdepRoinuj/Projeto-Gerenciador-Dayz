@@ -108,7 +108,7 @@ func setupMissionEnv(t *testing.T) *missionEnv {
 		ContentHistoryMax: 50,
 	}
 	life := &fakeLifecycle{st: st}
-	svc := &settings.Service{Cfg: cfg, Store: st, Box: box}
+	svc := &settings.Service{Cfg: cfg, Store: st, Box: box, Sup: life}
 	cs := &content.Service{Cfg: cfg, Store: st, Life: life}
 	bk := &backup.Service{Cfg: cfg, Store: st, Lock: life}
 	return &missionEnv{dir: dir, root: root, mp: mp, st: st, box: box, cfg: cfg, svc: svc, cs: cs, bk: bk, life: life}
@@ -502,7 +502,8 @@ func TestSetMissionAtomicWriteIsolationAndIdempotency(t *testing.T) {
 	}, "\r\n")
 	writeMissionFile(t, cfgPath, initialCfg)
 
-	// Marca instancia como running para confirmar que nao derruba processo e sinaliza PendingRestart.
+	// 1) Instancia RODANDO (C4): grava apenas pending_mission_folder + config_pending_restart=1 no banco,
+	// sem alterar mission_folder em uso nem tocar serverDZ.cfg (Editor, Validador e Backup continuam na missao ativa).
 	_, err := e.st.Write.Exec(`UPDATE instances SET status='running' WHERE id='i1'`)
 	require.NoError(t, err)
 
@@ -518,12 +519,22 @@ func TestSetMissionAtomicWriteIsolationAndIdempotency(t *testing.T) {
 	assert.EqualValues(t, 2, res.Rev)
 	assert.True(t, res.PendingRestart)
 
-	// Banco atualizado, revisao dedicada registrada e status 'running' preservado.
 	inst, err := e.st.R.GetInstance(ctx, "i1")
 	require.NoError(t, err)
-	assert.Equal(t, "dayzOffline.enoch", inst.MissionFolder)
+	assert.Equal(t, "ord.chernarusplus", inst.MissionFolder, "C4: mission_folder em uso permanece intacta enquanto rodando")
+	assert.Equal(t, "dayzOffline.enoch", inst.PendingMissionFolder, "C4: nova missao fica em pending_mission_folder")
 	assert.Equal(t, "running", inst.Status, "SetMission nunca para nem reinicia DayZServer_x64.exe")
 	assert.EqualValues(t, 1, inst.ConfigPendingRestart)
+
+	// serverDZ.cfg NAO e tocado enquanto a instancia roda (C4).
+	gotCfgRunning, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+	assert.Equal(t, initialCfg, string(gotCfgRunning), "C4: serverDZ.cfg nao deve ser alterado enquanto a instancia roda")
+
+	mv, err := e.svc.ListMissions(ctx, "i1")
+	require.NoError(t, err)
+	assert.Equal(t, "ord.chernarusplus", mv.Current)
+	assert.Equal(t, "dayzOffline.enoch", mv.PendingMission)
 
 	hist, err := e.svc.History(ctx, "i1")
 	require.NoError(t, err)
@@ -532,13 +543,49 @@ func TestSetMissionAtomicWriteIsolationAndIdempotency(t *testing.T) {
 	assert.Contains(t, *hist[0].Reason, "ord.chernarusplus -> dayzOffline.enoch")
 	var snap settings.Snapshot
 	require.NoError(t, json.Unmarshal([]byte(hist[0].SnapshotJson), &snap))
-	assert.Equal(t, "dayzOffline.enoch", snap.Instance.MissionFolder)
+	assert.Equal(t, "ord.chernarusplus", snap.Instance.MissionFolder)
+	assert.Equal(t, "dayzOffline.enoch", snap.Instance.PendingMissionFolder)
 
-	// Diff entre rev 1 e rev 2 mostra exatamente a troca de template.
+	// Diff entre rev 1 e rev 2 mostra exatamente a troca de template pendente.
 	diff, err := e.svc.Diff(ctx, "i1", 1, 2)
 	require.NoError(t, err)
 	assert.Contains(t, diff, `- 		template = "ord.chernarusplus";`)
 	assert.Contains(t, diff, `+ 		template = "dayzOffline.enoch";`)
+
+	// Chamar SetMission novamente com a mesma missao pendente e no-op explicito sem nova revisao.
+	sameRes, err := e.svc.SetMission(ctx, "i1", "dayzOffline.enoch", "owner")
+	require.NoError(t, err)
+	assert.False(t, sameRes.Changed)
+	assert.Equal(t, "dayzOffline.enoch", sameRes.Mission)
+	assert.EqualValues(t, 2, sameRes.Rev)
+	histAfter, err := e.svc.History(ctx, "i1")
+	require.NoError(t, err)
+	assert.Len(t, histAfter, 2, "no-op nao gera revisao duplicada")
+
+	// 2) Instancia PARADA (C4): envolve em Sup.WithStopped e grava serverDZ.cfg atomicamente fora do InTx.
+	_, err = e.st.Write.Exec(`UPDATE instances SET status='stopped', pending_mission_folder='' WHERE id='i1'`)
+	require.NoError(t, err)
+	withStoppedCalled := 0
+	e.life.withStopped = func(ctx context.Context, id string, fn func(dbq.Instance) error) error {
+		withStoppedCalled++
+		i, gerr := e.st.R.GetInstance(ctx, id)
+		if gerr != nil {
+			return gerr
+		}
+		return fn(i)
+	}
+	defer func() { e.life.withStopped = nil }()
+
+	resStopped, err := e.svc.SetMission(ctx, "i1", "dayzOffline.enoch", "owner")
+	require.NoError(t, err)
+	assert.True(t, resStopped.Changed)
+	assert.False(t, resStopped.PendingRestart)
+	assert.Equal(t, 1, withStoppedCalled, "C4: troca com instancia parada deve passar por Sup.WithStopped")
+
+	inst, err = e.st.R.GetInstance(ctx, "i1")
+	require.NoError(t, err)
+	assert.Equal(t, "dayzOffline.enoch", inst.MissionFolder)
+	assert.Empty(t, inst.PendingMissionFolder)
 
 	// serverDZ.cfg preservou todos os demais parametros e comentarios byte a byte; nenhum .tmp sobrou.
 	gotCfg, err := os.ReadFile(cfgPath)
@@ -558,21 +605,12 @@ func TestSetMissionAtomicWriteIsolationAndIdempotency(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "NEW-STORAGE-DATA", string(newStorage))
 
-	// Chamar SetMission novamente com a mesma missao e no-op explicito sem nova revisao.
-	sameRes, err := e.svc.SetMission(ctx, "i1", "dayzOffline.enoch", "owner")
-	require.NoError(t, err)
-	assert.False(t, sameRes.Changed)
-	assert.Equal(t, "dayzOffline.enoch", sameRes.Mission)
-	assert.EqualValues(t, 2, sameRes.Rev)
-	histAfter, err := e.svc.History(ctx, "i1")
-	require.NoError(t, err)
-	assert.Len(t, histAfter, 2, "no-op nao gera revisao duplicada")
-
-	// Quando serverDZ.cfg ainda nao existe no disco, SetMission cria atomicamente a partir do banco.
+	// Quando serverDZ.cfg ainda nao existe no disco (instancia parada), SetMission cria atomicamente a partir do banco.
 	require.NoError(t, os.Remove(cfgPath))
 	res3, err := e.svc.SetMission(ctx, "i1", "ord.chernarusplus", "owner")
 	require.NoError(t, err)
 	assert.True(t, res3.Changed)
+	assert.Equal(t, 2, withStoppedCalled)
 	createdCfg, err := os.ReadFile(cfgPath)
 	require.NoError(t, err)
 	assert.Contains(t, string(createdCfg), `hostname = "DIE #1";`)

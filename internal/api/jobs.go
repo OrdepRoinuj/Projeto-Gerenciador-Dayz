@@ -21,10 +21,11 @@ type Provisioning interface {
 	Delete(ctx context.Context, id string, purge bool) (provision.Deleted, error)
 }
 
-// JobControl cancela jobs da fila.
+// JobControl cancela e registra jobs da fila.
 type JobControl interface {
 	Cancel(ctx context.Context, id string) error
 	Track(ctx context.Context, jobType, instanceID, requestedBy string, payload any, fn func(ctx context.Context) error) error
+	BeginInstanceJob(ctx context.Context, jobType, instanceID, requestedBy string, payload any) (string, func(runErr error), error)
 }
 
 // Job e a representacao de um job da fila.
@@ -40,6 +41,7 @@ type Job struct {
 	WorkshopID  string  `json:"workshop_id,omitempty"`
 	Repair      bool    `json:"repair,omitempty"`
 	Error       *string `json:"error"`
+	ExitCode    int     `json:"exit_code,omitempty"`
 	RequestedBy string  `json:"requested_by"`
 	CreatedAt   int64   `json:"created_at"`
 	StartedAt   *int64  `json:"started_at"`
@@ -196,7 +198,13 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, cli.Codef(cli.ExitUsage, "job %s nao existe", r.PathValue("id")))
 		return
 	}
-	writeJSON(w, http.StatusOK, toJob(j))
+	out := toJob(j)
+	if out.Status == "failed" {
+		if code := s.jobExitCode(out.ID); code != 0 {
+			out.ExitCode = code
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {

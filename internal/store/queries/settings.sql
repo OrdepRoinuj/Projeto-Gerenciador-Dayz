@@ -7,7 +7,15 @@ UPDATE instances SET
 WHERE id = ?;
 
 -- name: UpdateInstanceMissionFolder :exec
-UPDATE instances SET mission_folder = ?, updated_at = ? WHERE id = ?;
+UPDATE instances SET mission_folder = ?, pending_mission_folder = '', updated_at = ? WHERE id = ?;
+
+-- name: SetPendingMissionFolder :exec
+UPDATE instances SET pending_mission_folder = ?, config_pending_restart = 1, updated_at = ? WHERE id = ?;
+
+-- name: PromotePendingMissionFolder :exec
+UPDATE instances
+SET mission_folder = pending_mission_folder, pending_mission_folder = '', updated_at = ?
+WHERE id = ? AND pending_mission_folder != '';
 
 -- name: UpdateServerSettings :exec
 UPDATE instance_server_cfg SET

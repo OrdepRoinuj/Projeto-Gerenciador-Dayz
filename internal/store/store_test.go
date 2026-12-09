@@ -61,7 +61,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 8)
+	require.Len(t, st, 9)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
@@ -73,6 +73,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	assert.Equal(t, "00006_daemon_settings.sql", st[5].Source)
 	assert.Equal(t, "00007_validator_pending_rules.sql", st[6].Source)
 	assert.Equal(t, "00008_wipes_status.sql", st[7].Source)
+	assert.Equal(t, "00009_pending_mission_folder.sql", st[8].Source)
 
 	insertInstance(t, s, "default_off", 9)
 	inst, err := s.R.GetInstance(ctx, "default_off")

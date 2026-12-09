@@ -92,7 +92,7 @@ func newRun(load loader) *cobra.Command {
 			defer func() { _ = d.st.Close() }()
 
 			if asService {
-				return service.Run(d.body, d.sup.ShutdownAll, cfg.ShutdownTimeout+30*time.Second)
+				return service.Run(d.body, d.sup.ShutdownAll, cfg.ShutdownTimeout+30*time.Second, d.drain)
 			}
 			return d.body(cmd.Context())
 		},
@@ -182,8 +182,8 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 	prov.Mods = mm
 	q.Register("download_mod", mm.Download)
 	q.RegisterBatch("download_mod", jobs.DefaultMaxBatch, mm.DownloadBatch)
-	upd := &updates.Service{Cfg: cfg, Store: st, Policies: policies, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Audit: aud, Log: log}
-	d := &daemon{cfg: cfg, log: log, st: st, policies: policies, sup: sup, q: q, steamStream: steamStream, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
+	upd := &updates.Service{Cfg: cfg, Store: st, Policies: policies, Sup: sup, Mods: mm, Prov: prov, Backups: bk, Queue: q, Runner: runner, Workshop: mm.Workshop, Audit: aud, OnEvent: onEvent, Log: log}
+	d := &daemon{cfg: cfg, log: log, st: st, policies: policies, sup: sup, q: q, steamStream: steamStream, prov: prov, mods: mm, upd: upd, bk: bk, set: &settings.Service{Cfg: cfg, Store: st, Box: box, Mods: mm, Sup: sup, Log: log}, aud: aud, pipe: pipe, al: al, cs: cs}
 	cs.EnableGameplay = func(ctx context.Context, id, by string) error {
 		_, err := d.set.Set(ctx, id, []string{"extra.enableCfgGameplayFile=1"}, "conteudo: cfggameplay.json publicado", by)
 		return err
@@ -197,6 +197,16 @@ func openDaemon(ctx context.Context, cfg *config.Config, console io.Writer, pipe
 		d.auth = authSvc
 	}
 	return d, closeLog, nil
+}
+
+// drain entra em modo de drenagem no PRESHUTDOWN antes de ShutdownAll (C1):
+// recusa trabalho novo e cancela esperas de ciclo de vida para liberar travas em < 1 s.
+func (d *daemon) drain() {
+	d.log.Info("PRESHUTDOWN: entrando em modo de drenagem")
+	d.sup.Drain()
+	d.q.Drain()
+	d.upd.Drain()
+	d.bk.Drain()
 }
 
 // body reconcilia, abre a API e roda ate ctx acabar. Nao para nenhuma instancia.

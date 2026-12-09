@@ -35,4 +35,30 @@ describe("applyEvent", () => {
     applyEvent(qc, { type: "instance", instance: "chernarus_1", status: "starting" });
     expect(qc.getQueryState(["instance", "chernarus_1"])?.isInvalidated).toBe(true);
   });
+
+  it("job da fila instance atualiza instancias sem poluir a fila steamcmd", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["jobs", "steamcmd"], [job("J1", "running", 10)]);
+    qc.setQueryData(["instances"], []);
+    qc.setQueryData(["instance", "chernarus_1"], {});
+    applyEvent(qc, {
+      type: "job",
+      job: {
+        id: "INST-J1",
+        queue: "instance",
+        instance_id: "chernarus_1",
+        type: "restart",
+        status: "running",
+        progress_pct: null,
+        error: null,
+        requested_by: "dono",
+        created_at: 2,
+        started_at: 2,
+        finished_at: null,
+      },
+    });
+    expect(qc.getQueryData<Job[]>(["jobs", "steamcmd"])?.map((j) => j.id)).toEqual(["J1"]);
+    expect(qc.getQueryState(["instances"])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(["instance", "chernarus_1"])?.isInvalidated).toBe(true);
+  });
 });

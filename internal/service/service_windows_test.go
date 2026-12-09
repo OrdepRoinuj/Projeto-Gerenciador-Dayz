@@ -130,6 +130,23 @@ func TestBodyFailureReportsError(t *testing.T) {
 	assert.True(t, r.errExit, "erro fatal deixa o SCM aplicar a recuperacao")
 }
 
+func TestPreShutdownCallsDrainBeforeShutdownAll(t *testing.T) {
+	var order []string
+	h := &service.Handler{
+		Body:  func(ctx context.Context) error { <-ctx.Done(); order = append(order, "body"); return nil },
+		Drain: func() { order = append(order, "drain") },
+		PreShutdown: func(context.Context) {
+			order = append(order, "shutdown_all")
+		},
+		Timeout: time.Minute, Tick: 20 * time.Millisecond,
+	}
+	r := start(t, h)
+	r.req <- svc.ChangeRequest{Cmd: svc.PreShutdown}
+	<-r.done
+	drain(r)
+	require.Equal(t, []string{"drain", "shutdown_all", "body"}, order, "C1: Drain deve rodar antes de ShutdownAll")
+}
+
 func TestQueryWithoutElevation(t *testing.T) {
 	st, err := service.Query()
 	require.NoError(t, err)

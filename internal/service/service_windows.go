@@ -32,14 +32,19 @@ type Body func(ctx context.Context) error
 // PreShutdown desliga as instancias graciosamente; chamado quando o Windows vai desligar.
 type PreShutdown func(ctx context.Context)
 
-// Run entrega o processo ao SCM.
-func Run(body Body, pre PreShutdown, preshutdownTimeout time.Duration) error {
-	return svc.Run(Name, &Handler{Body: body, PreShutdown: pre, Timeout: preshutdownTimeout})
+// Run entrega o processo ao SCM. drain (opcional) e chamado no PRESHUTDOWN antes de pre.
+func Run(body Body, pre PreShutdown, preshutdownTimeout time.Duration, drain ...func()) error {
+	var drainFn func()
+	if len(drain) > 0 {
+		drainFn = drain[0]
+	}
+	return svc.Run(Name, &Handler{Body: body, Drain: drainFn, PreShutdown: pre, Timeout: preshutdownTimeout})
 }
 
 // Handler implementa svc.Handler. Exportado para os testes chamarem Execute com canais falsos.
 type Handler struct {
 	Body        Body
+	Drain       func() // opcional: entra em drenagem antes de PreShutdown (C1)
 	PreShutdown PreShutdown
 	Timeout     time.Duration // ORD_SHUTDOWN_TIMEOUT_SEC + 30 s
 	Tick        time.Duration // intervalo do StopPending; padrao 3 s (spec: <= 5 s)
@@ -100,6 +105,9 @@ func (h *Handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 				return finish()
 			case svc.PreShutdown:
 				stopPending(1, h.Timeout)
+				if h.Drain != nil {
+					h.Drain()
+				}
 				pctx, pcancel := context.WithTimeout(context.Background(), h.Timeout)
 				pdone := make(chan struct{})
 				go func() { h.PreShutdown(pctx); close(pdone) }()

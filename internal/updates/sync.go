@@ -150,6 +150,9 @@ type SyncResult struct {
 // em Skipped com o motivo. Sem --immediate o restart usa os avisos da instancia; com ele, so
 // #lock e #shutdown. Instancia parada: as versoes entram no proximo boot.
 func (s *Service) Sync(ctx context.Context, id string, immediate bool, by string) (SyncResult, error) {
+	if s.draining.Load() {
+		return SyncResult{}, cli.Codef(cli.ExitConflict, "updates: daemon em modo de drenagem (PRESHUTDOWN)")
+	}
 	s.init()
 	inst, err := s.Store.R.GetInstance(ctx, id)
 	if err != nil {
@@ -239,6 +242,8 @@ func (s *Service) baseCtx(ctx context.Context) context.Context {
 
 // waitJobs espera os jobs terminarem e devolve os que nao concluiram.
 func (s *Service) waitJobs(ctx context.Context, ids []string) []string {
+	dctx, stopDrain := s.withDrain(ctx)
+	defer stopDrain()
 	var failed []string
 	t := time.NewTicker(500 * time.Millisecond)
 	defer t.Stop()
@@ -246,7 +251,7 @@ func (s *Service) waitJobs(ctx context.Context, ids []string) []string {
 	for len(pending) > 0 {
 		next := pending[:0]
 		for _, id := range pending {
-			j, err := s.Store.R.GetJob(ctx, id)
+			j, err := s.Store.R.GetJob(dctx, id)
 			switch {
 			case err != nil && !errors.Is(err, context.Canceled):
 				failed = append(failed, id)
@@ -263,7 +268,7 @@ func (s *Service) waitJobs(ctx context.Context, ids []string) []string {
 			break
 		}
 		select {
-		case <-ctx.Done():
+		case <-dctx.Done():
 			return append(failed, pending...)
 		case <-t.C:
 		}

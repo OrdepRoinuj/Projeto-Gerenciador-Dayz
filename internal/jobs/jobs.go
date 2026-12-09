@@ -62,18 +62,22 @@ type Queue struct {
 	log *slog.Logger
 	now func() time.Time
 
-	mu       sync.Mutex
-	handlers map[string]Handler
-	batches  map[string]batchConfig
-	wake     chan struct{}
-	idle     time.Duration
-	paused   atomic.Bool
+	mu          sync.Mutex
+	handlers    map[string]Handler
+	batches     map[string]batchConfig
+	active      map[string]context.CancelFunc
+	activeDone  map[string]chan struct{}
+	forceCancel map[string]bool
+	wake        chan struct{}
+	idle        time.Duration
+	paused      atomic.Bool
+	draining    atomic.Bool
 }
 
 // SetPaused pausa ou retoma o inicio de novos jobs na fila sem cancelar um job ja em execucao.
 func (q *Queue) SetPaused(p bool) {
 	q.paused.Store(p)
-	if !p {
+	if !p && !q.draining.Load() {
 		select {
 		case q.wake <- struct{}{}:
 		default:
@@ -84,13 +88,24 @@ func (q *Queue) SetPaused(p bool) {
 // Paused informa se o inicio de novos jobs esta pausado.
 func (q *Queue) Paused() bool { return q.paused.Load() }
 
+// Drain entra em modo de drenagem (PRESHUTDOWN): impede novos jobs de iniciar ou serem enfileirados (C1).
+func (q *Queue) Drain() {
+	q.draining.Store(true)
+	q.paused.Store(true)
+}
+
+// Draining informa se a fila entrou em drenagem.
+func (q *Queue) Draining() bool { return q.draining.Load() }
+
 // New cria a fila. Registre os handlers antes de Run.
 func New(st *store.Store, log *slog.Logger) *Queue {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Queue{st: st, log: log.With("component", "jobs"), now: time.Now,
-		handlers: map[string]Handler{}, batches: map[string]batchConfig{}, wake: make(chan struct{}, 1), idle: 5 * time.Second}
+		handlers: map[string]Handler{}, batches: map[string]batchConfig{},
+		active: map[string]context.CancelFunc{}, activeDone: map[string]chan struct{}{}, forceCancel: map[string]bool{},
+		wake: make(chan struct{}, 1), idle: 5 * time.Second}
 }
 
 // Register associa um tipo de job (deploy, update_server, download_mod) a um handler.
@@ -129,6 +144,9 @@ func NewID() string { return ulid.MustNew(ulid.Now(), rand.Reader).String() }
 
 // Add grava o job e devolve o ID.
 func (q *Queue) Add(ctx context.Context, e Enqueue) (string, error) {
+	if q.draining.Load() {
+		return "", cli.Codef(cli.ExitConflict, "jobs: daemon em modo de drenagem (PRESHUTDOWN)")
+	}
 	payload := []byte("{}")
 	if e.Payload != nil {
 		b, err := json.Marshal(e.Payload)
@@ -183,11 +201,40 @@ func (q *Queue) Cancel(ctx context.Context, id string) error {
 	return nil
 }
 
+// ForceCancel cancela um job tanto 'queued' quanto 'running' (usado no timeout de apply_update, C10).
+func (q *Queue) ForceCancel(ctx context.Context, id string) error {
+	n, err := q.st.W.CancelQueuedJob(context.WithoutCancel(ctx), dbq.CancelQueuedJobParams{FinishedAt: ptr(q.now().UnixMilli()), ID: id})
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	q.mu.Lock()
+	cancelFn := q.active[id]
+	doneCh := q.activeDone[id]
+	if cancelFn != nil {
+		q.forceCancel[id] = true
+	}
+	q.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}
+	return nil
+}
+
 // Run executa jobs ate ctx acabar. Ao sair, um job em curso recebe o cancelamento do contexto;
 // os que ficarem em 'running' sao marcados 'failed' (daemon_restart) na proxima reconciliacao.
 func (q *Queue) Run(ctx context.Context) {
 	for {
-		if !q.paused.Load() {
+		if !q.paused.Load() && !q.draining.Load() {
 			j, err := q.st.R.NextQueuedJob(ctx, QueueSteamCMD)
 			switch {
 			case err == nil:
@@ -335,22 +382,45 @@ func (q *Queue) runOne(ctx context.Context, j dbq.Job) {
 	if fresh, gerr := q.st.R.GetJob(ctx, j.ID); gerr == nil {
 		j = fresh
 	}
+	jctx, jcancel := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
 	q.mu.Lock()
 	h := q.handlers[j.JobType]
+	q.active[j.ID] = jcancel
+	q.activeDone[j.ID] = doneCh
 	q.mu.Unlock()
+	defer func() {
+		jcancel()
+		q.mu.Lock()
+		delete(q.active, j.ID)
+		delete(q.activeDone, j.ID)
+		delete(q.forceCancel, j.ID)
+		q.mu.Unlock()
+		close(doneCh)
+	}()
 	log := q.log.With("job", j.ID, "type", j.JobType)
 	if j.InstanceID != nil {
 		log = log.With("instance", *j.InstanceID)
 	}
 	log.Info("job iniciado")
 
-	progress := q.makeProgress(ctx, j.ID)
+	progress := q.makeProgress(jctx, j.ID)
 
 	var runErr error
 	if h == nil {
 		runErr = fmt.Errorf("nenhum handler para o tipo %s", j.JobType)
 	} else {
-		runErr = safeRun(ctx, h, j, progress)
+		runErr = safeRun(jctx, h, j, progress)
+	}
+	q.mu.Lock()
+	forced := q.forceCancel[j.ID]
+	q.mu.Unlock()
+	if forced {
+		msg := "cancelado por timeout"
+		_ = q.st.W.FinishJob(context.WithoutCancel(ctx), dbq.FinishJobParams{
+			Status: StatusCancelled, ErrorMessage: &msg, FinishedAt: ptr(q.now().UnixMilli()), ID: j.ID,
+		})
+		return
 	}
 	q.finishJob(ctx, j, runErr)
 }
@@ -424,28 +494,47 @@ func Terminal(status string) bool {
 // para historico e para a reconciliacao marcar como daemon_restart o que ficou pela metade.
 const QueueInstance = "instance"
 
-// Track registra fn como um job da fila de instancia (running -> completed/failed).
-func (q *Queue) Track(ctx context.Context, jobType, instanceID, requestedBy string, payload any, fn func(ctx context.Context) error) error {
+// BeginInstanceJob cria e inicia um job na fila 'instance' (C2) e devolve o ID e a funcao de finalizacao.
+func (q *Queue) BeginInstanceJob(ctx context.Context, jobType, instanceID, requestedBy string, payload any) (string, func(runErr error), error) {
+	if q.draining.Load() {
+		return "", nil, cli.Codef(cli.ExitConflict, "jobs: daemon em modo de drenagem (PRESHUTDOWN)")
+	}
 	b, _ := json.Marshal(payload)
 	if payload == nil {
 		b = []byte("{}")
 	}
 	id := NewID()
+	now := q.now().UnixMilli()
 	if _, err := q.st.W.InsertJob(ctx, dbq.InsertJobParams{ID: id, Queue: QueueInstance, InstanceID: &instanceID, JobType: jobType,
-		PayloadJson: string(b), RequestedBy: requestedBy, CreatedAt: q.now().UnixMilli()}); err != nil {
-		return fmt.Errorf("jobs: registrando %s: %w", jobType, err)
+		PayloadJson: string(b), RequestedBy: requestedBy, CreatedAt: now}); err != nil {
+		return "", nil, fmt.Errorf("jobs: registrando %s: %w", jobType, err)
 	}
-	_, _ = q.st.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(q.now().UnixMilli()), ID: id})
+	_, _ = q.st.W.StartJob(ctx, dbq.StartJobParams{StartedAt: ptr(now), ID: id})
+	var once sync.Once
+	finish := func(runErr error) {
+		once.Do(func() {
+			status, msg := StatusCompleted, (*string)(nil)
+			if runErr != nil {
+				status = StatusFailed
+				m := runErr.Error()
+				msg = &m
+			}
+			if ctx.Err() != nil && runErr != nil {
+				return // daemon parando: a reconciliacao marca daemon_restart
+			}
+			_ = q.st.W.FinishJob(context.WithoutCancel(ctx), dbq.FinishJobParams{Status: status, ErrorMessage: msg, FinishedAt: ptr(q.now().UnixMilli()), ID: id})
+		})
+	}
+	return id, finish, nil
+}
+
+// Track registra fn como um job da fila de instancia (running -> completed/failed).
+func (q *Queue) Track(ctx context.Context, jobType, instanceID, requestedBy string, payload any, fn func(ctx context.Context) error) error {
+	_, finish, err := q.BeginInstanceJob(ctx, jobType, instanceID, requestedBy, payload)
+	if err != nil {
+		return err
+	}
 	runErr := fn(ctx)
-	status, msg := StatusCompleted, (*string)(nil)
-	if runErr != nil {
-		status = StatusFailed
-		m := runErr.Error()
-		msg = &m
-	}
-	if ctx.Err() != nil && runErr != nil {
-		return runErr // daemon parando: a reconciliacao marca daemon_restart
-	}
-	_ = q.st.W.FinishJob(context.WithoutCancel(ctx), dbq.FinishJobParams{Status: status, ErrorMessage: msg, FinishedAt: ptr(q.now().UnixMilli()), ID: id})
+	finish(runErr)
 	return runErr
 }

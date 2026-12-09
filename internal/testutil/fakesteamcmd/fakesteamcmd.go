@@ -72,6 +72,9 @@ func Main() {
 		fmt.Print("Steam Guard code:")
 		time.Sleep(time.Minute)
 		os.Exit(5)
+	case "hang":
+		time.Sleep(time.Minute)
+		os.Exit(0)
 	case "nosub":
 		fmt.Printf("ERROR! Failed to install app '%s' (No subscription)\n", appID)
 		os.Exit(8)
@@ -180,6 +183,9 @@ func fakeWorkshopBatch(cache string, ids []string) {
 		fmt.Print("Steam Guard code:")
 		time.Sleep(time.Minute)
 		os.Exit(5)
+	case "hang":
+		time.Sleep(time.Minute)
+		os.Exit(0)
 	case "nosub":
 		fmt.Println("ERROR! Failed to install app '221100' (No subscription)")
 		os.Exit(8)
