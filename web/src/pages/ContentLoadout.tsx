@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError } from "../api";
+import { api, ApiError, saveContentFile } from "../api";
 import { useAuth } from "../auth";
 import { atLeast, roleFor } from "../roles";
 import { parseJson, useJsonFile } from "../json";
@@ -9,7 +9,18 @@ import { initEquips, loadoutTemplate, presetFiles, registerOp, summarize, unregi
 import { FileHead } from "../components/FileHead";
 import { RawJson } from "./ContentGameplay";
 
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : e ? "falha de rede" : null);
+const errText = (e: unknown) => {
+  if (!e) return null;
+  if (e instanceof ApiError) {
+    if (e.status === 401 || e.status === 403) return `Acesso restrito (${e.status}): ${e.message}`;
+    if (e.status === 409 || e.status === 412) return `Conflito / revisão desatualizada (${e.status}): ${e.message}`;
+    if (e.status === 413) return `Arquivo acima do limite permitido (413): ${e.message}`;
+    if (e.status === 429) return `Limite de uploads simultâneos atingido (429): ${e.message}`;
+    if (e.status === 0 || e.status >= 500) return `Serviço indisponível (${e.status || "rede"}): ${e.message}`;
+    return e.message;
+  }
+  return "Serviço indisponível ou falha de rede.";
+};
 
 export function ContentLoadout() {
   const { slug = "" } = useParams();
@@ -79,10 +90,7 @@ function NewLoadout({ slug, gameplay, onCreated }: { slug: string; gameplay: Ret
   const exists = presetFiles(parseJson(gameplay.view?.content)).includes(path);
   const create = useMutation({
     mutationFn: async () => {
-      const r1 = await api<{ draft_rev: number }>(`/v1/instances/${slug}/content/file?path=${encodeURIComponent(path)}`, {
-        method: "PUT",
-        body: { content: loadoutTemplate(name.trim()), draft_rev: gameplay.view?.draft_rev ?? 0 },
-      });
+      const r1 = await saveContentFile(slug, path, loadoutTemplate(name.trim()), gameplay.view?.draft_rev ?? 0);
       const op = registerOp(parseJson(gameplay.view?.content), path);
       if (op) await api(`/v1/instances/${slug}/content/json`, { method: "POST", body: { path: "cfggameplay.json", draft_rev: r1.draft_rev, ops: [op] } });
     },

@@ -22,6 +22,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/auth"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/depot"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/steamcmd"
@@ -58,20 +59,22 @@ type Server struct {
 	Log      *slog.Logger
 	Version  string
 
-	CORSOrigins              []string               // ORD_CORS_ORIGINS (so desenvolvimento)
-	TrustedProxy             string                 // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
-	Web                      fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
-	Content                  ContentControl         // [F3] editor de conteudo; opcional nos testes
-	ContentMaxMB             int                    // ORD_CONTENT_MAX_FILE_MB
-	Service                  ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
-	Policies                 PolicyControl          // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
-	SteamStream              *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
-	MaxWSPerPrincipal        int                    // 0 = DefaultMaxWSPerPrincipal (8)
-	MaxWSPerInstance         int                    // 0 = DefaultMaxWSPerInstance (16)
-	MaxLogFollowPerPrincipal int                    // 0 = DefaultMaxLogFollowPerPrincipal (4)
-	MaxLogFollowPerInstance  int                    // 0 = DefaultMaxLogFollowPerInstance (8)
-	ReadHeaderTimeout        time.Duration          // 0 = DefaultReadHeaderTimeout (10s)
-	ReadTimeout              time.Duration          // 0 = DefaultReadTimeout (30s)
+	CORSOrigins              []string                          // ORD_CORS_ORIGINS (so desenvolvimento)
+	TrustedProxy             string                            // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
+	Web                      fs.FS                             // build do ord-web (web.Dist()); nil = sem interface web
+	Content                  ContentControl                    // [F3] editor de conteudo; opcional nos testes
+	ContentMaxMB             int                               // ORD_CONTENT_MAX_FILE_MB
+	Service                  ServiceControl                    // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
+	Policies                 PolicyControl                     // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
+	SteamStream              *steamcmd.StreamBroker            // opcional: streaming sanitizado do SteamCMD
+	MaxWSPerPrincipal        int                               // 0 = DefaultMaxWSPerPrincipal (8)
+	MaxWSPerInstance         int                               // 0 = DefaultMaxWSPerInstance (16)
+	MaxLogFollowPerPrincipal int                               // 0 = DefaultMaxLogFollowPerPrincipal (4)
+	MaxLogFollowPerInstance  int                               // 0 = DefaultMaxLogFollowPerInstance (8)
+	MaxConcurrentUploads     int                               // 0 = DefaultMaxConcurrentUploads (4)
+	DiskFree                 func(path string) (uint64, error) // opcional nos testes; padrao: OS
+	ReadHeaderTimeout        time.Duration                     // 0 = DefaultReadHeaderTimeout (10s)
+	ReadTimeout              time.Duration                     // 0 = DefaultReadTimeout (30s)
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -81,6 +84,8 @@ type Server struct {
 	consoleClients atomic.Int32
 	wsLim          streamLimiter
 	followLim      streamLimiter
+	uploadSemOnce  sync.Once
+	uploadSem      chan struct{}
 
 	opMu         sync.Mutex
 	inFlight     map[string]bool
@@ -643,7 +648,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, err error) {
 	code := cli.Code(err)
 	status := http.StatusInternalServerError
+	var maxBytesErr *http.MaxBytesError
 	switch {
+	case errors.As(err, &maxBytesErr) || errors.Is(err, content.ErrPayloadTooLarge):
+		code, status = cli.ExitUsage, http.StatusRequestEntityTooLarge
+	case errors.Is(err, errUploadBusy):
+		code, status = cli.ExitConflict, http.StatusTooManyRequests
 	case errors.Is(err, supervisor.ErrNotFound):
 		code, status = cli.ExitUsage, http.StatusNotFound
 	case errors.Is(err, auth.ErrAuthBusy) || errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrMFALocked):

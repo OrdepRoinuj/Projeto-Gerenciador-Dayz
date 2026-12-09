@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"sort"
@@ -15,6 +17,43 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/content"
 )
+
+// DefaultMaxConcurrentUploads limita uploads simultaneos de conteudo bruto e imagens de mapa (M4).
+const DefaultMaxConcurrentUploads = 4
+
+var errUploadBusy = errors.New("limite de uploads simultaneos atingido; tente novamente em instantes")
+
+func (s *Server) acquireUploadSlot() (func(), bool) {
+	s.uploadSemOnce.Do(func() {
+		n := s.MaxConcurrentUploads
+		if n <= 0 {
+			n = DefaultMaxConcurrentUploads
+		}
+		s.uploadSem = make(chan struct{}, n)
+	})
+	select {
+	case s.uploadSem <- struct{}{}:
+		return func() { <-s.uploadSem }, true
+	default:
+		return nil, false
+	}
+}
+
+func parseIfMatchDraftRev(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, cli.Codef(cli.ExitPrecondition, "cabecalho If-Match obrigatorio com o draft_rev atual")
+	}
+	if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+		s = strings.TrimSpace(s[2:])
+	}
+	s = strings.Trim(s, `"`)
+	rev, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || rev < 0 {
+		return 0, cli.Codef(cli.ExitUsage, "cabecalho If-Match invalido: informe um draft_rev numerico")
+	}
+	return rev, nil
+}
 
 // ContentControl e o Editor de Conteudo [F3] visto pela API.
 type ContentControl interface {
@@ -304,8 +343,14 @@ func (s *Server) mapImagePut(w http.ResponseWriter, r *http.Request) {
 	if !s.contentOrErr(w) {
 		return
 	}
+	release, ok := s.acquireUploadSlot()
+	if !ok {
+		writeErr(w, errUploadBusy)
+		return
+	}
+	defer release()
 	m := r.PathValue("map")
-	err := s.Content.SaveMapImage(s.opCtx(), m, http.MaxBytesReader(w, r.Body, content.MapImageMaxMB<<20+1), actorOf(r))
+	err := s.Content.SaveMapImage(s.opCtx(), m, http.MaxBytesReader(w, r.Body, content.MapImageMaxMB<<20), actorOf(r))
 	s.record(r, "", "map.image", err, map[string]any{"map": m})
 	if err != nil {
 		writeErr(w, err)
@@ -1049,32 +1094,102 @@ func (s *Server) contentSave(w http.ResponseWriter, r *http.Request) {
 	if !s.contentOrErr(w) {
 		return
 	}
+	release, ok := s.acquireUploadSlot()
+	if !ok {
+		writeErr(w, errUploadBusy)
+		return
+	}
+	defer release()
+
 	limit := int64(50) << 20
 	if s.ContentMaxMB > 0 {
 		limit = int64(s.ContentMaxMB) << 20
 	}
-	var req ContentSave
-	// JSON pode escapar cada byte: margem de 2x sobre o limite do arquivo
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2*limit+4096))
+	id, filePath := r.PathValue("id"), r.URL.Query().Get("path")
+
+	ctRaw := strings.TrimSpace(r.Header.Get("Content-Type"))
+	mediaType := ""
+	if ctRaw != "" {
+		mt, _, err := mime.ParseMediaType(ctRaw)
+		if err != nil {
+			writeErr(w, cli.Codef(cli.ExitUsage, "Content-Type invalido: %v", err))
+			return
+		}
+		mediaType = strings.ToLower(mt)
+	}
+
+	var (
+		data      []byte
+		expectRev int64
+		rawMode   bool
+	)
+
+	switch mediaType {
+	case "application/octet-stream":
+		rawMode = true
+		rev, err := parseIfMatchDraftRev(r.Header.Get("If-Match"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		expectRev = rev
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeErr(w, fmt.Errorf("%w: arquivo excede o limite de %d MB", content.ErrPayloadTooLarge, limit>>20))
+				return
+			}
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+		if !utf8.Valid(b) {
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: conteudo nao e UTF-8 valido"))
+			return
+		}
+		data = b
+	case "", "application/json":
+		var req ContentSave
+		// Compatibilidade controlada com clientes JSON: margem de 2x para escape JSON.
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2*limit+4096))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeErr(w, fmt.Errorf("%w: arquivo excede o limite de %d MB", content.ErrPayloadTooLarge, limit>>20))
+				return
+			}
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+		if !utf8.Valid(rawBody) {
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: conteudo nao e UTF-8 valido"))
+			return
+		}
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
+			return
+		}
+		data = []byte(req.Content)
+		expectRev = req.DraftRev
+	default:
+		writeJSON(w, http.StatusUnsupportedMediaType, Error{
+			Message:  fmt.Sprintf("Content-Type %q nao suportado (use application/octet-stream ou application/json)", mediaType),
+			ExitCode: cli.ExitUsage,
+		})
+		return
+	}
+
+	rev, err := s.Content.Save(s.opCtx(), id, filePath, data, expectRev, actorOf(r))
+	s.record(r, id, "content.draft_save", err, map[string]any{"path": filePath, "size": len(data), "raw": rawMode})
 	if err != nil {
-		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
-		return
-	}
-	if !utf8.Valid(rawBody) {
-		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: conteudo nao e UTF-8 valido"))
-		return
-	}
-	if err := json.Unmarshal(rawBody, &req); err != nil {
-		writeErr(w, cli.Codef(cli.ExitUsage, "corpo invalido: %v", err))
-		return
-	}
-	id, path := r.PathValue("id"), r.URL.Query().Get("path")
-	rev, err := s.Content.Save(s.opCtx(), id, path, []byte(req.Content), req.DraftRev, actorOf(r))
-	s.record(r, id, "content.draft_save", err, map[string]any{"path": path, "size": len(req.Content)})
-	if err != nil {
+		if rawMode && errors.Is(err, content.ErrStaleDraft) {
+			writeErr(w, cli.WithCode(cli.ExitPrecondition, err))
+			return
+		}
 		writeErr(w, err)
 		return
 	}
+	w.Header().Set("ETag", fmt.Sprintf(`"%d"`, rev))
 	writeJSON(w, http.StatusOK, DraftRev{DraftRev: rev})
 }
 

@@ -66,6 +66,7 @@ var policies = map[string]policy{
 	"POST /v1/mods/delete-batch":                    global(auth.RoleAdmin), // exclui mods em lote do deposito (com confirmacao para vinculados)
 	"POST /v1/instances/{id}/mods/check":            inst(auth.RoleModerator),
 	"POST /v1/instances/{id}/mods/sync":             inst(auth.RoleAdmin), // baixa e reinicia
+	"GET /v1/instances/{id}/updates/precheck":       inst(auth.RoleAdmin), // pre-checagem antes de apply_update/deploy
 	"GET /v1/updates/schedule":                      anyRole,              // leitura do agendamento na tela Fila SteamCMD
 	"PUT /v1/updates/schedule":                      global(auth.RoleAdmin),
 	"POST /v1/updates/check":                        global(auth.RoleAdmin),

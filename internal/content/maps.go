@@ -20,6 +20,9 @@ var mapNameRe = regexp.MustCompile(`^[a-z0-9_]{2,40}$`)
 // MapImageMaxMB e o limite da imagem de mapa enviada.
 const MapImageMaxMB = 32
 
+// ErrPayloadTooLarge indica que o upload excedeu o limite maximo permitido (HTTP 413).
+var ErrPayloadTooLarge = errors.New("content: arquivo excede o limite permitido")
+
 // WorldSize e o lado do mapa em metros, pelo nome normalizado do mapa (dayzOffline.<mapa> / ord.<mapa>).
 // Mapas fora da tabela nao tem a regra de coordenada ate o tamanho ser configurado manualmente.
 var WorldSize = map[string]float64{
@@ -167,39 +170,71 @@ func (s *Service) SetWorldSize(ctx context.Context, m string, size float64, by s
 	return s.Store.W.UpsertMapWorldSize(ctx, dbq.UpsertMapWorldSizeParams{Map: m, WorldSize: &size, UpdatedBy: by, UpdatedAt: s.now().UnixMilli()})
 }
 
-// SaveMapImage grava a imagem enviada (PNG, JPEG ou WebP, ate 32 MB) para o mapa.
+// SaveMapImage grava a imagem enviada (PNG, JPEG ou WebP, ate 32 MB) para o mapa em streaming,
+// validando os magic bytes no cabecalho inicial antes de copiar para temporario + Sync + rename atomico.
 func (s *Service) SaveMapImage(ctx context.Context, m string, r io.Reader, by string) error {
 	if err := checkMap(m); err != nil {
 		return err
 	}
-	data, err := io.ReadAll(io.LimitReader(r, MapImageMaxMB<<20+1))
-	if err != nil {
-		return err
-	}
-	if len(data) > MapImageMaxMB<<20 {
-		return cli.Codef(cli.ExitUsage, "imagem acima de %d MB", MapImageMaxMB)
-	}
 	if s.Cfg.DataDir == "" {
 		return errors.New("content: ORD_DATA_DIR vazio; sem onde guardar a imagem do mapa")
 	}
-	ext, _, ok := imageExt(data)
+	var head [12]byte
+	n, err := io.ReadFull(r, head[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	ext, _, ok := imageExt(head[:n])
 	if !ok {
 		return cli.Codef(cli.ExitUsage, "imagem precisa ser PNG, JPEG ou WebP")
 	}
-	if err := os.MkdirAll(s.mapsDir(), 0o750); err != nil {
+	mapsDir := s.mapsDir()
+	if err := os.MkdirAll(mapsDir, 0o750); err != nil {
 		return err
 	}
+	tmp, err := os.CreateTemp(mapsDir, m+".*.ord.tmp")
+	if err != nil {
+		return fmt.Errorf("content: criando temporario da imagem do mapa: %w", err)
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if tmp != nil {
+			_ = tmp.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(head[:n]); err != nil {
+		return fmt.Errorf("content: gravando cabecalho da imagem do mapa: %w", err)
+	}
+	const maxBytes = int64(MapImageMaxMB) << 20
+	remaining := maxBytes - int64(n)
+	copied, err := io.Copy(tmp, io.LimitReader(r, remaining+1))
+	if err != nil {
+		return err
+	}
+	if copied > remaining {
+		return cli.WithCode(cli.ExitUsage, fmt.Errorf("%w: imagem acima de %d MB", ErrPayloadTooLarge, MapImageMaxMB))
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("content: sincronizando imagem do mapa: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		tmp = nil
+		return fmt.Errorf("content: fechando temporario da imagem do mapa: %w", err)
+	}
+	tmp = nil
+	dst := filepath.Join(mapsDir, m+"."+ext)
+	if err := replaceFile(tmpPath, dst); err != nil {
+		return fmt.Errorf("content: gravando imagem do mapa: %w", err)
+	}
+	committed = true
 	for _, old := range []string{"png", "jpg", "webp"} {
 		if old != ext {
-			_ = os.Remove(filepath.Join(s.mapsDir(), m+"."+old))
+			_ = os.Remove(filepath.Join(mapsDir, m+"."+old))
 		}
-	}
-	dst := filepath.Join(s.mapsDir(), m+"."+ext)
-	if err := writeSync(dst+".ord.tmp", data); err != nil {
-		return err
-	}
-	if err := replaceFile(dst+".ord.tmp", dst); err != nil {
-		return fmt.Errorf("content: gravando imagem do mapa: %w", err)
 	}
 	return s.Store.W.UpsertMapImage(ctx, dbq.UpsertMapImageParams{Map: m, ImageExt: &ext, UpdatedBy: by, UpdatedAt: s.now().UnixMilli()})
 }

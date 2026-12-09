@@ -405,6 +405,27 @@ export async function apiUpload<T>(path: string, file: Blob): Promise<T> {
   return (await resp.json()) as T;
 }
 
+/** Grava um arquivo de conteudo do rascunho em corpo bruto (application/octet-stream) com controle de revisao via If-Match. */
+export async function saveContentFile(slug: string, path: string, content: string, draftRev: number): Promise<{ draft_rev: number }> {
+  const url = `/v1/instances/${encodeURIComponent(slug)}/content/file?path=${encodeURIComponent(path)}`;
+  const payload = new TextEncoder().encode(content);
+  const send = () =>
+    fetch(url, {
+      method: "PUT",
+      headers: {
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        "Content-Type": "application/octet-stream",
+        "If-Match": String(draftRev),
+      },
+      body: payload,
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  const resp = await sendWithAuth(send);
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { draft_rev: number };
+}
+
 export interface Settings {
   snapshot: {
     instance: Record<string, unknown>;
@@ -1331,6 +1352,41 @@ export interface ForceCheckResponse {
   schedule: UpdatesSchedule;
 }
 
+export interface UpdatePrecheckQueue {
+  paused: boolean;
+  busy: boolean;
+  active_job_type: string;
+  queued_count: number;
+}
+
+export interface UpdatePrecheckRCon {
+  ok: boolean;
+  detail: string;
+}
+
+export interface UpdatePrecheckDisk {
+  free_bytes: number;
+  sufficient: boolean;
+  warning: string;
+}
+
+export interface UpdatePrecheck {
+  steamcmd_queue: UpdatePrecheckQueue;
+  rcon: UpdatePrecheckRCon;
+  disk: UpdatePrecheckDisk;
+  ready: boolean;
+  warnings: string[];
+}
+
+export interface InstanceSyncResult {
+  downloads: Record<string, string>;
+  apply: string[];
+  skipped: Record<string, string>;
+  restart: boolean;
+  message: string;
+  immediate: boolean;
+}
+
 export interface SteamCmdStreamMsg {
   type: "hello" | "event" | "dropped" | "error";
   read_only?: boolean;
@@ -1398,6 +1454,17 @@ export function updateUpdatesSchedule(req: UpdateSchedulePayload): Promise<Updat
 
 export function triggerUpdatesCheck(scope: UpdateCheckScope = "all"): Promise<ForceCheckResponse> {
   return api<ForceCheckResponse>("/v1/updates/check", { method: "POST", body: { scope } });
+}
+
+export function getInstanceUpdatePrecheck(id: string): Promise<UpdatePrecheck> {
+  return api<UpdatePrecheck>(`/v1/instances/${encodeURIComponent(id)}/updates/precheck`);
+}
+
+export function syncInstanceMods(id: string, immediate = false): Promise<InstanceSyncResult> {
+  return api<InstanceSyncResult>(`/v1/instances/${encodeURIComponent(id)}/mods/sync`, {
+    method: "POST",
+    body: { immediate },
+  });
 }
 
 export function steamcmdConsoleWsUrl(): string {
