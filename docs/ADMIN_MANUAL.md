@@ -1,6 +1,6 @@
 # Manual do Administrador — ToxicLoopZ
 
-Guia operacional completo para administradores e operadores do **ToxicLoopZ** (Divisão ADM do DIE) em servidores Windows dedicados de DayZ.
+Guia operacional completo para administradores e operadores do **ToxicLoopZ** (ORD Modding) em servidores Windows dedicados de DayZ.
 
 > **Console elevado:** Comandos marcados com 🛡 exigem um **PowerShell executado como Administrador**. O pipe local do daemon (`\\.\pipe\ord`) e o diretório de dados (`C:\ToxicLoopZ`) são restritos por ACL a `Administrators`, `SYSTEM` e à conta virtual `NT SERVICE\ToxicLoopZDaemon`.
 
@@ -258,7 +258,8 @@ No seletor superior de área, alterne para **Conteúdo** e escolha a instância 
    - Antes de renomear ou remover uma definição, use **Buscar usos (*Find usages*)** para inspecionar todas as ocorrências em arquivos de `types`, grupos `user` e `mapgroupproto.xml`, podendo propagar a renomeação/remoção atomicamente nos arquivos de rascunho.
 4. **Economy Core & *Type Splitter* (`/content/:slug/economy-core`):**
    - Exibe `<rootclasses>` (com avisos didáticos sobre impacto de ocultação de entidades no motor) e todas as entradas `<ce folder="...">` de `cfgeconomycore.xml`, destacando duplicatas no mesmo arquivo e *overrides* entre arquivos da cadeia.
-   - O **Type Splitter** permite filtrar classes de um `types.xml` (ex.: `db/types.xml` monolítico) e **mover** ou **copiar** para um arquivo modular (ex.: `custom/weapons_types.xml`), criando/atualizando o XML e registrando-o automaticamente em `cfgeconomycore.xml` numa única revisão de rascunho.
+   - **Type Splitter & 1 XML por Mod:** consolida todos os `<type>` de um mod em **1 arquivo XML por mod** com nome editável (desativando o botão após mesclar no rascunho) e permite filtrar/mover/copiar classes de um `types.xml` monolítico registrando automaticamente em `cfgeconomycore.xml`.
+   - **Itens Pendentes (Validador & Economy Core):** permite marcar achados não sintáticos como **Pendente** individualmente ou em lote (**Pendente semelhantes**) para liberar a publicação; erros de sintaxe XML/JSON (`syntax`) **nunca** podem ser adiados.
 5. **Clima (`/content/:slug/weather`):**
    - Editor guiado de `cfgweather.xml` (*overcast*, *fog*, *rain*, *wind*, *storm* e *snowfall*) com explicações inline de cada parâmetro e pré-visualização XML ao vivo antes de salvar no rascunho.
 6. **Configs da Missão (`/content/:slug/configs`):**
@@ -287,6 +288,24 @@ Apenas **`Owner`** pode editar ou restaurar as políticas operacionais, que entr
 
 - Cada item indica se está usando o valor **`default`** (vindo do `ord.toml`/padrão) ou um **`override`** salvo no banco, permitindo **Restaurar padrão** individualmente ou **Restaurar tudo**.
 - **Agendamento de checagens e Console SteamCMD:** na mesma tela há atalho direto para **Operação → Fila SteamCMD** (`/ops/queue`), onde perfis `Admin+` ajustam os intervalos de checagem periódica de mods e servidor (`mod_check_interval_sec` e `server_check_interval_sec`), disparam verificação imediata (`POST /v1/updates/check`) e acompanham a saída do SteamCMD ao vivo.
+
+---
+
+### 3.7 Depósito de Mods (`/ops/depot`), Exclusão em Massa, Migração Omega e `purge_files`
+
+- **Exclusão individual e em massa de mods (`/ops/depot`):** perfis `Admin` global / `Owner` podem selecionar um ou mais mods no depósito e acionar **Excluir**:
+  1. **Mod sem vínculo:** exclusão direta do diretório no depósito e do registro no banco.
+  2. **Mod vinculado a instância parada:** exibe modal listando as instâncias afetadas exigindo confirmação explícita (`force_unlink=true`) para desvincular e remover.
+  3. **Mod vinculado a instância rodando:** bloqueado com `409 Conflict`, preservando `DayZServer_x64.exe` intacto.
+- **Operações de mods e junctions:** suporte a junctions físicas `@<NomeDoMod>`, ação **Recriar Links** (`POST /v1/instances/{id}/relink`), **Reparar Mod** via SteamCMD e inclusão de mods locais com derivação automática de slug.
+- **Migração do Omega Manager e exclusão de instâncias:** em **Operação → Instâncias**, o assistente de migração inspeciona (`PreviewOmega`) e importa (`ImportOmega`, com TOTP) instâncias existentes sem expor credenciais. Ao excluir uma instância, a opção **`purge_files`** vem desmarcada por padrão e exige confirmação explícita + TOTP para remover a pasta física da instância (sem seguir *junctions* do depósito).
+
+---
+
+### 3.8 Uso Mobile como PWA (iOS/iPhone e Android)
+
+- **Instalação na Tela de Início:** acesse o painel via HTTPS no Safari (iPhone/iOS → *Compartilhar → Adicionar à Tela de Início*) ou Chrome (Android → *Instalar aplicativo*). O app abre em modo `standalone` com tema escuro **OrdModding Dev Lab**, suporte a *safe areas* (notch e barra gestual), alvos de toque `>= 44px`, teclado numérico automático nos campos TOTP e console RCon adaptado ao teclado virtual.
+- **Expiração de sessão ao fechar (iOS e Android):** ao fechar o PWA pela multitarefa e reabri-lo pelo ícone, o aplicativo exige novo login automaticamente (revogando o cookie de sessão em background) — nenhuma credencial ou token é salvo em `localStorage` ou `sessionStorage`. Para encerrar manualmente a qualquer momento, use o botão **Sair** no menu lateral.
 
 ---
 

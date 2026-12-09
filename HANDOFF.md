@@ -1,33 +1,58 @@
-﻿# ToxicLoopZ — Handoff Completo (Pós-5 Fatias: Lote SteamCMD & Mods/Junctions)
+# ToxicLoopZ — Handoff Consolidado (Pré-`v1.0.0-beta`)
 
-- **Data:** 2026-12-07
-- **Stack e Ambiente:** Daemon/CLI em Go (`ordd.exe` e `ord.exe` + SQLite `ord.db` + Argon2id/TOTP) e frontend React/TypeScript/Vite embutido em `web/dist`, rodando no Windows como serviço `ToxicLoopZDaemon` (`C:\Program Files\ToxicLoopZ\`, dados em `C:\ToxicLoopZ`, instâncias `chernarus_1` e `tst`).
-- **Base Anterior:** `main` até `v0.4.0-cr005` (`2283602`) e `Spike S-9` (`a99a19d`), com `CR-001` a `CR-004`, Validador Interativo, Políticas Operacionais dos Subsistemas, `Spike S-9` (`areaflags.map` via `io.ReaderAt`), correção do ciclo de vida `ObjectURL`/Leaflet e manuais em `docs/` já consolidados.
+* **Data:** 2026-12-08
+* **Versão / Tag Base:** `v1.0.0-alpha.3` + merges de identidade visual **OrdModding Dev Lab / ORD Modding** e cache-busting `?v=2` (`main` sincronizada com `origin/main`)
+* **Stack:** Daemon e CLI em Go puro (`ordd.exe` e `ord.exe`, `CGO_ENABLED=0`) + SQLite (`ord.db` com Goose e `sqlc`) + Argon2id/TOTP + frontend React 19/TypeScript/Vite embutido em `web/dist` (ADR-01, ADR-02, ADR-04).
+* **Ambiente Windows:** Serviço `ToxicLoopZDaemon` (`C:\Program Files\ToxicLoopZ\ordd.exe`), dados em `C:\ToxicLoopZ`, instâncias gerenciadas (`chernarus_1`, `tst`, etc.).
 
-## Premissas Invioláveis
-1. **Isolamento de processos (ADR-03):** Reiniciar ou parar `ToxicLoopZDaemon` (`ordd.exe`), operar a fila SteamCMD, manipular junctions NTFS ou aplicar alterações de mods nunca deve encerrar ou reiniciar processos `DayZServer_x64.exe` já em execução.
-2. **Zero vazamento de segredos e integridade de auditoria (ADR-05):** Credenciais Steam, senhas, códigos Steam Guard, hashes, segredos TOTP ou tokens nunca entram em `audit_logs`, logs, `StreamBroker`/WebSocket ou respostas JSON; `audit.Verify` deve permanecer íntegro.
-3. **Semântica estrita de erro na UI (ADR-08):** Manter distinção visual clara entre `401`/`403` (*acesso restrito*), conflitos (`409`/`412`) e falhas de rede / `5xx` (*serviço indisponível*), preservando rascunhos em caso de erro.
-4. **Sem seletor de diretórios do host na UI e integridade de `mpmissions/`:** Inclusão de mod local usa caminho absoluto validado no backend (`validateLocalSourcePath`) sem navegador de pastas do servidor na UI, e arquivos em `mpmissions/` não são tocados fora das operações previstas.
+---
 
-## Entregas das 5 Fatias (Lote SteamCMD & Mods/Junctions)
-1. **Fatia 1 — Lote de downloads SteamCMD (`internal/jobs`, `internal/steamcmd`, `internal/mods`, `cmd/ordd`, `fakesteamcmd`):**
-- Agrupa jobs `download_mod` elegíveis (`queued`) da mesma faixa de prioridade e `job_type` sem atravessar `deploy` ou `update_server`, respeitando `q.paused.Load()`, limite `DefaultMaxBatch = 20` e deduplicação por `workshop_id`.
-- Faz claim atômico (`StartJob`) com re-leitura pós-claim (`GetJob`) para capturar promoção a `repair = true`, publica `KindCmd` sanitizado no `StreamBroker` sem vazar segredos e atualiza progresso/conclusão por item (`Progress`/`Finish`), preservando itens `running` no shutdown sem encerrar `DayZServer_x64.exe`.
-- Publica imediatamente os itens íntegros do lote, isola falhas parciais e executa fallback individual via `Download` apenas para itens não confirmados/falhos (sem fallback em erro fatal de sessão/espaço ou cancelamento de contexto).
-2. **Fatia 2 — Junctions físicas `@<NomeDoMod>` em `server\` (`internal/depot`, `internal/store`, `internal/supervisor`, `internal/doctor`):**
-- Resolve nomes físicos `@<NomeDoMod>` via `depot.ResolveLinkNames` (substituindo espaços por `_` — Opção A, sanitizando caracteres proibidos/reservados do Windows, aplicando limite de 64 caracteres e resolvendo colisões case-insensitive com sufixo `_<workshop_id>`), mantendo todas as referências internas por `workshop_id`.
-- Atualiza `-mod=` e `-serverMod=` no boot do supervisor, migra junctions legadas `@<ID>` apontando para `depot/mods` apenas em instâncias paradas e ajusta o `doctor` (`Warn` em instâncias ativas sem tocar em `DayZServer_x64.exe`; `Error` + migração em instâncias paradas).
-3. **Fatia 3 — API de Jobs enriquecida e `PUT /v1/instances/{id}/mods` (`internal/api`, `internal/mods`, `internal/store`):**
-- Expõe `workshop_id` e `repair` (`omitempty`) em `api.Job` para `job_type == "download_mod"` sem vazar segredos.
-- Implementa `Manager.ApplyInstanceMods` e a rota `PUT /v1/instances/{id}/mods` (`inst(auth.RoleAdmin)` em `authz.go`, validada por `TestEveryRouteHasPolicy`), aplicando atomicamente adições, remoções, `enabled`, `mod_type`, `load_order` em 2 fases (`NegateAllInstanceLoadOrders`), `pinned_version` e `MarkConfigPending` sem interromper `DayZServer_x64.exe`, com auditoria (`mod.apply`) e revisão em `config_revisions`.
-4. **Fatia 4 — Frontend `Depot.tsx` e `Queue.tsx` (`web/src/api.ts`, `web/src/format.ts`, `web/src/pages/Depot.tsx`, `web/src/pages/Queue.tsx`):**
-- Adiciona `workshopItemUrl(workshopId, source)` para gerar link externo seguro do Steam Workshop apenas quando `source !== "local"` e o ID for numérico válido.
-- Exibe status dinâmico (`Atualizando…` / `Reparando…`) enquanto houver job ativo na fila `steamcmd` e limpa automaticamente o indicador ao atingir estado terminal, além de exibir `reparar mod` e `@<workshop_id>` em `Queue.tsx` e manter a semântica de erro ADR-08.
-5. **Fatia 5 — Frontend `InstanceDetail.tsx` (`web/src/api.ts`, `web/src/pages/InstanceDetail.tsx`):**
-- Implementa rascunho de mods com **Aplicar** (`PUT /v1/instances/{id}/mods`) e **Descartar**, controle de `enabled`, preservação do rascunho em erro, bloqueio de **Recriar Links** com alterações pendentes e aviso explícito de que `DayZServer_x64.exe` ativo não é encerrado e que as mudanças valem no próximo restart (`config_pending_restart`).
-- Remove o campo manual de `slug` na aba Mods da instância e deriva automaticamente `local_<slug>` a partir do nome/caminho informado (sem seletor de diretórios do host), além de exibir o link do Workshop apenas para mods não locais.
+## 1. Linha do Tempo e Tags SemVer Consolidadas
 
-## Próximos Passos Operacionais e Backlog
-- **Commit, deploy e diagnóstico:** Revisar `git status`, commitar as alterações das 5 fatias, atualizar `C:\Program Files\ToxicLoopZ\ordd.exe` (e `ord.exe` quando aplicável) via `ToxicLoopZDaemon` mantendo `DayZServer_x64.exe` isolado e executar `ordd.exe doctor` para confirmar `audit_chain` íntegra.
-- **Higiene e backlog opcional:** Avaliar limpeza dos 3 avisos pré-existentes de `golangci-lint` (`internal/api/console.go:243` e `internal/api/console_test.go:231,269`), revisão do aviso residual em `db/messages.xml` quando aplicável e evolução PWA mobile.
+### Fundação e CRs Principais (`v0.1.0` a `v0.4.0-cr005`)
+* **Fundação (`v0.1.0`) e CR-001 (`v0.2.0-cr001`):** Gestão do serviço Windows e dos 5 subsistemas internos, `restart-self` sem derrubar `DayZServer_x64.exe`, console RCon/logs em tempo real via WebSocket, RBAC e MFA/TOTP.
+* **CR-002 (`v0.3.0-cr002` — Central Economy / F3.2):** Resolução completa da cadeia `cfgeconomycore.xml` (*last-wins*), `WorldSize` expandido para 40 mapas, regras e autofix do Validador (T-49), Saúde da Economia em *streaming* com heap `< 40 MB` (T-46), Definições com *Find usages* e gravação atômica `saveBatch` (T-47), Economy Core + Type Splitter (T-48), Configs da Missão + Clima (T-50) e Territórios sobre Leaflet (`CRS.Simple`).
+* **CR-003 (`v0.4.0-cr003`):** Seleção segura e exclusiva da pasta de missão (`mpmissions`) com TOTP obrigatório, lock exclusivo por instância e escrita atômica em `configs/serverDZ.cfg` sem interromper `DayZServer_x64.exe` (T-51 a T-54).
+* **CR-004 (`v0.4.0-cr004`):** Expiração de sessão no fechamento do navegador e reinício do host (cookie de sessão `ord_refresh` sem `Max-Age`/`Expires`, revogação de *refresh tokens* no boot do daemon, token apenas em memória no frontend e semântica estrita `401`/`403` vs. `5xx`/rede).
+* **CR-005 (`v0.4.0-cr005`):** Opções de instância (`auto_restart` on/off via migração `00005` e campo mascarado **Senha de entrada** com TOTP abaixo de `hostname`), políticas operacionais dinâmicas (`GET/PUT /v1/service/config`), Spike S-9 (`areaflags.map` via `io.ReaderAt`) e manuais oficiais em `docs/`.
+
+### Evoluções Operacionais e Série `v1.0.0-alpha`
+* **`v1.0.0-alpha` (`038897b`):**
+  * Migração do Omega Manager (`PreviewOmega`/`ImportOmega` com TOTP), console SteamCMD ao vivo (`/api/steamcmd/console/ws`), agendamento configurável (`00006_daemon_settings.sql` + `GET/PUT /v1/updates/schedule`) e verificação forçada (`POST /v1/updates/check`).
+  * Junctions físicas `@<NomeDoMod>`, ação **Recriar Links** (`POST /v1/instances/{id}/relink`), opção explícita `purge_files` (com TOTP) na exclusão de instâncias, consolidação de 1 XML por mod no Economy Core e regras pendentes em lote (`00007_validator_pending_rules.sql`, `defer_group`, nunca para `syntax`).
+  * Exibição da versão via `/v1/health` + `-ldflags "-X main.version=..."`, assinatura `Powered by Gemi & Gravi` no Login e na sidebar, e `golangci-lint run ./...` zerado (`0 issues`).
+* **`v1.0.0-alpha.1` (`e86ec3c`):** Exclusão individual e em massa de mods no Depósito (`/ops/depot`, `DELETE /v1/mods/{mod}` e `POST /v1/mods/delete-batch`) com desvinculação condicional para instâncias paradas e bloqueio `409 Conflict` para instâncias ativas.
+* **`v1.0.0-alpha.2` (`524c506`):** Instalabilidade PWA (`manifest.webmanifest` com `crossorigin="use-credentials"`, ícones PNG, Service Worker `sw.js` estritamente estático com `NetworkOnly` para `/v1/*` e `/api/*`) e ergonomia *touch* mobile (`< 768px`, drawer com fechamento automático, `safe-area-inset-*`, alvos `>= 44px`, TOTP numérico `inputMode="numeric"` + `autoComplete="one-time-code"` + `pattern="[0-9]*"` e console RCon `100dvh`).
+* **`v1.0.0-alpha.3` (`f67308b`):** Expiração automática de sessão ao fechar e reabrir o PWA em modo `standalone` (iOS Safari / iPhone 15 e Android WebAPK) via detecção `isStandalonePWA()` + flag booleana não sensível `ord_pwa_session` em `sessionStorage` + `POST /api/auth/logout` silencioso no boot sem flag (preservando ADR-05 e CR-004).
+* **Identidade Visual & Cache-Busting (pré-`v1.0.0-beta`, `81861e1` → `9c73f35`):**
+  * Substituição da identidade antiga pelo emblema circular **OrdModding Dev Lab** (`web/src/assets/logo-ordmodding.png` e `logo-ordmodding-256.png`) e marca institucional **ORD Modding** nos alertas Discord (`internal/alerts/alerts.go`), descrição do serviço Windows (`internal/service/service_windows.go`), CLI (`cmd/ordd/main.go`) e relatórios `ord-docs`.
+  * Cache-busting `?v=2` em `web/index.html` e `web/public/manifest.webmanifest` para forçar atualização do ícone na Tela de Início do iOS/Android.
+
+---
+
+## 2. Status Validado em Campo
+
+* **Exclusão em massa de mods (`/ops/depot`):** Validada nos 3 cenários reais — mod sem vínculo (exclusão direta), mod vinculado a instância parada (modal explícito com `force_unlink`) e mod vinculado a instância ativa (bloqueio `409` preservando `DayZServer_x64.exe`).
+* **PWA no iPhone 15 (iOS standalone):** Instalação na Tela de Início com ícone atualizado (`?v=2`), ergonomia *touch* validada e exigência imediata de novo login após fechar o app pela multitarefa e reabrir.
+* **Higiene das instâncias & Central Economy:** Limpeza de `<shutdown>` em `db/messages.xml`, consolidação de XMLs por mod e `ordd.exe doctor` 100% `ok`.
+* **RBAC em produção:** Perfis `Viewer` (somente leitura com redação de IP/GUID) e `Moderator` (ciclo de vida e RCon sem mutações destrutivas/admin) validados.
+
+---
+
+## 3. Regras Invioláveis (Resumo Operacional)
+
+1. **Isolamento de processos (ADR-03):** Parar/reiniciar `ToxicLoopZDaemon`, operar SteamCMD, manipular junctions ou editar configs **nunca** derruba `DayZServer_x64.exe` em execução.
+2. **Zero segredos e auditoria íntegra (ADR-05):** Senhas, tokens, hashes, TOTP, credenciais Steam e `RConPassword` nunca entram em logs, auditoria, storage do navegador, WebSocket ou JSON; `audit.Verify` e `ordd doctor` devem permanecer íntegros.
+3. **Rascunho, escrita atômica e proteção de persistência (ADR-07):** Mutações da Central Economy ocorrem primeiro em rascunho (`draft`) e só gravam em `mpmissions/` ao publicar com backup + escrita atômica (`MoveFileExW`); nunca apagar `storage_1/data/types.bin` automaticamente; nunca permitir marcar `syntax` como pendente.
+4. **Semântica estrita de erro e RBAC (ADR-08):** Diferenciar `401`/`403` (*acesso restrito*), `409`/`412` (*conflito*) e `5xx`/rede (*serviço indisponível*); manter modo somente leitura para `Viewer`.
+5. **Fluxo Git e SemVer:** Branches curtas a partir da `main`, nunca versionar binários (`ordd.exe`, `ord.exe`), integração via `git merge --no-ff` e tags anotadas SemVer.
+
+---
+
+## 4. Próximo Marco — Corte da `v1.0.0-beta`
+
+1. Executar bateria completa de portões de qualidade (ADR-09):
+   * Backend: `gofmt -s -l .`, `go vet ./...`, `golangci-lint run ./...`, `go test -race -count=1 ./...` (`CGO_ENABLED=1`).
+   * Frontend: `npm --prefix web run typecheck`, `npm --prefix web run test` (`29` arquivos / `149` testes), `npm --prefix web run build`.
+2. Compilar `ordd.exe` (com `web/dist` embutido) e `ord.exe` com `CGO_ENABLED=0` e `-ldflags "-X main.version=v1.0.0-beta"`.
+3. Criar e publicar a tag anotada `v1.0.0-beta` na `main` e realizar deploy controlado em `C:\Program Files\ToxicLoopZ\` validado com `ordd.exe doctor`.
