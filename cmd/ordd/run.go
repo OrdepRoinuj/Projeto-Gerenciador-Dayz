@@ -209,6 +209,10 @@ func (d *daemon) body(ctx context.Context) error {
 	if err := d.cs.Recover(ctx); err != nil {
 		d.log.Error("recuperacao de publicacao de conteudo falhou", "err", err)
 	}
+	// C5: wipes interrompidos em status='in_progress' sao resolvidos antes de qualquer start.
+	if err := d.bk.RecoverWipes(ctx); err != nil {
+		d.log.Error("recuperacao de wipes pendentes falhou", "err", err)
+	}
 	// §3.2.1: reconciliar antes de aceitar comandos.
 	if err := d.sup.Reconcile(ctx); err != nil {
 		return err

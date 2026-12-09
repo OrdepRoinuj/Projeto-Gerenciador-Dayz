@@ -43,6 +43,16 @@ type Manager struct {
 	Relink   func(ctx context.Context, instanceID string) (depot.RelinkResult, error) // opcional: relink pos-reparo em instancias paradas
 	Log      *slog.Logger
 	Now      func() time.Time
+
+	renameFn      func(oldpath, newpath string) error // opcional em testes (GC)
+	beforeGCClaim func(workshopID, version string)    // opcional em testes para simular corrida
+}
+
+func (m *Manager) rename(oldpath, newpath string) error {
+	if m.renameFn != nil {
+		return m.renameFn(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
 }
 
 func (m *Manager) now() time.Time {
@@ -470,8 +480,12 @@ func (m *Manager) ApplyInstanceMods(ctx context.Context, req ApplyInstanceModsRe
 		if item.PinnedVersion != nil {
 			v := strings.TrimSpace(*item.PinnedVersion)
 			if v != "" {
-				if _, err := m.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: wid, Version: v}); err != nil {
+				mv, err := m.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: wid, Version: v})
+				if err != nil {
 					return res, cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", v, wid)
+				}
+				if mv.Status != "ready" {
+					return res, cli.Codef(cli.ExitPrecondition, "a versao %s de %s esta marcada para remocao (%s) e nao pode ser fixada", v, wid, mv.Status)
 				}
 				pinned = &v
 			}
@@ -555,6 +569,15 @@ func (m *Manager) ApplyInstanceMods(ctx context.Context, req ApplyInstanceModsRe
 				return err
 			}
 			for _, d := range desired {
+				if d.pinnedVersion != nil {
+					mv, verr := q.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: d.workshopID, Version: *d.pinnedVersion})
+					if verr != nil {
+						return cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", *d.pinnedVersion, d.workshopID)
+					}
+					if mv.Status != "ready" {
+						return cli.Codef(cli.ExitPrecondition, "a versao %s de %s esta marcada para remocao (%s) e nao pode ser fixada", *d.pinnedVersion, d.workshopID, mv.Status)
+					}
+				}
 				if !d.isNew {
 					if _, err := q.UpdateInstanceModState(ctx, dbq.UpdateInstanceModStateParams{
 						ModType:       d.modType,
@@ -660,25 +683,39 @@ func (m *Manager) Reorder(ctx context.Context, instance, modType string, ids []s
 }
 
 // Pin fixa uma versao (vazia = a ativa). Pin impede a atualizacao automatica daquele mod.
+// Executa em transacao BEGIN IMMEDIATE para serializar com MarkVersionGCPendingIfUnused do GC e
+// recusa versoes cujo status seja diferente de 'ready' (ex.: gc_pending — C11).
 func (m *Manager) Pin(ctx context.Context, instance, workshopID, version string) (string, error) {
-	im, err := m.Store.R.GetInstanceMod(ctx, dbq.GetInstanceModParams{InstanceID: instance, WorkshopID: workshopID})
-	if err != nil {
-		return "", usage("o mod %s nao esta na instancia %s", workshopID, instance)
-	}
-	if version == "" {
-		if im.ActiveVersion == nil {
-			return "", cli.Codef(cli.ExitPrecondition, "o mod %s ainda nao tem versao ativa", workshopID)
+	var pinned string
+	err := m.Store.InTx(ctx, func(q *dbq.Queries) error {
+		im, err := q.GetInstanceMod(ctx, dbq.GetInstanceModParams{InstanceID: instance, WorkshopID: workshopID})
+		if err != nil {
+			return usage("o mod %s nao esta na instancia %s", workshopID, instance)
 		}
-		version = *im.ActiveVersion
-	}
-	if _, err := m.Store.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: workshopID, Version: version}); err != nil {
-		return "", cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", version, workshopID)
-	}
-	if _, err := m.Store.W.SetPinnedVersion(ctx, dbq.SetPinnedVersionParams{PinnedVersion: &version, InstanceID: instance, WorkshopID: workshopID}); err != nil {
-		return "", err
-	}
-	_ = m.Store.W.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: instance})
-	return version, nil
+		target := version
+		if target == "" {
+			if im.ActiveVersion == nil {
+				return cli.Codef(cli.ExitPrecondition, "o mod %s ainda nao tem versao ativa", workshopID)
+			}
+			target = *im.ActiveVersion
+		}
+		mv, err := q.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: workshopID, Version: target})
+		if err != nil {
+			return cli.Codef(cli.ExitPrecondition, "a versao %s de %s nao existe no deposito", target, workshopID)
+		}
+		if mv.Status != "ready" {
+			return cli.Codef(cli.ExitPrecondition, "a versao %s de %s esta marcada para remocao (%s) e nao pode ser fixada", target, workshopID, mv.Status)
+		}
+		if _, err := q.SetPinnedVersion(ctx, dbq.SetPinnedVersionParams{PinnedVersion: &target, InstanceID: instance, WorkshopID: workshopID}); err != nil {
+			return err
+		}
+		if err := q.MarkConfigPending(ctx, dbq.MarkConfigPendingParams{UpdatedAt: m.now().UnixMilli(), ID: instance}); err != nil {
+			return err
+		}
+		pinned = target
+		return nil
+	})
+	return pinned, err
 }
 
 // Unpin libera o mod para a atualizacao automatica.

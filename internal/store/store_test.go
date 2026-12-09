@@ -41,10 +41,14 @@ func TestDSNCarriesPragmas(t *testing.T) {
 	}
 	w := store.DSN(path, true)
 	assert.True(t, strings.HasPrefix(w, prefix), w)
-	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28NORMAL%29", "_txlock=immediate"} {
+	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28FULL%29", "_txlock=immediate"} {
 		assert.Contains(t, w, p)
 	}
-	assert.NotContains(t, store.DSN("x.db", false), "_txlock")
+	r := store.DSN(path, false)
+	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28NORMAL%29", "query_only%281%29"} {
+		assert.Contains(t, r, p)
+	}
+	assert.NotContains(t, r, "_txlock")
 }
 
 func TestMigrateIsIdempotent(t *testing.T) {
@@ -57,7 +61,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 
 	st, err := s.Status(ctx)
 	require.NoError(t, err)
-	require.Len(t, st, 7)
+	require.Len(t, st, 8)
 	for _, m := range st {
 		assert.True(t, m.Applied, m.Source)
 	}
@@ -68,6 +72,7 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	assert.Equal(t, "00005_instance_auto_restart.sql", st[4].Source)
 	assert.Equal(t, "00006_daemon_settings.sql", st[5].Source)
 	assert.Equal(t, "00007_validator_pending_rules.sql", st[6].Source)
+	assert.Equal(t, "00008_wipes_status.sql", st[7].Source)
 
 	insertInstance(t, s, "default_off", 9)
 	inst, err := s.R.GetInstance(ctx, "default_off")
@@ -85,13 +90,26 @@ func TestPragmasApplyToEveryConnection(t *testing.T) {
 		var fk int
 		var mode string
 		var busy int
+		var syncMode int
+		var queryOnly int
 		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk), name)
 		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode), name)
 		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy), name)
+		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&syncMode), name)
+		require.NoError(t, db.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly), name)
 		assert.Equal(t, 1, fk, name)
 		assert.Equal(t, "wal", mode, name)
 		assert.Equal(t, 5000, busy, name)
+		if name == "escrita" {
+			assert.Equal(t, 2, syncMode, "C6: pool de escrita deve operar com PRAGMA synchronous = 2 (FULL)")
+			assert.Equal(t, 0, queryOnly, "pool de escrita permite mutacoes")
+		} else {
+			assert.Equal(t, 1, syncMode, "pool de leitura mantem synchronous = 1 (NORMAL)")
+			assert.Equal(t, 1, queryOnly, "pool de leitura opera em modo somente leitura")
+		}
 	}
+	_, err := s.Read.ExecContext(ctx, "DELETE FROM instances")
+	require.Error(t, err, "pool de leitura deve recusar escritas")
 }
 
 func TestAuditLogIsAppendOnly(t *testing.T) { // T-10

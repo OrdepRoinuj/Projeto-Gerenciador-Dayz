@@ -186,9 +186,15 @@ func (s *Server) listWipes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]WipeItem, 0, len(list))
-	for i, x := range list {
+	latestCompletedSeen := false
+	for _, x := range list {
+		undoable := false
+		if x.Status == backup.WipeStatusCompleted && !latestCompletedSeen {
+			latestCompletedSeen = true
+			undoable = x.BootsAfter == 0 && x.UndoneAt == nil
+		}
 		out = append(out, WipeItem{ID: x.ID, Mode: x.Mode, StorageRelPath: x.StorageRelPath, Path: x.Path, SizeBytes: x.SizeBytes,
-			BootsAfter: x.BootsAfter, UndoneAt: x.UndoneAt, Undoable: i == 0 && x.BootsAfter == 0 && x.UndoneAt == nil,
+			BootsAfter: x.BootsAfter, UndoneAt: x.UndoneAt, Undoable: undoable,
 			CreatedBy: x.CreatedBy, CreatedAt: x.CreatedAt})
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -11,7 +11,7 @@ import (
 
 const countBootAfterWipe = `-- name: CountBootAfterWipe :exec
 UPDATE wipes SET boots_after = boots_after + 1
-WHERE id = (SELECT w.id FROM wipes w WHERE w.instance_id = ? ORDER BY w.created_at DESC, w.id DESC LIMIT 1)
+WHERE id = (SELECT w.id FROM wipes w WHERE w.instance_id = ? AND w.status = 'completed' ORDER BY w.created_at DESC, w.id DESC LIMIT 1)
 `
 
 func (q *Queries) CountBootAfterWipe(ctx context.Context, instanceID string) error {
@@ -34,6 +34,21 @@ DELETE FROM wipes WHERE id = ?
 
 func (q *Queries) DeleteWipe(ctx context.Context, id string) error {
 	_, err := q.db.ExecContext(ctx, deleteWipe, id)
+	return err
+}
+
+const finishWipe = `-- name: FinishWipe :exec
+UPDATE wipes SET status = ?, size_bytes = ? WHERE id = ?
+`
+
+type FinishWipeParams struct {
+	Status    string
+	SizeBytes int64
+	ID        string
+}
+
+func (q *Queries) FinishWipe(ctx context.Context, arg FinishWipeParams) error {
+	_, err := q.db.ExecContext(ctx, finishWipe, arg.Status, arg.SizeBytes, arg.ID)
 	return err
 }
 
@@ -98,8 +113,8 @@ func (q *Queries) InsertBackup(ctx context.Context, arg InsertBackupParams) erro
 }
 
 const insertWipe = `-- name: InsertWipe :exec
-INSERT INTO wipes (id, instance_id, mode, storage_rel_path, path, size_bytes, created_by, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO wipes (id, instance_id, mode, storage_rel_path, path, size_bytes, status, created_by, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertWipeParams struct {
@@ -109,6 +124,7 @@ type InsertWipeParams struct {
 	StorageRelPath string
 	Path           string
 	SizeBytes      int64
+	Status         string
 	CreatedBy      string
 	CreatedAt      int64
 }
@@ -121,6 +137,7 @@ func (q *Queries) InsertWipe(ctx context.Context, arg InsertWipeParams) error {
 		arg.StorageRelPath,
 		arg.Path,
 		arg.SizeBytes,
+		arg.Status,
 		arg.CreatedBy,
 		arg.CreatedAt,
 	)
@@ -128,13 +145,27 @@ func (q *Queries) InsertWipe(ctx context.Context, arg InsertWipeParams) error {
 }
 
 const latestWipe = `-- name: LatestWipe :one
-SELECT id, instance_id, mode, storage_rel_path, path, size_bytes, boots_after, undone_at, created_by, created_at
-FROM wipes WHERE instance_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
+SELECT id, instance_id, mode, storage_rel_path, path, size_bytes, status, boots_after, undone_at, created_by, created_at
+FROM wipes WHERE instance_id = ? AND status = 'completed' ORDER BY created_at DESC, id DESC LIMIT 1
 `
 
-func (q *Queries) LatestWipe(ctx context.Context, instanceID string) (Wipe, error) {
+type LatestWipeRow struct {
+	ID             string
+	InstanceID     string
+	Mode           string
+	StorageRelPath string
+	Path           string
+	SizeBytes      int64
+	Status         string
+	BootsAfter     int64
+	UndoneAt       *int64
+	CreatedBy      string
+	CreatedAt      int64
+}
+
+func (q *Queries) LatestWipe(ctx context.Context, instanceID string) (LatestWipeRow, error) {
 	row := q.db.QueryRowContext(ctx, latestWipe, instanceID)
-	var i Wipe
+	var i LatestWipeRow
 	err := row.Scan(
 		&i.ID,
 		&i.InstanceID,
@@ -142,6 +173,7 @@ func (q *Queries) LatestWipe(ctx context.Context, instanceID string) (Wipe, erro
 		&i.StorageRelPath,
 		&i.Path,
 		&i.SizeBytes,
+		&i.Status,
 		&i.BootsAfter,
 		&i.UndoneAt,
 		&i.CreatedBy,
@@ -227,20 +259,34 @@ func (q *Queries) ListBackupsOfKind(ctx context.Context, arg ListBackupsOfKindPa
 	return items, nil
 }
 
-const listWipes = `-- name: ListWipes :many
-SELECT id, instance_id, mode, storage_rel_path, path, size_bytes, boots_after, undone_at, created_by, created_at
-FROM wipes WHERE instance_id = ? ORDER BY created_at DESC, id DESC
+const listInProgressWipes = `-- name: ListInProgressWipes :many
+SELECT id, instance_id, mode, storage_rel_path, path, size_bytes, status, boots_after, undone_at, created_by, created_at
+FROM wipes WHERE status = 'in_progress' ORDER BY created_at ASC, id ASC
 `
 
-func (q *Queries) ListWipes(ctx context.Context, instanceID string) ([]Wipe, error) {
-	rows, err := q.db.QueryContext(ctx, listWipes, instanceID)
+type ListInProgressWipesRow struct {
+	ID             string
+	InstanceID     string
+	Mode           string
+	StorageRelPath string
+	Path           string
+	SizeBytes      int64
+	Status         string
+	BootsAfter     int64
+	UndoneAt       *int64
+	CreatedBy      string
+	CreatedAt      int64
+}
+
+func (q *Queries) ListInProgressWipes(ctx context.Context) ([]ListInProgressWipesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listInProgressWipes)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Wipe{}
+	items := []ListInProgressWipesRow{}
 	for rows.Next() {
-		var i Wipe
+		var i ListInProgressWipesRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.InstanceID,
@@ -248,6 +294,61 @@ func (q *Queries) ListWipes(ctx context.Context, instanceID string) ([]Wipe, err
 			&i.StorageRelPath,
 			&i.Path,
 			&i.SizeBytes,
+			&i.Status,
+			&i.BootsAfter,
+			&i.UndoneAt,
+			&i.CreatedBy,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWipes = `-- name: ListWipes :many
+SELECT id, instance_id, mode, storage_rel_path, path, size_bytes, status, boots_after, undone_at, created_by, created_at
+FROM wipes WHERE instance_id = ? ORDER BY created_at DESC, id DESC
+`
+
+type ListWipesRow struct {
+	ID             string
+	InstanceID     string
+	Mode           string
+	StorageRelPath string
+	Path           string
+	SizeBytes      int64
+	Status         string
+	BootsAfter     int64
+	UndoneAt       *int64
+	CreatedBy      string
+	CreatedAt      int64
+}
+
+func (q *Queries) ListWipes(ctx context.Context, instanceID string) ([]ListWipesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listWipes, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWipesRow{}
+	for rows.Next() {
+		var i ListWipesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.InstanceID,
+			&i.Mode,
+			&i.StorageRelPath,
+			&i.Path,
+			&i.SizeBytes,
+			&i.Status,
 			&i.BootsAfter,
 			&i.UndoneAt,
 			&i.CreatedBy,

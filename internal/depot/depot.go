@@ -385,6 +385,54 @@ func FindModJunction(serverDir, depotDir, workshopID string) (string, bool, erro
 	return found[0], true, nil
 }
 
+// FindVersionJunction verifica se serverDir possui alguma junction gerenciada (@*) apontando
+// especificamente para a pasta da versao <depot>/mods/<workshopID>/<version>.
+func FindVersionJunction(serverDir, depotDir, workshopID, version string) (string, bool, error) {
+	if !validateSegment(workshopID) || !validateSegment(version) {
+		return "", false, fmt.Errorf("depot: identificador invalido %s/%s", workshopID, version)
+	}
+	absServer, err := filepath.Abs(serverDir)
+	if err != nil {
+		return "", false, fmt.Errorf("depot: caminho server invalido: %w", err)
+	}
+	absDepot, err := filepath.Abs(depotDir)
+	if err != nil {
+		return "", false, fmt.Errorf("depot: caminho depot invalido: %w", err)
+	}
+	verDir := VersionDir(absDepot, workshopID, version)
+	realVerDir := evalOrClean(verDir)
+
+	entries, err := os.ReadDir(absServer)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("depot: lendo %s: %w", absServer, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "@") {
+			continue
+		}
+		link := filepath.Join(absServer, name)
+		if !IsJunction(link) {
+			continue
+		}
+		target, err := ReadJunction(link)
+		if err != nil {
+			if errors.Is(err, ErrNotJunction) {
+				continue
+			}
+			return "", false, err
+		}
+		cleanTarget := filepath.Clean(target)
+		if sameOrWithinDirFold(verDir, cleanTarget) || sameOrWithinDirFold(realVerDir, evalOrClean(cleanTarget)) {
+			return name, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // RemoveModJunctions remove com seguranca todas as junctions NTFS gerenciadas (@*) em serverDir
 // pertencentes a workshopID, combinando o nome resolvido via ResolveLinkNames(knownLinks) e
 // qualquer junction residual/legada que aponte para <depot>/mods/<workshopID>.

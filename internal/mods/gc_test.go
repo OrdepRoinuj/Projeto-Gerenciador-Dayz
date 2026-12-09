@@ -2,6 +2,7 @@ package mods_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/jobs"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/mods"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
 func TestDepotGC(t *testing.T) {
@@ -363,4 +365,143 @@ func TestDeleteModsBatchValidationAndFlows(t *testing.T) {
 	missionBytes, err := os.ReadFile(missionMarker)
 	require.NoError(t, err)
 	assert.Equal(t, "// untouched", string(missionBytes))
+}
+
+func TestGCConcurrentPinRaceAndAtomicGuards(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+	e.cfg.DepotKeepVersions = 1
+
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('700', 'RaceMod', 'steam')`)
+	require.NoError(t, err)
+	for i, v := range []string{"1", "2"} {
+		dir := depot.VersionDir(e.cfg.DepotDir, "700", v)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "x.pbo"), []byte(v), 0o640))
+		_, err := e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('700', ?, ?, 1, 'h', ?)`, v, dir, i+1)
+		require.NoError(t, err)
+	}
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('chernarus_1', '700', 'mod', 1, 1, '2')`)
+	require.NoError(t, err)
+
+	// 1. Corrida deterministica: versao "1" entra na lista do GC, mas e fixada por Pin antes de MarkVersionGCPendingIfUnused.
+	e.m.SetBeforeGCClaimForTest(func(wid, ver string) {
+		if wid == "700" && ver == "1" {
+			pinned, perr := e.m.Pin(ctx, "chernarus_1", "700", "1")
+			assert.NoError(t, perr)
+			assert.Equal(t, "1", pinned)
+		}
+	})
+	removed, err := e.m.GC(ctx, false)
+	e.m.SetBeforeGCClaimForTest(nil)
+	require.NoError(t, err)
+	assert.Empty(t, removed, "GC nao pode remover versao fixada concorrentemente")
+	assert.DirExists(t, depot.VersionDir(e.cfg.DepotDir, "700", "1"))
+	mv, err := e.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: "700", Version: "1"})
+	require.NoError(t, err)
+	assert.Equal(t, "ready", mv.Status)
+
+	// Solta o pin para os proximos cenarios.
+	require.NoError(t, e.m.Unpin(ctx, "chernarus_1", "700"))
+
+	// 2. Falha de os.Rename (simula arquivo aberto no Windows): reverte status gc_pending -> ready e preserva pasta/linha.
+	e.m.SetRenameForTest(func(_, _ string) error {
+		return errors.New("simulado: sharing violation (arquivo aberto)")
+	})
+	removed, err = e.m.GC(ctx, false)
+	e.m.SetRenameForTest(nil)
+	require.NoError(t, err)
+	assert.Empty(t, removed)
+	assert.DirExists(t, depot.VersionDir(e.cfg.DepotDir, "700", "1"))
+	mv, err = e.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: "700", Version: "1"})
+	require.NoError(t, err)
+	assert.Equal(t, "ready", mv.Status, "falha de rename deve reverter gc_pending para ready")
+
+	// 3. Junction ativa em disco apontando especificamente para a versao "1": GC pula e reverte para ready.
+	inst, err := e.st.R.GetInstance(ctx, "chernarus_1")
+	require.NoError(t, err)
+	srvDir := filepath.Join(inst.RootPath, "server")
+	require.NoError(t, os.MkdirAll(srvDir, 0o750))
+	juncV1 := filepath.Join(srvDir, "@RaceMod")
+	require.NoError(t, depot.CreateJunction(juncV1, depot.VersionDir(e.cfg.DepotDir, "700", "1")))
+	t.Cleanup(func() { _ = depot.RemoveJunction(juncV1) })
+
+	removed, err = e.m.GC(ctx, false)
+	require.NoError(t, err)
+	assert.Empty(t, removed, "junction ativa em disco para v1 bloqueia GC")
+	assert.DirExists(t, depot.VersionDir(e.cfg.DepotDir, "700", "1"))
+	mv, err = e.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: "700", Version: "1"})
+	require.NoError(t, err)
+	assert.Equal(t, "ready", mv.Status)
+	require.NoError(t, depot.RemoveJunction(juncV1))
+
+	// 4. Corrida real em goroutines sob -race entre Pin e GC: invariante de consistencia sempre preservada.
+	for round := range 10 {
+		ver := "10" + string(rune('a'+round))
+		dir := depot.VersionDir(e.cfg.DepotDir, "700", ver)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "x.pbo"), []byte(ver), 0o640))
+		_, err := e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, installed_at) VALUES ('700', ?, ?, 1, 'h', 0)`, ver, dir)
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		var pinErr, gcErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, pinErr = e.m.Pin(ctx, "chernarus_1", "700", ver)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, gcErr = e.m.GC(ctx, false)
+		}()
+		close(start)
+		wg.Wait()
+
+		require.NoError(t, gcErr)
+		if pinErr == nil {
+			// Se Pin venceu, a versao DEVE existir no banco (ready) e em disco.
+			mvCheck, qerr := e.st.R.GetModVersion(ctx, dbq.GetModVersionParams{WorkshopID: "700", Version: ver})
+			require.NoError(t, qerr, "versao fixada nunca pode ser removida pelo GC")
+			assert.Equal(t, "ready", mvCheck.Status)
+			assert.DirExists(t, dir)
+			require.NoError(t, e.m.Unpin(ctx, "chernarus_1", "700"))
+		} else {
+			// Se GC venceu, Pin foi rejeitado com Precondition e nao existe referencia pendente.
+			assert.Equal(t, cli.ExitPrecondition, cli.Code(pinErr))
+		}
+	}
+}
+
+func TestPinAndApplyRejectGCPending(t *testing.T) {
+	e := setup(t, "")
+	ctx := context.Background()
+
+	dir := depot.VersionDir(e.cfg.DepotDir, "800", "1")
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	_, err := e.st.Write.Exec(`INSERT INTO mods (workshop_id, name, source) VALUES ('800', 'PendingMod', 'steam')`)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO mod_versions (workshop_id, version, path, size_bytes, content_hash, status, installed_at) VALUES ('800', '1', ?, 1, 'h', 'gc_pending', 1)`, dir)
+	require.NoError(t, err)
+	_, err = e.st.Write.Exec(`INSERT INTO instance_mods (instance_id, workshop_id, mod_type, load_order, copy_keys, active_version) VALUES ('chernarus_1', '800', 'mod', 1, 1, NULL)`)
+	require.NoError(t, err)
+
+	_, err = e.m.Pin(ctx, "chernarus_1", "800", "1")
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	assert.Contains(t, err.Error(), "gc_pending")
+
+	v1 := "1"
+	_, err = e.m.ApplyInstanceMods(ctx, mods.ApplyInstanceModsRequest{
+		Instance: "chernarus_1",
+		Mods: []mods.InstanceModInput{
+			{Ref: "800", Type: "mod", PinnedVersion: &v1},
+		},
+	})
+	require.Error(t, err)
+	assert.Equal(t, cli.ExitPrecondition, cli.Code(err))
+	assert.Contains(t, err.Error(), "gc_pending")
 }

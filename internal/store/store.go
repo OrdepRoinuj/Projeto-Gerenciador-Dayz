@@ -29,12 +29,23 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// pragmas aplicados em toda conexao nova dos dois pools.
-var pragmas = []string{
+// pragmas comuns aplicados em toda conexao nova dos dois pools.
+var commonPragmas = []string{
 	"foreign_keys(1)",
 	"busy_timeout(5000)",
 	"journal_mode(WAL)",
+}
+
+// writerPragmas garante fsync real em cada commit do pool de escrita (C6: diarios content_batches,
+// wipes, tupla PID e cadeia de auditoria).
+var writerPragmas = []string{
+	"synchronous(FULL)",
+}
+
+// readerPragmas mantem o pool de leitura somente leitura sem impactar performance de consultas.
+var readerPragmas = []string{
 	"synchronous(NORMAL)",
+	"query_only(1)",
 }
 
 // Store agrupa os dois pools e as queries geradas pelo sqlc.
@@ -57,15 +68,22 @@ func (s *Store) InstanceLocks() *InstanceLocks {
 }
 
 // DSN monta a string de conexao do modernc.org/sqlite com os pragmas da spec.
-// Com writer=true acrescenta _txlock=immediate, evitando o SQLITE_BUSY imediato
-// que ignora o busy_timeout quando duas transacoes tentam promover o lock.
+// Com writer=true aplica synchronous(FULL) e _txlock=immediate, evitando SQLITE_BUSY imediato
+// e garantindo fsync em cada commit; com writer=false mantem leitura otimizada em modo query_only.
 func DSN(path string, writer bool) string {
 	q := url.Values{}
-	for _, p := range pragmas {
+	for _, p := range commonPragmas {
 		q.Add("_pragma", p)
 	}
 	if writer {
+		for _, p := range writerPragmas {
+			q.Add("_pragma", p)
+		}
 		q.Set("_txlock", "immediate")
+	} else {
+		for _, p := range readerPragmas {
+			q.Add("_pragma", p)
+		}
 	}
 	// URI do SQLite: "%", "#" e "?" no caminho precisam de escape, senao "#" vira fragmento e
 	// corta o caminho (ex.: C:\Servidores\DayZ #1\ord.db abriria outro arquivo).
