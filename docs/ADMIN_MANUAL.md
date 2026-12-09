@@ -24,7 +24,7 @@ O ToxicLoopZ opera a partir de dois executáveis Go independentes e sem dependê
 | Componente | Caminho Padrão | Função |
 | :--- | :--- | :--- |
 | **`ordd.exe`** | `C:\Program Files\ToxicLoopZ\ordd.exe` | Daemon principal registrado no Windows SCM como serviço **`ToxicLoopZDaemon`** (conta virtual `NT SERVICE\ToxicLoopZDaemon`). Supervisiona instâncias, gerencia a fila SteamCMD, expõe o Named Pipe local (`\\.\pipe\ord`) e serve a API HTTP + painel web React embutido (`web/dist`). |
-| **`ord.exe`** | `C:\Program Files\ToxicLoopZ\ord.exe` | CLI administrativa do dia a dia. Conecta-se por padrão ao pipe local (`\\.\pipe\ord`) ou remotamente via HTTPS (`--api-url` + variável `ORD_CLI_API_KEY`). |
+| **`ord.exe`** | `C:\Program Files\ToxicLoopZ\ord.exe` | CLI administrativa do dia a dia. Conecta-se por padrão ao pipe local (`\\.\pipe\ord`) ou remotamente via HTTPS (`--api-url` + chave de API via variável de ambiente). |
 
 Estrutura padrão do diretório de dados (`ORD_DATA_DIR = C:\ToxicLoopZ`):
 
@@ -32,8 +32,9 @@ Estrutura padrão do diretório de dados (`ORD_DATA_DIR = C:\ToxicLoopZ`):
 | :--- | :--- |
 | `C:\ToxicLoopZ\config\ord.toml` | Configuração estática opcional do daemon (bind HTTP, TLS, segredo base JWT, webhook Discord, padrões iniciais). |
 | `C:\ToxicLoopZ\config\master.key.dpapi` | Chave mestra AES-256-GCM protegida pela DPAPI do Windows (cifra senhas RCon, senhas de `serverDZ.cfg` e segredos TOTP). |
-| `C:\ToxicLoopZ\data\ord.db` | Banco SQLite em modo WAL (instâncias, revisões, rascunhos CE, fila de jobs, políticas operacionais e cadeia de auditoria). |
+| `C:\ToxicLoopZ\data\ord.db` | Banco SQLite em modo WAL com `synchronous(FULL)` (instâncias, revisões, rascunhos CE, fila de jobs, políticas operacionais e cadeia de auditoria híbrida SHA-256/`hmac-sha256:`). |
 | `C:\ToxicLoopZ\depot\` | Depósito central versionado de mods do Workshop e mods locais (`local_<slug>`), compartilhado via *junctions* NTFS. |
+| `C:\ToxicLoopZ\imports\` | Pasta dedicada e exclusiva para entrada de mods locais antes de acionar a importação pelo painel ou CLI. |
 | `C:\ToxicLoopZ\instances\<slug>\` | Diretório isolado de cada instância (`server\`, `configs\serverDZ.cfg`, `profiles\`, `backups\`, `wipes\`). |
 | `C:\ToxicLoopZ\maps\` | Imagens customizadas de mapas enviadas pelo painel (`<mapa>.png` / `.jpg` / `.webp`). |
 | `C:\ToxicLoopZ\steamcmd\steamcmd.exe` | Instalação dedicada do SteamCMD. |
@@ -47,7 +48,7 @@ Cada usuário pode possuir um **papel global** (válido em todo o painel e todas
 
 | Papel | Escopo Típico | Permissões Principais |
 | :--- | :--- | :--- |
-| **`Viewer`** | Global ou Instância | Leitura de visão geral, instâncias, logs (`.rpt`, `.log`, `.adm`), lista de jogadores (**sem** IP e GUID), console em modo somente leitura (com redação de IPs/GUIDs), histórico/diff de configuração, backups/wipes e leitura completa do Editor de Conteúdo (Loot, Validador, Saúde da Economia, Definições, Economy Core, Clima, Territórios e Spawns). |
+| **`Viewer`** | Global ou Instância | Leitura de visão geral, instâncias, logs REST (`GET /v1/instances/{id}/logs`, inclusive `follow=1`) e console WebSocket em modo somente leitura com **redação automática de IPv4, IPv6 e GUIDs**, lista de jogadores (**sem** IP e GUID), jobs filtrados apenas às instâncias autorizadas, histórico/diff de configuração, backups/wipes e leitura completa do Editor de Conteúdo (Loot, Validador, Saúde da Economia, Definições, Economy Core, Clima, Territórios e Spawns). |
 | **`Moderator`** | Global ou Instância | Tudo de `Viewer` + iniciar (`start`), parar graciosamente (`stop` sem `--force`) e reiniciar (`restart`) a instância; ver IP e GUID de jogadores; enviar comandos BattlEye RCon no console ao vivo; consultar atualizações de mods da instância (`POST /v1/instances/{id}/mods/check`). |
 | **`Admin`** | Global ou Instância | Tudo de `Moderator` + editar configurações da instância e trocar missão (`set-mission`), criar/restaurar backups, executar `wipe`/`wipe-undo`, `cleanup`, `deploy` e `relink`, gerenciar mods da instância (`add`, `remove`, `reorder`, `pin`, `sync`), editar/validar/corrigir/publicar/reverter rascunhos da Central Economy. Com **Admin Global**: visualizar `/ops/audit` (`GET /v1/audit`, `GET /v1/audit/verify`), `/ops/services` (`GET /v1/service/status`, `GET /v1/service/config`), cancelar jobs da fila, rodar GC do depósito, gerenciar imagens/tamanhos de mapas e ajustar agendamento de checagens SteamCMD (`PUT /v1/updates/schedule`, `POST /v1/updates/check`). |
 | **`Owner`** | Global | Controle total do servidor + criar e excluir instâncias (`POST /v1/instances`, `DELETE /v1/instances/{id}`), autenticar conta Steam (`POST /v1/steam/auth`), gerenciar usuários, papéis e API keys (`/v1/auth/*`), editar/restaurar políticas operacionais dos subsistemas (`PUT /v1/service/config`), pausar/retomar subsistemas internos e reiniciar/parar o próprio `ToxicLoopZDaemon` (`/ops/services`). |
@@ -84,7 +85,9 @@ Em acessos remotos pelo painel web (cabeçalho `X-Ord-OTP`), ações críticas e
 ### 2.1 Isolamento Estrito entre `ToxicLoopZDaemon` e `DayZServer_x64.exe`
 - O `DayZServer_x64.exe` **não morre** quando o serviço `ToxicLoopZDaemon` é parado, atualizado ou reiniciado.
 - Você pode atualizar `ordd.exe` e reiniciar `ToxicLoopZDaemon` com jogadores conectados sem derrubar nenhuma partida. Ao subir novamente, o daemon reconcilia os PIDs em execução, reconecta o broker BattlEye RCon e retoma o monitoramento automaticamente.
-- Apenas um desligamento/reinício real do sistema operacional Windows aciona o evento `PRESHUTDOWN` do serviço para encerrar as instâncias de forma limpa (`#lock` + `#shutdown`).
+- No encerramento do serviço (`Stop`), o daemon impõe um prazo duro de **20 segundos** para concluir o fechamento limpo de `ord.db` e encerrar sem ficar preso em `STOP_PENDING`, mantendo `DayZServer_x64.exe` intacto. No reinício próprio (`restart-self`), o helper destacado aguarda a parada e reinicia o serviço numa janela de até **120 segundos**.
+- Apenas um desligamento/reinício real do sistema operacional Windows aciona o evento `PRESHUTDOWN` do serviço para encerrar as instâncias de forma limpa (`#lock` + `#shutdown`), gravando `stop_reason = host_preshutdown` e **preservando `desired_state`** para que as instâncias voltem automaticamente quando o host religar (ao contrário de paradas manuais, que zeram `desired_state`).
+- **Isolamento de ambiente e credenciais em processos filhos:** ao iniciar `DayZServer_x64.exe` ou `steamcmd.exe`, o daemon filtra automaticamente todas as variáveis de ambiente com prefixo `ORD_*`. Na autenticação Steam, a senha e o código Steam Guard são enviados exclusivamente via `stdin`, nunca expostos na linha de comando do processo.
 
 ### 2.2 Rascunho vs. Publicação na Central Economy e `types.bin`
 - **Toda edição no Editor de Conteúdo acontece primeiro no rascunho (`draft` no `ord.db`)**, nunca alterando diretamente `mpmissions/` enquanto você edita.
@@ -98,9 +101,9 @@ Em acessos remotos pelo painel web (cabeçalho `X-Ord-OTP`), ações críticas e
 - O `refresh_token` trafega apenas no cookie `ord_refresh` (`HttpOnly`, `SameSite=Strict`, `Path=/api/auth`, `Secure` sob HTTPS), emitido **sem `Max-Age` ou `Expires`**. Ao fechar completamente o navegador, a sessão encerra.
 - Sempre que o `ToxicLoopZDaemon` inicia (ou o servidor Windows reinicia), o daemon **revoga todos os refresh tokens anteriores no banco** e deriva uma nova chave efêmera de assinatura JWT para aquele boot. Todos os operadores precisarão autenticar novamente após um reinício do daemon/host.
 
-### 2.4 Acesso Remoto Seguro (Tailscale / MagicDNS / HTTPS)
+### 2.4 Acesso Remoto Seguro (Tailscale / Cloudflare Tunnel / HTTPS)
 - **Nunca abra a porta da API HTTP (`8740`) nem portas RCon no roteador/NAT público.** O BattlEye RCon permanece sempre vinculado a `127.0.0.1` e protegido por regra explícita de bloqueio externo no Windows Firewall.
-- Para administrar o painel fora da máquina sem expor portas na internet:
+- **Opção A — Tailscale + MagicDNS:**
   1. Mantenha `api_bind = "127.0.0.1:8740"` em `C:\ToxicLoopZ\config\ord.toml`.
   2. Instale o **Tailscale** no servidor Windows e nos dispositivos dos administradores, ativando **MagicDNS** e certificados HTTPS na tailnet.
   3. Publique o loopback local apenas para sua tailnet com TLS automático:
@@ -108,6 +111,10 @@ Em acessos remotos pelo painel web (cabeçalho `X-Ord-OTP`), ações críticas e
      tailscale serve --bg 8740
      ```
   4. Acesse pelo endereço HTTPS MagicDNS da máquina (`https://<nome-do-host>.<sua-tailnet>.ts.net`). Como a conexão chega via `127.0.0.1` com `X-Forwarded-Proto: https`, o `ordd` marca automaticamente o cookie `ord_refresh` como `Secure` e registra o IP real do cliente na auditoria.
+- **Opção B — Cloudflare Tunnel (`cloudflared`) com Proxy Confiável:**
+  - Quando o painel for exposto atrás de um Cloudflare Tunnel local, defina a variável de ambiente **`ORD_TRUSTED_PROXY=cloudflare`** no serviço `ToxicLoopZDaemon`.
+  - Com essa flag ativa, o daemon resolve o IP real do cliente a partir do cabeçalho **`CF-Connecting-IP`** para registros de auditoria e rate-limit de login/TOTP, rejeitando falsificações de `X-Forwarded-For` vindas de origens não confiáveis. Sem `ORD_TRUSTED_PROXY=cloudflare`, cabeçalhos de proxy de clientes externos são ignorados.
+- **Redação automática de logs para `Viewer`:** tanto o console WebSocket (`/api/instances/{id}/console/ws`) quanto o endpoint REST de leitura/streaming de logs (`GET /v1/instances/{id}/logs`, inclusive com `follow=1`) mascaram automaticamente **IPv4, IPv6 e GUIDs** linha a linha para qualquer papel inferior a `Moderator`.
 
 ---
 
@@ -132,7 +139,7 @@ Para saída estruturada JSON ou reparo seguro automático de *junctions* em inst
 
 | Nível | Código de Saída | Significado e Ação Recomendada |
 | :--- | :---: | :--- |
-| **`ok`** | `0` | Verificação íntegra (`master_key` DPAPI, `migrations` em dia, `audit_chain` íntegra, `data_dir_acl` restrita, `junctions` válidas, binários presentes). |
+| **`ok`** | `0` | Verificação íntegra (`master_key` DPAPI, `migrations` em dia — 10 migrações até `00010_stop_reason.sql`, `audit_chain` íntegra na verificação híbrida SHA-256 histórico + novos registros assinados com `hmac-sha256:`, `data_dir_acl` restrita, `junctions` válidas, binários presentes). |
 | **`fixed`** | `0` | Usado com `--fix`: problema seguro reparado na hora (ex.: *junctions* recriadas em instância parada). |
 | **`warn`** | `0` | Atenção operacional sem queda imediata: disco com `< 10%` livre (`disk`), ACL aberta a usuários comuns (`data_dir_acl`), subsistema pausado em memória (`subsystems_paused`), `<shutdown>1` em `db/messages.xml` (`messages_xml`), boot consumindo `> 70%` do `ready_timeout` (`ready_timeout`), alterações pendentes de restart (`config_pending`), regra Allow genérica no Firewall sem bloqueio RCon (`firewall_generic`) ou *junctions* divergentes com instância rodando (serão recriadas no próximo boot). |
 | **`error`** *(falha)* | `1` | Falha crítica que exige ação antes de operar: chave mestra ausente/ilegível (`master_key`), migrações pendentes (`migrations`), quebra na cadeia de auditoria (`audit_chain`), `DayZServer_x64.exe` ou `BEServer_x64.dll` ausente (`server_bin` / `battleye`), *junctions* quebradas com instância parada (`junctions`) ou instância travada em `crash_loop`. |
@@ -151,15 +158,20 @@ Stop-Service ToxicLoopZDaemon
 Copy-Item -Force .\ordd.exe 'C:\Program Files\ToxicLoopZ\ordd.exe'
 Copy-Item -Force .\ord.exe  'C:\Program Files\ToxicLoopZ\ord.exe'
 
-# 3. Aplique eventuais migracoes novas no ord.db antes de subir
+# 3. Aplique eventuais migracoes novas no ord.db antes de subir (obrigatorio quando houver migracao nova; 10 migracoes ate 00010_stop_reason.sql)
 & 'C:\Program Files\ToxicLoopZ\ordd.exe' migrate up
 
-# 4. Inicie novamente o servico e valide a saude geral
+# (Opcional) Reaplicar de forma idempotente binPath, conta de servico, PRESHUTDOWN, recuperacao e DACL:
+# & 'C:\Program Files\ToxicLoopZ\ordd.exe' service install
+
+# 4. Inicie novamente o servico e valide a saude geral (incluindo audit_chain hibrida SHA-256/hmac-sha256:)
 Start-Service ToxicLoopZDaemon
 & 'C:\Program Files\ToxicLoopZ\ordd.exe' doctor
 ```
 
-> **Pelo Painel Web (`/ops/services`):** Caso os binários já estejam atualizados (ou você queira apenas reiniciar o daemon para limpar subsistemas pausados), um `Owner` com TOTP pode clicar em **Reiniciar Serviço** em **Operação → Serviços**. O daemon devolve `202 Accepted`, aciona o helper destacado `restart-self` e reconecta automaticamente quando o novo PID assume.
+> **Pelo Painel Web (`/ops/services`):** Caso os binários já estejam atualizados (ou você queira apenas reiniciar o daemon para limpar subsistemas pausados), um `Owner` com TOTP pode clicar em **Reiniciar Serviço** em **Operação → Serviços**. O daemon devolve `202 Accepted`, aciona o helper destacado `restart-self` (janela de `120 s` com prazo duro de `20 s` no `Stop` do daemon) e reconecta automaticamente quando o novo PID assume.
+>
+> **Idempotência de `ordd.exe service install`:** executar `service install` quando o serviço `ToxicLoopZDaemon` já existe é seguro e não derruba `DayZServer_x64.exe`; o comando reaplica `binPath`, conta `NT SERVICE\ToxicLoopZDaemon`, suporte a `PRESHUTDOWN`, política de recuperação e DACL de serviço/diretórios.
 
 ---
 
@@ -171,6 +183,15 @@ Start-Service ToxicLoopZDaemon
 > - Ao acompanhar logs longos com `ord.exe instance logs <slug> -f` ou deploys com `--wait` via RDP, evite deixar texto selecionado na janela do PowerShell ou desative *QuickEdit* nas propriedades do terminal administrativo.
 
 Comandos essenciais do ciclo de vida de uma instância (`<slug>`, ex.: `chernarus_1`):
+
+> **Operações assíncronas e escopo de jobs:** `start`, `stop` e `restart` operam de forma assíncrona na API, retornando `202 Accepted` com o `job_id` correspondente para acompanhamento em tempo real sem travar requisições HTTP. Em `GET /v1/jobs` e na tela **Fila**, cada usuário enxerga apenas os jobs pertencentes às instâncias para as quais possui permissão.
+>
+> **Pré-checagem antes de atualizar ou reimplantar (`InstanceDetail`):** no painel web, antes de confirmar **Aplicar atualização** ou **Reimplantar**, o sistema abre um diálogo de pré-checagem (`GET /v1/instances/{id}/updates/precheck`) que valida:
+> 1. **Fila SteamCMD:** se está livre, ocupada por outro download ou pausada;
+> 2. **Saúde RCon:** status sanitizado da conexão BattlEye RCon (sem expor credenciais);
+> 3. **Espaço livre em disco:** emite aviso quando o volume da instância possui menos de **5 GiB** livres.
+>
+> Se houver pendência crítica (como fila SteamCMD pausada ou ocupada), o botão de confirmação fica bloqueado para evitar parar a instância sem necessidade.
 
 ```powershell
 # Inspecionar status, PID, portas, missao ativa, crashes e diagnostico do ultimo boot
@@ -262,12 +283,13 @@ No seletor superior de área, alterne para **Conteúdo** e escolha a instância 
    - **Itens Pendentes (Validador & Economy Core):** permite marcar achados não sintáticos como **Pendente** individualmente ou em lote (**Pendente semelhantes**) para liberar a publicação; erros de sintaxe XML/JSON (`syntax`) **nunca** podem ser adiados.
 5. **Clima (`/content/:slug/weather`):**
    - Editor guiado de `cfgweather.xml` (*overcast*, *fog*, *rain*, *wind*, *storm* e *snowfall*) com explicações inline de cada parâmetro e pré-visualização XML ao vivo antes de salvar no rascunho.
-6. **Configs da Missão (`/content/:slug/configs`):**
-   - Permite editar arquivos `.json` e `.xml` secundários da pasta da missão com validação sintática estrita antes de gravar no rascunho.
+6. **Configs da Missão (`/content/:slug/configs`) e Travas de Segurança do Editor:**
+   - Permite editar arquivos secundários permitidos da pasta da missão com validação sintática estrita antes de gravar no rascunho.
+   - **Travas de proteção do editor:** diretórios `storage_*` e `profiles` são sempre bloqueados; apenas extensões na *allowlist* (`.xml`, `.json`, `.c`, `.txt`) com codificação **UTF-8 válida** são aceitas; o tamanho máximo de arquivo é controlado por `content_max_file_mb` (**padrão: 50 MiB**).
    - Arquivos que já possuem editor estruturado próprio (como `db/types.xml`, `cfggameplay.json`, `cfgweather.xml`, `cfgeconomycore.xml`, `env/*_territories.xml`, etc.) são bloqueados no editor bruto e oferecem link direto para o editor correto.
 7. **Spawns no Mapa (`/content/:slug/map`) e Ambiente e Territórios (`/content/:slug/territories`):**
    - Ambos utilizam coordenadas métricas DayZ (`CRS.Simple`: `X` = Leste/Oeste, `Z` = Sul/Norte).
-   - Em **Spawns no Mapa**, um `Admin` global pode configurar o **lado do mundo (m)** (`world_size`) e clicar em **Enviar imagem / Trocar imagem** para enviar uma imagem quadrada do mapa inteiro (**PNG, JPEG ou WebP, até 32 MB**, com o norte para cima). A imagem fica salva localmente no servidor e passa a aparecer automaticamente tanto em **Spawns no Mapa** quanto em **Ambiente e Territórios**.
+   - Em **Spawns no Mapa**, um `Admin` global pode configurar o **lado do mundo (m)** (`world_size`) e clicar em **Enviar imagem / Trocar imagem** para enviar uma imagem quadrada do mapa inteiro (**PNG, JPEG ou WebP, até 32 MiB**, validada por *magic bytes* e gravada em streaming de forma atômica). A imagem fica salva localmente no servidor e passa a aparecer automaticamente tanto em **Spawns no Mapa** quanto em **Ambiente e Territórios**.
    - Em **Ambiente e Territórios**, filtre camadas por espécie/arquivo (`env/*_territories.xml`), inspecione raios `r` e densidades `smin`/`smax`/`dmin`/`dmax`, posicione zonas clicando no mapa e salve no rascunho.
 
 ---
@@ -297,7 +319,13 @@ Apenas **`Owner`** pode editar ou restaurar as políticas operacionais, que entr
   1. **Mod sem vínculo:** exclusão direta do diretório no depósito e do registro no banco.
   2. **Mod vinculado a instância parada:** exibe modal listando as instâncias afetadas exigindo confirmação explícita (`force_unlink=true`) para desvincular e remover.
   3. **Mod vinculado a instância rodando:** bloqueado com `409 Conflict`, preservando `DayZServer_x64.exe` intacto.
-- **Operações de mods e junctions:** suporte a junctions físicas `@<NomeDoMod>`, ação **Recriar Links** (`POST /v1/instances/{id}/relink`), **Reparar Mod** via SteamCMD e inclusão de mods locais com derivação automática de slug.
+- **Operações de mods e junctions:** suporte a junctions físicas `@<NomeDoMod>`, ação **Recriar Links** (`POST /v1/instances/{id}/relink`) e **Reparar Mod** via SteamCMD (executado sob trava com a instância parada).
+- **Importação de Mods Locais (regra obrigatória `<ORD_DATA_DIR>\imports\`):**
+  - Por segurança, mods locais só podem ser importados a partir de subpastas estritamente contidas dentro de **`<ORD_DATA_DIR>\imports\`** (por exemplo, `C:\ToxicLoopZ\imports\MeuModLocal`).
+  - **Passo a passo:**
+    1. Copie a pasta do mod local (contendo `addons\` e eventuais `.bikey`) para dentro de `C:\ToxicLoopZ\imports\<NomeDoMod>`.
+    2. Acione a importação pelo painel (`/ops/depot`) ou pela CLI informando o caminho dentro de `imports\`.
+  - Qualquer tentativa de importar diretórios fora de `imports\` ou contendo *symlinks*/*junctions* apontando para fora dessa raiz é rejeitada com erro **`400 Bad Request`**.
 - **Migração do Omega Manager e exclusão de instâncias:** em **Operação → Instâncias**, o assistente de migração inspeciona (`PreviewOmega`) e importa (`ImportOmega`, com TOTP) instâncias existentes sem expor credenciais. Ao excluir uma instância, a opção **`purge_files`** vem desmarcada por padrão e exige confirmação explícita + TOTP para remover a pasta física da instância (sem seguir *junctions* do depósito).
 
 ---
@@ -380,3 +408,15 @@ Se o `Owner` ou qualquer operador perder a senha ou o dispositivo autenticador T
 ```
 
 Todas as três operações ficam registradas na cadeia de auditoria (`audit_logs` com `actor_type = local_cli`).
+
+---
+
+### 4.5 Códigos HTTP Operacionais no Painel e na API (`412`, `413` e `429`)
+
+Ao operar o Editor de Conteúdo, uploads de mapas, console ao vivo ou streaming de logs, o daemon aplica proteções explícitas que podem retornar os códigos abaixo:
+
+| Código | Causa Provável | Ação Recomendada |
+| :---: | :--- | :--- |
+| **`412 Precondition Failed`** | O rascunho da Central Economy (`draft_rev` / `If-Match`) foi alterado por outra aba ou operador desde que você abriu o arquivo. | Recarregue a página para obter a revisão mais recente do rascunho, revise as alterações e salve novamente. |
+| **`413 Payload Too Large`** | O arquivo enviado ultrapassa o limite configurado (`content_max_file_mb`, padrão **50 MiB** para arquivos de conteúdo; **32 MiB** para imagens de mapa PNG/JPEG/WebP). | Reduza o tamanho do arquivo/imagem ou, no caso de arquivos legítimos da missão, ajuste `content_max_file_mb` em `ord.toml` antes de reenviar. |
+| **`429 Too Many Requests`** | Foi atingido o teto simultâneo de conexões WebSocket (padrão: `8` por usuário / `16` por instância), streams de log `follow=1` (`4` por usuário / `8` por instância), uploads concorrentes (`4` simultâneos) ou o *rate-limit* de login/TOTP. | Feche abas extras com console/logs abertos ou aguarde alguns segundos antes de repetir o upload ou login. |

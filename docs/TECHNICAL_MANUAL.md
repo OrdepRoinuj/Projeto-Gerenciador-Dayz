@@ -1,6 +1,6 @@
-# Manual Técnico — ToxicLoopZ
+# Manual Técnico — ToxicLoopZ (`v1.0.0-alpha.4`)
 
-Referência arquitetural, mapa de pacotes (alinhado ao `REPO_MAP.md`), invariantes internos, identidade **ORD Modding** (`internal/alerts/alerts.go`, `internal/service/service_windows.go`, `cmd/ordd/main.go`) e procedimentos de build/SemVer do **ToxicLoopZ** (`ordd.exe`, `ord.exe` e `ord-web`).
+Referência arquitetural pós-auditoria (ondas C1–C11 e M1–M4), mapa de pacotes (alinhado ao `REPO_MAP.md`), invariantes internos, identidade **ORD Modding** (`internal/alerts/alerts.go`, `internal/service/service_windows.go`, `cmd/ordd/main.go`) e procedimentos de build/SemVer do **ToxicLoopZ** (`ordd.exe`, `ord.exe` e `ord-web`).
 
 ---
 
@@ -18,13 +18,13 @@ Referência arquitetural, mapa de pacotes (alinhado ao `REPO_MAP.md`), invariant
 | ADR | Decisão Arquitetural | Implementação e Garantias no Código |
 | :--- | :--- | :--- |
 | **ADR-01** | **Binário único em Go puro com SPA embutida** | Compilação com `CGO_ENABLED=0` (`modernc.org/sqlite`). `web/embed.go` embarca `web/dist` via `//go:embed all:dist` servido por `internal/api/spa.go`. Dois binários independentes: `ordd.exe` (daemon/serviço Windows + comandos offline administrativos) e `ord.exe` (CLI operacional via Named Pipe `\\.\pipe\ord` ou HTTPS). |
-| **ADR-02** | **SQLite em modo WAL com pools separados e `sqlc`** | `internal/store` abre `ord.db` em `journal_mode=WAL`, `foreign_keys=ON` e `busy_timeout`, separando `Store.Write` (`MaxOpenConns=1`, transações serializadas via `Store.InTx`) e `Store.Read` (leituras concorrentes sem bloquear escritores). Queries tipadas em `internal/store/dbq` e migrações SQL obrigatórias antes de aceitar tráfego. |
-| **ADR-03** | **Isolamento estrito de processos e privilégio mínimo** | `ToxicLoopZDaemon` roda sob a conta virtual `NT SERVICE\ToxicLoopZDaemon` (nunca `LocalSystem`). Processos `DayZServer_x64.exe` são desacoplados do ciclo de vida do daemon: parar, atualizar ou reiniciar `ordd.exe` (inclusive via helper destacado `ordd restart-self --wait-pid` autorizado por DACL mínima no SCM) não encerra partidas ativas; no boot, o supervisor reconcilia instâncias por `PID` + `pid_started_at`. O desligamento limpo do SO é tratado via `SERVICE_ACCEPT_PRESHUTDOWN`. |
-| **ADR-04** | **Identidade Argon2id, cofre DPAPI/AES-256-GCM e Step-Up TOTP** | Senhas de usuários com hash **Argon2id** (`internal/auth`). Segredos operacionais (`rcon_password`, `admin_password`, `password`, `totp_secret`) são cifrados com **AES-256-GCM** (`secrets.Box`), cuja chave mestra de 32 bytes reside em `config\master.key.dpapi` protegida pela **DPAPI do Windows** e ACL restrita (`internal/secrets`, `internal/acl`). Rotas destrutivas/sensíveis exigem TOTP no cabeçalho `X-Ord-OTP` (`authz.go` → `stepUp`); API keys (`ord_sk_...`, salvas apenas por hash) nunca satisfazem MFA. |
-| **ADR-05** | **Zero vazamento de segredos e cadeia de auditoria verificável** | Segredos nunca retornam na API, logs ou diffs. `internal/audit` grava `audit_logs` append-only em que cada linha armazena `hash = SHA-256(prev_hash || canonical_json)` (primeira linha com `prev_hash` de 64 zeros), removendo chaves sensíveis via `scrub` e validando integridade ponta a ponta em `audit.Verify`. Políticas não sensíveis vivem em `daemon_settings` (`ord.db`), nunca reescrevendo `ord.toml` (que pode conter segredos). |
-| **ADR-06** | **Broker BattlEye RCon em memória + WebSockets com redação RBAC** | `internal/rcon.Broker` mantém ring buffer limitado por instância (`MaxBrokerEvents = 500`, `MaxBrokerBytes = 256 KB`) com publicação não bloqueante e sinalização de `dropped`. WebSockets (`/api/events`, `/api/instances/{id}/console/ws`, `/api/steamcmd/console/ws`) autenticam pelo primeiro frame JSON `{type:"auth", token}` (evitando JWT em query string/logs) e aplicam redação automática de IPs/GUIDs para perfis `Viewer`. |
-| **ADR-07** | **Escrita atômica em disco e rascunhos com concorrência otimista** | Arquivos críticos (`configs\serverDZ.cfg` e publicações em `mpmissions/`) são gravados em temporário no mesmo diretório, sincronizados (`f.Sync()`) e promovidos via `MoveFileExW` com `MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH` (`atomic_windows.go`, `replace_windows.go`). Edições da Central Economy operam sobre rascunhos em `ord.db` controlados por `draft_rev` e diff three-way (`base_sha256` vs. disco vs. rascunho). |
-| **ADR-08** | **Semântica estrita de erros HTTP e proteção de estado na UI** | O cliente frontend (`web/src/api.ts`) diferencia falhas reais de autenticação (`401`/`403` no refresh → limpa token e redireciona ao login; `403` com `TOTP` → abre modal `withOTP` preservando o formulário) de falhas transitórias (`5xx`/erro de rede → retorna `"unavailable"` / `503` sem derrubar a sessão ativa) e conflitos de revisão/operação (`409 Conflict`). |
+| **ADR-02** | **SQLite em modo WAL com pools separados e `sqlc`** | `internal/store` abre `ord.db` em `journal_mode=WAL`, `foreign_keys=ON` e `busy_timeout(5000)`, separando `Store.Write` (`MaxOpenConns=1`, `synchronous(FULL)`, `journal_size_limit(67108864)`, transações `BEGIN IMMEDIATE` via `Store.InTx`) e `Store.Read` (pool fixo em `4` conexões com `query_only(1)` e `cache_size(-1024)`). Executa `PRAGMA optimize` no shutdown e `PRAGMA wal_checkpoint(TRUNCATE)` na manutenção diária. Queries tipadas em `internal/store/dbq` e 10 migrações SQL versionadas (`00001_init.sql` a `00010_stop_reason.sql`). |
+| **ADR-03** | **Isolamento estrito de processos e privilégio mínimo** | `ToxicLoopZDaemon` roda sob a conta virtual `NT SERVICE\ToxicLoopZDaemon` (nunca `LocalSystem`). Processos `DayZServer_x64.exe` são desacoplados do ciclo de vida do daemon: parar, atualizar ou reiniciar `ordd.exe` (via `restart-self` com janela `120 s` e prazo duro `DefaultStopTimeout = 20 s` no `Stop`) não encerra partidas ativas; no boot, o supervisor reconcilia instâncias por `PID` + `pid_started_at` e respeita `stop_reason` (`host_preshutdown` preserva `desired_state`). Processos filhos recebem ambiente filtrado (`proc.FilteredEnv` sem `ORD_*`). O desligamento limpo do SO é tratado via `SERVICE_ACCEPT_PRESHUTDOWN`. |
+| **ADR-04** | **Identidade Argon2id, cofre DPAPI/AES-256-GCM e Step-Up TOTP** | Senhas de usuários com hash **Argon2id** (`internal/auth`), rate-limit/lockout em `ratelimit.go` e suporte a `ORD_TRUSTED_PROXY=cloudflare`. Segredos operacionais (`rcon_password`, `admin_password`, `password`, `totp_secret`) são cifrados com **AES-256-GCM** (`secrets.Box`), cuja chave mestra de 32 bytes reside em `config\master.key.dpapi` protegida pela **DPAPI do Windows** e ACL restrita (`internal/secrets`, `internal/acl`). Rotas destrutivas/sensíveis exigem TOTP no cabeçalho `X-Ord-OTP` (`authz.go` → `stepUp`); API keys (`ord_sk_...`, salvas apenas por hash) nunca satisfazem MFA. |
+| **ADR-05** | **Zero vazamento de segredos e cadeia de auditoria híbrida HMAC** | Segredos nunca retornam na API, logs, `argv` ou diffs. `internal/audit` grava `audit_logs` append-only assinando novos registros com `hmac-sha256:<hex>` usando subchave de 32 bytes derivada da `master_key` via **HKDF-SHA256** (`DeriveKey`), mantendo verificação retrocompatível para registros históricos SHA-256 e bloqueando downgrade pós-primeiro registro HMAC (`audit.Verify`). Políticas não sensíveis vivem em `daemon_settings` (`ord.db`), nunca reescrevendo `ord.toml`. |
+| **ADR-06** | **Broker BattlEye RCon, WebSockets com redação RBAC e limites** | `internal/rcon.Broker` mantém ring buffer limitado por instância (`MaxBrokerEvents = 500`, `MaxBrokerBytes = 256 KB`) com publicação não bloqueante e sinalização de `dropped`. WebSockets (`/api/events`, `/api/instances/{id}/console/ws`, `/api/steamcmd/console/ws`) autenticam pelo primeiro frame JSON `{type:"auth", token}`, aplicam limites por principal e por instância (`ws_limit.go`) e redigem IPs/GUIDs para `Viewer` (assim como logs REST `GET /v1/instances/{id}/logs`). |
+| **ADR-07** | **Escrita atômica em disco e rascunhos com concorrência otimista** | Arquivos críticos (`configs\serverDZ.cfg`, imagens de mapa e publicações em `mpmissions/`) são gravados em temporário no mesmo diretório, sincronizados (`f.Sync()`) e promovidos via `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH`). Edições da Central Economy operam sobre rascunhos em `ord.db` controlados por `draft_rev` (`If-Match` / `ETag` → `412`), diff three-way e upload bruto em streaming sob `http.MaxBytesReader` + semáforo de concorrência (`429`). |
+| **ADR-08** | **Semântica estrita de erros HTTP e proteção de estado na UI** | O cliente frontend (`web/src/api.ts`) diferencia falhas reais de autenticação (`401`/`403` no refresh → limpa token e redireciona ao login; `403` com `TOTP` → abre modal `withOTP` preservando o formulário), conflitos/precondições (`409 Conflict`, `412 Precondition Failed`), excesso de carga/concorrência (`413 Payload Too Large`, `429 Too Many Requests`), operações assíncronas (`202 Accepted` + `job_id`) e falhas transitórias (`5xx`/rede → `"unavailable"` sem derrubar a sessão ativa). |
 | **ADR-09** | **Portões de qualidade estritos e orçamento de memória (`< 40 MB`)** | Todo código passa por `gofmt`, `golangci-lint`, `go test -race ./...`, `tsc -b`, `Vitest` e `vite build`. Arquivos grandes de missão (`mapgrouppos.xml` > 10 MB, `areaflags.map` de 75–84 MiB) são processados por streaming (`xml.Decoder.RawToken`) e acesso aleatório (`io.ReaderAt`), mantendo o heap privado de `ordd.exe` dentro do orçamento de `MemoryBudgetMB = 40`. |
 
 ---
@@ -37,10 +37,10 @@ Referência arquitetural, mapa de pacotes (alinhado ao `REPO_MAP.md`), invariant
 | :--- | :--- | :--- |
 | `main` (`ord`) | `cmd/ord` | Ponto de entrada enxuto da CLI administrativa `ord.exe`; delega a árvore de comandos para `internal/cli/ordcmd`. |
 | `main` (`ordd`) | `cmd/ordd` | Ponto de entrada do daemon `ordd.exe`: subcomandos `run`, `migrate`, `service` (incluindo `restart-self`), `doctor`, `firewall`, `auth`, `secrets` e `tls`, preparação de ACLs (`serviceprep.go`), rotação efêmera de segredo JWT e invalidação de sessões no boot. |
-| `api` | `internal/api` | Servidor HTTP/Named Pipe, tabela declarativa de políticas RBAC+MFA (`authz.go`, validada por `TestEveryRouteHasPolicy`), handlers `/api/auth/*` e `/v1/*`, WebSockets (`/api/events`, console de instância e console SteamCMD), controle de serviço/políticas (`service.go`), cliente HTTP/Pipe da CLI (`client.go`) e servidor da SPA (`spa.go`). |
-| `audit` | `internal/audit` | Log de auditoria append-only encadeado por SHA-256 (`Record`, `Hash`, `scrub` de metadados sensíveis e verificação completa da cadeia em `Verify`). |
-| `auth` | `internal/auth` | Hashing de senhas com Argon2id, emissão/validação de JWT (`HS256` estrito), famílias rotativas de refresh tokens com detecção de reuso, API keys (`ord_sk_...`), matrícula/validação TOTP e lockout progressivo por falhas de login. |
-| `backup` | `internal/backup` | Criação de backups consistentes (instância parada) ou `best_effort` (`--online`), agendador `backup_cron` (pausável pelo subsistema `maintenance`), restauração segura com snapshot `pre_restore` automático, `wipe` (`full`/`world`), `wipe-undo` e `cleanup` de logs/dumps/wipes. |
+| `api` | `internal/api` | Servidor HTTP/Named Pipe (`ReadHeaderTimeout` 10 s, `ReadTimeout` 30 s, `clearReadDeadline`), tabela declarativa de políticas RBAC+MFA (`authz.go`, validada por `TestEveryRouteHasPolicy`), limites de streams/WS (`ws_limit.go`), checagem de disco (`disk_windows.go`/`disk_other.go`), handlers `/api/auth/*` e `/v1/*` (incluindo upload bruto `application/octet-stream`, `updates/precheck`, filtro `canSeeJob` em `jobs.go` e redação de logs REST em `settings.go`), WebSockets, controle de serviço/políticas (`service.go`), cliente HTTP/Pipe da CLI (`client.go`) e SPA (`spa.go`). |
+| `audit` | `internal/audit` | Log de auditoria append-only com cadeia híbrida assinada via HMAC-SHA256 (`DeriveKey` HKDF-SHA256 a partir de `master_key`, formato `hmac-sha256:<hex>`), retrocompatibilidade para registros históricos SHA-256, `scrub` de metadados sensíveis e verificação com proteção anti-downgrade em `Verify`. |
+| `auth` | `internal/auth` | Hashing de senhas com Argon2id, emissão/validação de JWT (`HS256` estrito), famílias rotativas de refresh tokens com detecção de reuso, API keys (`ord_sk_...`), matrícula/validação TOTP e rate-limit/lockout progressivo (`ratelimit.go`). |
+| `backup` | `internal/backup` | Criação de backups consistentes (instância parada) ou `best_effort` (`--online`) com SHA-256 em fluxo via `io.MultiWriter` + `f.Sync()` + rename atômico, agendador `backup_cron`, restauração com snapshot `pre_restore`, `wipe` (`full`/`world` com status persistido em `00008_wipes_status.sql`), `wipe-undo` e `cleanup`. |
 | `cli` / `ordcmd` | `internal/cli`, `internal/cli/ordcmd` | Códigos de saída padronizados (`ExitUsage`, `ExitConfig`, `ExitAuth`, `ExitConflict`, `ExitPrecondition`, `ExitSteamCMD`, `ExitError`), leitura segura de segredos no terminal e árvore Cobra completa do `ord.exe` (`instance`, `steam`, `mod`, `depot`, `backup`, `rcon`, `content`). |
 | `config` | `internal/config` | Carregamento unificado de flags, variáveis `ORD_*` e `ord.toml`, validação de limites e resolução dos diretórios padrão (`DataDir`, `DBPath`, `DepotDir`, `InstancesDir`, `SteamCMDPath`). |
 | `content` | `internal/content` | Motor completo da Central Economy [F3]: conjunto virtual rascunho+disco (`fileSet`), resolução da cadeia `cfgeconomycore.xml` (`ce.go`), `types.xml` (`types.go`), validador interativo e autofixes (`validate.go`), Saúde da Economia (`health.go`), leitor binário `areaflags.map` (`areaflags.go`), Definições e *Find usages* (`definitions.go`), Economy Core e *Type Splitter* (`economy_core.go`), Configs secundárias (`configs.go`), Territórios (`territories.go`), Mapas/imagens (`maps.go`), operações XML/JSON (`xmlops.go`, `jsonops.go`) e publicação/histórico/revert (`publish.go`, `draft.go`). |
@@ -52,11 +52,11 @@ Referência arquitetural, mapa de pacotes (alinhado ao `REPO_MAP.md`), invariant
 | `firewall` | `internal/firewall` | Sincronização idempotente de regras do Windows Firewall (`ordd firewall sync`): libera UDP de jogo/query amarrado ao caminho exato do `DayZServer_x64.exe`, bloqueia a porta RCon externamente e restringe a porta da API HTTP a `localsubnet` quando exposta na LAN. |
 | `gamecfg` | `internal/gamecfg` | Renderização determinística e segura contra injeção de `serverDZ.cfg` (`serverdz.go`), `BEServer_x64.cfg` (`battleye.go`) e montagem da linha de comando do `DayZServer_x64.exe` (`cmdline.go`). |
 | `settings` | `internal/settings` | Versionamento transacional de configurações da instância, histórico/diff/restore, descoberta segura de missões (`ListMissions`), troca exclusiva de missão (`SetMission` + `patchServerDZTemplate`) e escrita atômica (`atomic_windows.go`). |
-| `store` / `dbq` | `internal/store`, `internal/store/dbq` | Gerenciamento do SQLite (`store.go`), migrações SQL (`migrations/`), código gerado pelo `sqlc` (`dbq/`), coordenador de locks por instância (`InstanceLocks` em `lock.go`) e provedor dinâmico `OperationalPolicies` (`policies.go`). |
-| `supervisor` / `bootdiag` | `internal/supervisor`, `internal/supervisor/bootdiag` | Máquina de estados das instâncias (`stopped`, `starting`, `running`, `stopping`, `updating`, `crashed`, `crash_loop`), sondas de prontidão/congelamento RCon + A2S, restart por teto de memória (`mem_restart_mb`), avisos progressivos de `#shutdown`, broker de console por instância e classificação heurística de falhas de boot (`bootdiag`). |
+| `store` / `dbq` | `internal/store`, `internal/store/dbq` | Gerenciamento do SQLite (`store.go`: `synchronous(FULL)`, pool leitura 4 conns, `cache_size(-1024)`, `journal_size_limit(67108864)`, `PRAGMA optimize`, `CheckpointTruncate`), 10 migrações SQL (`00001_init.sql` a `00010_stop_reason.sql`), código gerado pelo `sqlc` (`dbq/`), coordenador de locks (`InstanceLocks` em `lock.go`) e `OperationalPolicies` (`policies.go`). |
+| `supervisor` / `bootdiag` | `internal/supervisor`, `internal/supervisor/bootdiag` | Máquina de estados das instâncias (`stopped`, `starting`, `running`, `stopping`, `updating`, `crashed`, `crash_loop`), reconciliação pós-`PRESHUTDOWN` (`stop_reason`), `WithStopped`/`RelinkLocked`, sondas RCon + A2S, `mem_restart_mb`, avisos progressivos de `#shutdown`, broker de console e `bootdiag`. |
 | `updates` | `internal/updates` | Agendador periódico de checagem de atualizações de mods (Workshop API) e DayZ Server, persistência de `mod_check_interval_sec`/`server_check_interval_sec`, coordenação de downloads + janela `ClientUpdateMaxDelay` e execução de `restart_cron`. |
-| `jobs` / `steamcmd` / `mods` / `workshop` | `internal/jobs`, `internal/steamcmd`, `internal/mods`, `internal/workshop` | Fila persistente SQLite com prioridades e cancelamento (`jobs`), worker e wrapper do processo `steamcmd.exe` com streaming de console sanitizado e retentativas (`steamcmd`), lógica de vínculo/ordem/pinagem de mods (`mods`) e cliente da Steam Web API / coleções do Workshop (`workshop`). |
-| `service` / `servicecontrol` | `internal/service`, `internal/servicecontrol` | Integração com o Windows SCM (`install`, `uninstall`, `PRESHUTDOWN`, DACL mínima de `restart-self`) e controlador em memória dos 5 subsistemas pausáveis + resumo cacheado do `doctor` + orquestração de parada/reinício próprio (`servicecontrol`). |
+| `jobs` / `steamcmd` / `mods` / `workshop` | `internal/jobs`, `internal/steamcmd`, `internal/mods`, `internal/workshop` | Fila persistente SQLite com prioridades e cancelamento (`jobs`); wrapper SteamCMD com `RunLogin` via `stdin`, Job Object Windows (`job_windows.go`) e stream sanitizado (`steamcmd`); vínculo/ordem/reparo sob `Sup.WithStopped` e `ImportLocal` restrito a `<ORD_DATA_DIR>\imports\` (`mods`); cliente Workshop API (`workshop`). |
+| `service` / `servicecontrol` | `internal/service`, `internal/servicecontrol` | Integração Windows SCM (`Install` idempotente, `PRESHUTDOWN`, `DefaultStopTimeout = 20 s`, `RestartSelfTimeout = 120 s`, DACL mínima) e controlador de subsistemas + `restart-self` via `windows.ComposeCommandLine` (`servicecontrol`). |
 | `secrets` / `acl` / `tlsgen` | `internal/secrets`, `internal/acl`, `internal/tlsgen` | Cofre AES-256-GCM, proteção DPAPI e rotação transacional de chave mestra (`secrets`); aplicação/inspeção de DACLs Windows (`acl`); geração de certificados TLS autoassinados ECDSA P-256 com SANs locais (`tlsgen`). |
 | `a2s` / `keys` / `logtail` / `netcheck` / `platform` / `proc` / `provision` / `alerts` | `internal/...` | Consultas UDP Source A2S (`a2s`), sincronização de `.bikey` (`keys`), leitura/streaming de logs `.rpt`/`.adm`/`.log` atravesando rotações (`logtail`), checagem de portas livres (`netcheck`), constantes de SO (`platform`), inspeção de processos/memória privada (`proc`), provisionamento inicial de instância e clone de missão (`provision`), webhooks Discord e âncora diária da auditoria (`alerts`). |
 | `testutil` / `integration` | `internal/testutil/...`, `internal/integration` | Fakes determinísticos de `DayZServer` (`fakedayz`), `SteamCMD` (`fakesteamcmd`), servidor RCon (`rcon/rcontest`), fixtures de missões (`missions`) e suíte de integração ponta a ponta (`integration`). |
@@ -232,6 +232,78 @@ Qualquer divergência de tamanho, truncamento ou `bits` inválido descarta o arq
 
 ---
 
+### 3.9 Blindagem de Segurança e RBAC (Onda M1 + C1–C11)
+
+1. **Auditoria HMAC híbrida (`internal/audit/audit.go`):**
+   - `DeriveKey(masterKey)` deriva uma subchave dedicada de 32 bytes via **HKDF-SHA256** (`info = "toxicloopz-audit-chain-hmac-v1"`) a partir da chave mestra DPAPI.
+   - Novos registros gravam `hash = "hmac-sha256:" || hex(HMAC-SHA256(key, prev_hash || canonical_json))`.
+   - `audit.Verify` valida de forma híbrida: aceita registros históricos legados em SHA-256 puro até encontrar o primeiro registro `hmac-sha256:` e, a partir daí, **rejeita qualquer retorno ao formato legado** (proteção contra ataque de downgrade), mantendo `scrub` de chaves sensíveis em `metadata_json`.
+2. **Ambiente filtrado no spawn (`internal/proc`):**
+   - `proc.FilteredEnv` remove de forma *case-insensitive* todas as variáveis com prefixo `ORD_*` antes de lançar processos filhos (`DayZServer_x64.exe` e `steamcmd.exe`).
+   - No Windows, `createEnvBlock` monta explicitamente o bloco de ambiente UTF-16 ordenado exigido pelo `CreateProcessW`.
+3. **Autenticação SteamCMD via `stdin` (`internal/steamcmd/runner.go`):**
+   - `LoginArgs(user)` nunca coloca senha ou código Steam Guard em `argv`.
+   - `Runner.RunLogin` intercepta os prompts `password:` e `Steam Guard code:` e envia as credenciais exclusivamente via `stdin`, mantendo o envio silencioso fora do `StreamBroker`. No Windows, `steamcmd.exe` é vinculado a um Job Object (`internal/steamcmd/job_windows.go`) para limpeza garantida em cancelamentos.
+4. **Escopo estrito de importação local (`internal/mods/mods.go`):**
+   - `ImportLocal` valida o diretório de origem contra `<ORD_DATA_DIR>\imports\` usando `isStrictlyWithinPath` + `filepath.EvalSymlinks`, rejeitando caminhos externos ou escapes por symlink/junction com `HTTP 400`.
+   - `ImportLocalFromRoot` permanece restrito ao fluxo interno de migração do Omega Manager (`ImportOmega`), protegido por `Owner` + step-up MFA.
+5. **Redação REST, teto de streams, escopo de jobs e proxy confiável (`internal/api`):**
+   - `settings.go` aplica `redactLogBytes` e `redactingLogWriter` em `GET /v1/instances/{id}/logs` (leitura e `follow=1`), mascarando IPv4, IPv6 e GUIDs para papéis inferiores a `Moderator`.
+   - `ws_limit.go` (`streamLimiter`) impõe tetos concorrentes por principal e por instância: WebSockets (`DefaultMaxWSPerPrincipal = 8`, `DefaultMaxWSPerInstance = 16`) e streams REST `follow=1` (`DefaultMaxLogFollowPerPrincipal = 4`, `DefaultMaxLogFollowPerInstance = 8`), respondendo `429 Too Many Requests` ao exceder.
+   - `jobs.go` filtra `GET /v1/jobs` via `canSeeJob`, exibindo apenas jobs de instâncias acessíveis ao papel do principal.
+   - `remote.go` / `config.go` tratam `ORD_TRUSTED_PROXY=cloudflare` para confiar em `CF-Connecting-IP` apenas quando explicitamente habilitado e vindo de loopback/proxy autorizado.
+
+---
+
+### 3.10 Performance SQLite, Streaming XML, Backup e Timeouts HTTP (Onda M3 + C6)
+
+1. **SQLite (`internal/store/store.go` + `cmd/ordd/run.go`):**
+   - Pool de escrita (`Store.Write`, `MaxOpenConns=1`): aplica `synchronous(FULL)`, `journal_mode(WAL)`, `journal_size_limit(67108864)` (64 MiB) e `_txlock=immediate`.
+   - Pool de leitura (`Store.Read`): fixado em **`4` conexões** (`MaxOpenConns(4)` / `MaxIdleConns(4)`) com `query_only(1)`, `synchronous(NORMAL)` e `cache_size(-1024)` (~1 MiB por conexão).
+   - `Store.Close()` executa `PRAGMA optimize` antes de fechar os pools; a rotina diária de manutenção executa `Store.CheckpointTruncate` (`PRAGMA wal_checkpoint(TRUNCATE)`).
+2. **Catálogo de mods em streaming (`internal/content/catalog.go`):**
+   - Substitui parsing DOM por `parseModTypesStream` (`xml.NewDecoder`) e extração sob demanda de fragmentos (`extractModTypeFragments`).
+   - `modTypesCache` armazena resultados indexados por SHA-256 do arquivo XML com teto fixo de **256 entradas** (evição FIFO).
+   - `flightGroup[T]` implementa `singleflight` por instância com `context.WithoutCancel`, evitando varreduras duplicadas simultâneas de `*types*.xml` de mods.
+3. **Backup em fluxo (`internal/backup/backup.go`):**
+   - Calcula o SHA-256 em passagem única via `io.MultiWriter` enquanto escreve o arquivo `.zip` temporário, seguindo a sequência durável `zw.Close()` → `f.Sync()` → `f.Close()` → `os.Rename`.
+4. **Timeouts HTTP (`internal/api/server.go`):**
+   - `http.Server` configurado com `ReadHeaderTimeout = 10 s` e `ReadTimeout = 30 s`.
+   - `clearReadDeadline` (via `http.ResponseController`) remove o prazo de leitura antes do upgrade nos 3 WebSockets (`/api/events`, `/api/instances/{id}/console/ws`, `/api/steamcmd/console/ws`) e antes de iniciar `logtail.Follow`.
+
+---
+
+### 3.11 Ciclo de Vida do Serviço Windows e Concorrência (Onda M2 + C1–C2)
+
+1. **Reconciliação pós-`PRESHUTDOWN` (`internal/supervisor`, migração `00010_stop_reason.sql`):**
+   - A coluna `instances.stop_reason` diferencia paradas originadas pelo desligamento do host (`host_preshutdown`, que **preserva** `desired_state = running` para subir no próximo boot do host) de paradas operacionais (`manual`, que zera `desired_state`).
+2. **SCM e `restart-self` (`internal/service`, `internal/servicecontrol`):**
+   - `BuildRestartSelfCommandLine` usa `windows.ComposeCommandLine` (imune a caminhos terminados em `\`).
+   - `RestartSelfTimeout = 120 s` define a janela de espera/retentativa para parar e reiniciar o serviço; `DefaultStopTimeout = 20 s` impõe prazo duro no `Stop`/`Shutdown` do daemon com fechamento limitado de `ord.db`, evitando `STOP_PENDING` sem jamais interferir em `DayZServer_x64.exe`.
+   - `service.Install` é idempotente: quando `ToxicLoopZDaemon` já existe, reaplica `BinaryPathName`, `ServiceStartName` (`NT SERVICE\ToxicLoopZDaemon`), `PRESHUTDOWN`, política de recuperação e DACL mínima.
+3. **Reparo de mod sob trava (`internal/mods` + `internal/supervisor`):**
+   - `applyRepairToInstance` encapsula a operação em `Sup.WithStopped`, executando `Supervisor.RelinkLocked` sob a trava já adquirida (evitando deadlock na trava não reentrante).
+4. **Ciclo de vida assíncrono (`internal/api/server.go`):**
+   - `POST /v1/instances/{id}/start`, `stop` e `restart` retornam `202 Accepted` com `job_id`, desacoplando operações demoradas de boot/shutdown do ciclo HTTP.
+
+---
+
+### 3.12 Upload Bruto, Streaming de Mapa e Pré-Checagem (Onda M4 + C3/C10)
+
+1. **Upload bruto de conteúdo (`PUT /v1/instances/{id}/content/file` em `internal/api/content.go`):**
+   - Aceita `Content-Type: application/octet-stream` com cabeçalho obrigatório `If-Match` (contendo o `draft_rev` / `ETag` atual; divergência retorna `412 Precondition Failed`).
+   - Aplica `http.MaxBytesReader` (respeitando `content_max_file_mb`, padrão 50 MiB → `413 Payload Too Large`) e semáforo de concorrência (`DefaultMaxConcurrentUploads = 4` → `429 Too Many Requests`).
+   - Mantém todas as proteções C3: bloqueio de `storage_*` e `profiles`, *allowlist* de extensões (`.xml`, `.json`, `.c`, `.txt`) e validação UTF-8 estrita.
+2. **Streaming de imagem do mapa (`PUT /v1/maps/{map}/image` em `internal/content/maps.go`):**
+   - `SaveMapImage` lê em streaming via `io.Copy`, valida *magic bytes* (PNG, JPEG ou WebP), impõe limite de **32 MiB** (`MapImageMaxMB`) e grava atomicamente via `os.CreateTemp` → `f.Sync()` → `replaceFile`.
+   - No frontend (`web/src/pages/ContentMap.tsx`), o envio usa `apiUpload` e invalida a query de `Blob` para renovar o `ObjectURL` sem vazamento de memória.
+3. **Pré-checagem de atualização (`GET /v1/instances/{id}/updates/precheck` em `internal/api/updates.go`):**
+   - Política declarada em `internal/api/authz.go` como `inst(auth.RoleAdmin)`.
+   - Avalia e retorna de forma consolidada: estado da fila SteamCMD (`paused`, `busy`, `active_job_type`, `queued_count`), saúde RCon sanitizada (`ok`, `detail` sem credenciais) e espaço livre no volume da instância (`disk_windows.go` / `disk_other.go`, com aviso abaixo de `MinUpdateDiskFreeBytes = 5 GiB`).
+   - Consumida pelo modal `UpdatePrecheckDialog` em `web/src/pages/InstanceDetail.tsx` antes de confirmar atualizações ou reimplantações.
+
+---
+
 ## 4. Checklist de Build, Testes e Deploy
 
 > **Regra de segurança:** nenhum comando de teste, build ou lint abaixo interage com `C:\ToxicLoopZ\instances\` nem encerra `DayZServer_x64.exe` ou `ToxicLoopZDaemon`.
@@ -242,7 +314,7 @@ Qualquer divergência de tamanho, truncamento ou `bits` inválido descarta o arq
 # 1. Verificacao estrita de tipos TypeScript (tsc -b)
 npm --prefix web run typecheck
 
-# 2. Suite completa de testes unitarios e de componentes (Vitest + Testing Library)
+# 2. Suite completa de testes unitarios e de componentes (Vitest: 31 arquivos / 161 testes)
 npm --prefix web run test
 
 # 3. Build de producao em web/dist (necessario antes do go build do ordd.exe)
@@ -252,14 +324,20 @@ npm --prefix web run build
 ### 4.2 Portões de Qualidade Backend Go (`cmd/` e `internal/`)
 
 ```powershell
+# 0. Regenerar queries SQL tipadas sempre que alterar internal/store/queries/ ou migrations/
+sqlc generate
+
 # 1. Conferir formatacao padrao (saida deve ser vazia)
 gofmt -s -l .
 
-# 2. Linter estatico configurado em .golangci.yml
-golangci-lint run
+# 2. Analise estatica padrao do toolchain Go
+go vet ./...
 
-# 3. Suite completa de testes Go com detector de condicoes de corrida (-race)
-go test -race ./...
+# 3. Linter estatico configurado em .golangci.yml (deve retornar 0 issues)
+golangci-lint run ./...
+
+# 4. Suite completa de testes Go com detector de condicoes de corrida (-race)
+go test -race -count=1 ./...
 ```
 
 *(Nota: caso o ambiente Windows não possua toolchain C/GCC instalada para o `-race`, instale MinGW-w64/TDM-GCC para habilitar o detector de corrida localmente tal como executado no CI; a compilação final dos binários usa sempre `CGO_ENABLED=0`.)*
@@ -271,7 +349,7 @@ A versão de release é injetada via `-ldflags "-X main.version=..."`, exposta p
 ```powershell
 $env:CGO_ENABLED = "0"
 $commit = (git rev-parse --short HEAD)
-$version = "v1.0.0-beta"
+$version = "v1.0.0-alpha.4"
 
 go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit" -o .\ordd.exe .\cmd\ordd
 go build -trimpath -ldflags "-s -w -X main.version=$version -X main.commit=$commit" -o .\ord.exe  .\cmd\ord
