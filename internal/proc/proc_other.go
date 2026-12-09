@@ -12,7 +12,9 @@ type Process struct{ id Identity }
 
 func (p *Process) Identity() Identity                   { return p.id }
 func Spawn(SpawnSpec) (*SpawnResult, error)             { return nil, ErrUnsupported }
+func (p *Process) Resume() error                        { return nil }
 func Open(Identity) (*Process, error)                   { return nil, ErrUnsupported }
+func FindByExe(string) (*Process, error)                { return nil, ErrUnsupported }
 func ExePath(int) (string, error)                       { return "", ErrUnsupported }
 func (p *Process) Alive() bool                          { return false }
 func (p *Process) Wait(context.Context) (uint32, error) { return 0, ErrUnsupported }

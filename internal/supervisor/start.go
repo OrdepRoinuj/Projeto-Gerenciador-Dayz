@@ -19,9 +19,23 @@ import (
 // Start sobe a instancia e so retorna quando ela fica running ou o boot falha.
 // Tambem tira a instancia de crash_loop (spec §5.5).
 func (s *Supervisor) Start(ctx context.Context, id string) error {
-	unlock := s.lock(id)
+	if s.draining.Load() {
+		return ErrDraining
+	}
+	lctx, cancel := s.withLifecycle(ctx)
+	defer cancel()
+	unlock, err := s.lockCtx(lctx, id)
+	if err != nil {
+		if s.draining.Load() {
+			return ErrDraining
+		}
+		return err
+	}
 	defer unlock()
-	inst, err := s.load(ctx, id)
+	if s.draining.Load() {
+		return ErrDraining
+	}
+	inst, err := s.load(lctx, id)
 	if err != nil {
 		return err
 	}
@@ -32,11 +46,14 @@ func (s *Supervisor) Start(ctx context.Context, id string) error {
 		inst.CrashCount, inst.RestartPaused = 0, 0
 	}
 	inst.DesiredState = StatusRunning
-	return s.boot(ctx, &inst)
+	return s.boot(lctx, &inst)
 }
 
 // boot executa o fluxo de inicializacao. Quem chama segura a trava da instancia.
 func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
+	if s.draining.Load() {
+		return ErrDraining
+	}
 	slot := slotOf(*inst)
 	if err := netcheck.CheckFree(slot.All()); err != nil {
 		inst.Status = StatusStopped
@@ -48,7 +65,7 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 	if s.opt.BeforeBoot != nil {
 		s.opt.BeforeBoot(ctx, *inst) // ex.: publicacao de conteudo pendente (spec §13.3); nunca impede o boot
 	}
-	prep, diag, err := s.prepare(ctx, *inst)
+	prep, diag, err := s.prepare(ctx, inst)
 	if err != nil {
 		inst.Status = StatusStopped
 		s.setDiagnosis(inst, diag)
@@ -63,7 +80,15 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 		return err
 	}
 
-	res, err := proc.Spawn(proc.SpawnSpec{Exe: prep.cmd.Exe, CommandLine: prep.cmd.CommandLine, Args: prep.cmd.Args, Dir: prep.cmd.Dir, Affinity: prep.affinity})
+	if s.draining.Load() {
+		return ErrDraining
+	}
+	// C10: inicia suspenso (CREATE_SUSPENDED), captura a tupla completa, persiste no SQLite com
+	// retry curto e so chama ResumeThread apos a confirmacao no banco; se falhar, termina o processo.
+	res, err := proc.Spawn(proc.SpawnSpec{
+		Exe: prep.cmd.Exe, CommandLine: prep.cmd.CommandLine, Args: prep.cmd.Args,
+		Dir: prep.cmd.Dir, Affinity: prep.affinity, Suspended: true,
+	})
 	if err != nil {
 		inst.Status = StatusStopped
 		s.setDiagnosis(inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: err.Error()})
@@ -76,10 +101,56 @@ func (s *Supervisor) boot(ctx context.Context, inst *dbq.Instance) error {
 			"instance", inst.ID)
 	}
 	setIdentity(inst, p.Identity())
-	s.saveBG(inst)
+	if err := s.persistSpawnIdentity(ctx, inst); err != nil {
+		s.log.Error("falha ao persistir tupla PID apos CREATE_SUSPENDED; encerrando processo sem retomar",
+			"instance", inst.ID, "pid", p.Identity().PID, "err", err)
+		s.killAndWait(p)
+		p.Close()
+		clearIdentity(inst)
+		inst.Status = StatusStopped
+		s.setDiagnosis(inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "falha ao persistir PID no banco: " + err.Error()})
+		s.saveBG(inst)
+		return err
+	}
+	if err := p.Resume(); err != nil {
+		s.log.Error("falha ao retomar thread principal; encerrando processo",
+			"instance", inst.ID, "pid", p.Identity().PID, "err", err)
+		s.killAndWait(p)
+		p.Close()
+		clearIdentity(inst)
+		inst.Status = StatusStopped
+		s.setDiagnosis(inst, &bootdiag.Diagnosis{Code: bootdiag.Unknown, Message: "falha ao retomar processo: " + err.Error()})
+		s.saveBG(inst)
+		return err
+	}
 	s.log.Info("instancia lancada", "instance", inst.ID, "pid", p.Identity().PID)
 
 	return s.finishBoot(ctx, inst, p)
+}
+
+func (s *Supervisor) persistSpawnIdentity(ctx context.Context, inst *dbq.Instance) error {
+	saveFn := s.save
+	if s.saveIdentityFn != nil {
+		saveFn = s.saveIdentityFn
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			t := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+		if err := saveFn(ctx, inst); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	return lastErr
 }
 
 // finishBoot espera a readiness e coloca a instancia em running (ou registra a falha).
@@ -97,7 +168,7 @@ func (s *Supervisor) finishBoot(ctx context.Context, inst *dbq.Instance, p *proc
 		s.killAndWait(p)
 		p.Close()
 		s.recordCrash(inst, diag)
-		if s.shouldRestart(*inst) {
+		if !s.draining.Load() && s.shouldRestart(*inst) {
 			s.scheduleRestart(inst.ID, "boot_failed")
 		}
 		return fmt.Errorf("boot de %s falhou (%s): %s", inst.ID, diag.Code, diag.Message)

@@ -29,11 +29,11 @@ type Status struct {
 	Preshutdown time.Duration
 }
 
-func IsService() (bool, error)                      { return false, nil }
-func Run(Body, PreShutdown, time.Duration) error    { return errUnsupported }
-func Install(string, []string, time.Duration) error { return errUnsupported }
-func Uninstall() error                              { return errUnsupported }
-func Stop() error                                   { return errUnsupported }
-func RestartSelf(int) error                         { return errUnsupported }
-func Query() (Status, error)                        { return Status{}, errUnsupported }
-func Executable() (string, error)                   { return os.Executable() }
+func IsService() (bool, error)                              { return false, nil }
+func Run(Body, PreShutdown, time.Duration, ...func()) error { return errUnsupported }
+func Install(string, []string, time.Duration) error         { return errUnsupported }
+func Uninstall() error                                      { return errUnsupported }
+func Stop() error                                           { return errUnsupported }
+func RestartSelf(int) error                                 { return errUnsupported }
+func Query() (Status, error)                                { return Status{}, errUnsupported }
+func Executable() (string, error)                           { return os.Executable() }

@@ -262,3 +262,17 @@ func TestRunWorkshopBatchFatalSteamGuard(t *testing.T) {
 	assert.False(t, res.Fatal.Transient)
 	assert.Less(t, time.Since(start), 20*time.Second, "prompt de Steam Guard nao trava o lote")
 }
+
+func TestC10InactivityWatchdogKillsHungSteamCMD(t *testing.T) {
+	r := fakeRunner(t, "hang")
+	r.IdleTimeout = 250 * time.Millisecond
+	r.Retries = 0
+	start := time.Now()
+	_, err := r.Run(context.Background(), steamcmd.AppUpdateArgs(t.TempDir(), "223350", "dono_dayz", false), nil)
+	require.Error(t, err)
+	var se *steamcmd.Error
+	require.ErrorAs(t, err, &se)
+	assert.Equal(t, steamcmd.FailTimeout, se.Code)
+	assert.Contains(t, se.Line, "watchdog de inatividade")
+	assert.Less(t, time.Since(start), 5*time.Second, "watchdog deve destravar o SteamCMD congelado rapidamente")
+}

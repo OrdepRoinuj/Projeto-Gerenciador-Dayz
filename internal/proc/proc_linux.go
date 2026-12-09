@@ -119,6 +119,34 @@ func setAffinity(pid int, mask uint64) error {
 	return nil
 }
 
+// Resume e no-op no Linux.
+func (p *Process) Resume() error { return nil }
+
+// FindByExe procura um processo vivo cujo executavel corresponda a exePath.
+func FindByExe(exePath string) (*Process, error) {
+	if exePath == "" {
+		return nil, ErrNotRunning
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		cur, err := readIdentity(pid)
+		if err == nil && SameExe(cur.Exe, exePath) {
+			return &Process{id: cur}, nil
+		}
+	}
+	return nil, ErrNotRunning
+}
+
 // Open reabre um processo pela tupla persistida. ErrNotRunning se o PID nao existe (ou e zumbi);
 // ErrMismatch se o PID existe mas e outro processo.
 func Open(id Identity) (*Process, error) {

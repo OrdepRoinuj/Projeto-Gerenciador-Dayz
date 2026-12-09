@@ -10,7 +10,7 @@ import (
 )
 
 const getInstance = `-- name: GetInstance :one
-SELECT id, name, status, desired_state, restart_paused, crash_count, config_pending_restart, last_boot_failure_json, pid, pid_started_at, pid_executable_path, server_app_id, server_build_id, root_path, mission_template, mission_folder, mission_template_hash, port_slot, game_port, query_port, rcon_port, rcon_password_enc, rcon_password_ver, cpu_count, limit_fps, cpu_affinity_mask, extra_cli_flags_json, auto_update_server, auto_update_mods, update_mode, restart_cron, shutdown_warn_mins_json, kick_before_shutdown, backup_before_upd, backup_retention, backup_cron, ready_timeout_sec, last_ready_ms, restart_when_empty, restart_max_defer_min, mem_restart_mb, created_at, updated_at, auto_restart FROM instances WHERE id = ?
+SELECT id, name, status, desired_state, restart_paused, crash_count, config_pending_restart, last_boot_failure_json, pid, pid_started_at, pid_executable_path, server_app_id, server_build_id, root_path, mission_template, mission_folder, mission_template_hash, port_slot, game_port, query_port, rcon_port, rcon_password_enc, rcon_password_ver, cpu_count, limit_fps, cpu_affinity_mask, extra_cli_flags_json, auto_update_server, auto_update_mods, update_mode, restart_cron, shutdown_warn_mins_json, kick_before_shutdown, backup_before_upd, backup_retention, backup_cron, ready_timeout_sec, last_ready_ms, restart_when_empty, restart_max_defer_min, mem_restart_mb, created_at, updated_at, auto_restart, pending_mission_folder FROM instances WHERE id = ?
 `
 
 func (q *Queries) GetInstance(ctx context.Context, id string) (Instance, error) {
@@ -61,6 +61,7 @@ func (q *Queries) GetInstance(ctx context.Context, id string) (Instance, error) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AutoRestart,
+		&i.PendingMissionFolder,
 	)
 	return i, err
 }
@@ -93,7 +94,7 @@ func (q *Queries) GetServerCfg(ctx context.Context, instanceID string) (Instance
 }
 
 const listInstances = `-- name: ListInstances :many
-SELECT id, name, status, desired_state, restart_paused, crash_count, config_pending_restart, last_boot_failure_json, pid, pid_started_at, pid_executable_path, server_app_id, server_build_id, root_path, mission_template, mission_folder, mission_template_hash, port_slot, game_port, query_port, rcon_port, rcon_password_enc, rcon_password_ver, cpu_count, limit_fps, cpu_affinity_mask, extra_cli_flags_json, auto_update_server, auto_update_mods, update_mode, restart_cron, shutdown_warn_mins_json, kick_before_shutdown, backup_before_upd, backup_retention, backup_cron, ready_timeout_sec, last_ready_ms, restart_when_empty, restart_max_defer_min, mem_restart_mb, created_at, updated_at, auto_restart FROM instances ORDER BY port_slot
+SELECT id, name, status, desired_state, restart_paused, crash_count, config_pending_restart, last_boot_failure_json, pid, pid_started_at, pid_executable_path, server_app_id, server_build_id, root_path, mission_template, mission_folder, mission_template_hash, port_slot, game_port, query_port, rcon_port, rcon_password_enc, rcon_password_ver, cpu_count, limit_fps, cpu_affinity_mask, extra_cli_flags_json, auto_update_server, auto_update_mods, update_mode, restart_cron, shutdown_warn_mins_json, kick_before_shutdown, backup_before_upd, backup_retention, backup_cron, ready_timeout_sec, last_ready_ms, restart_when_empty, restart_max_defer_min, mem_restart_mb, created_at, updated_at, auto_restart, pending_mission_folder FROM instances ORDER BY port_slot
 `
 
 func (q *Queries) ListInstances(ctx context.Context) ([]Instance, error) {
@@ -150,6 +151,7 @@ func (q *Queries) ListInstances(ctx context.Context) ([]Instance, error) {
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AutoRestart,
+			&i.PendingMissionFolder,
 		); err != nil {
 			return nil, err
 		}
@@ -165,7 +167,7 @@ func (q *Queries) ListInstances(ctx context.Context) ([]Instance, error) {
 }
 
 const listInstancesByStatus = `-- name: ListInstancesByStatus :many
-SELECT id, name, status, desired_state, restart_paused, crash_count, config_pending_restart, last_boot_failure_json, pid, pid_started_at, pid_executable_path, server_app_id, server_build_id, root_path, mission_template, mission_folder, mission_template_hash, port_slot, game_port, query_port, rcon_port, rcon_password_enc, rcon_password_ver, cpu_count, limit_fps, cpu_affinity_mask, extra_cli_flags_json, auto_update_server, auto_update_mods, update_mode, restart_cron, shutdown_warn_mins_json, kick_before_shutdown, backup_before_upd, backup_retention, backup_cron, ready_timeout_sec, last_ready_ms, restart_when_empty, restart_max_defer_min, mem_restart_mb, created_at, updated_at, auto_restart FROM instances WHERE status = ? ORDER BY port_slot
+SELECT id, name, status, desired_state, restart_paused, crash_count, config_pending_restart, last_boot_failure_json, pid, pid_started_at, pid_executable_path, server_app_id, server_build_id, root_path, mission_template, mission_folder, mission_template_hash, port_slot, game_port, query_port, rcon_port, rcon_password_enc, rcon_password_ver, cpu_count, limit_fps, cpu_affinity_mask, extra_cli_flags_json, auto_update_server, auto_update_mods, update_mode, restart_cron, shutdown_warn_mins_json, kick_before_shutdown, backup_before_upd, backup_retention, backup_cron, ready_timeout_sec, last_ready_ms, restart_when_empty, restart_max_defer_min, mem_restart_mb, created_at, updated_at, auto_restart, pending_mission_folder FROM instances WHERE status = ? ORDER BY port_slot
 `
 
 func (q *Queries) ListInstancesByStatus(ctx context.Context, status string) ([]Instance, error) {
@@ -222,6 +224,7 @@ func (q *Queries) ListInstancesByStatus(ctx context.Context, status string) ([]I
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AutoRestart,
+			&i.PendingMissionFolder,
 		); err != nil {
 			return nil, err
 		}

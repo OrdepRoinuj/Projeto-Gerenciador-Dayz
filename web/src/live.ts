@@ -13,14 +13,20 @@ export interface LiveEvent {
 export function applyEvent(qc: QueryClient, e: LiveEvent) {
   if (e.type === "job" && e.job) {
     const job = e.job;
-    qc.setQueriesData<Job[]>({ queryKey: ["jobs"] }, (old) => {
-      if (!old) return old;
-      const i = old.findIndex((j) => j.id === job.id);
-      if (i < 0) return [job, ...old];
-      const next = old.slice();
-      next[i] = job;
-      return next;
-    });
+    if (job.queue === "steamcmd") {
+      qc.setQueriesData<Job[]>({ queryKey: ["jobs"] }, (old) => {
+        if (!old) return old;
+        const i = old.findIndex((j) => j.id === job.id);
+        if (i < 0) return [job, ...old];
+        const next = old.slice();
+        next[i] = job;
+        return next;
+      });
+    } else if (job.queue === "instance") {
+      // Jobs de ciclo de vida (start/stop/restart/apply_update) refletem mudancas imediatas na instancia.
+      void qc.invalidateQueries({ queryKey: ["instances"] });
+      if (job.instance_id) void qc.invalidateQueries({ queryKey: ["instance", job.instance_id] });
+    }
     if (job.status !== "running" && job.status !== "queued") {
       // job terminou: relê a fila inteira (o polling nao roda enquanto chegam eventos) e o que
       // ele mexeu (instancia, deposito)

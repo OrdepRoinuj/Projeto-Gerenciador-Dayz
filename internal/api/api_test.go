@@ -33,14 +33,33 @@ func TestMain(m *testing.M) {
 }
 
 type fakeSup struct {
-	mu       sync.Mutex
-	startErr error
-	stopErr  error
-	lastStop supervisor.StopOptions
-	st       *store.Store
+	mu         sync.Mutex
+	startErr   error
+	stopErr    error
+	lastStop   supervisor.StopOptions
+	st         *store.Store
+	blockStart chan struct{} // opcional: segura Start para testar 409 operation_in_progress (C2)
+	startHit   chan struct{}
 }
 
 func (f *fakeSup) Start(ctx context.Context, id string) error {
+	f.mu.Lock()
+	blk := f.blockStart
+	hit := f.startHit
+	f.mu.Unlock()
+	if hit != nil {
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+	}
+	if blk != nil {
+		select {
+		case <-blk:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.startErr != nil {
@@ -260,4 +279,127 @@ func TestHealthVersionAndNoSecrets(t *testing.T) {
 			}
 		})
 	}
+}
+
+// C2: validacao na borda (400), 409 Conflict (operation_in_progress) com TryLock e 202 Accepted + job_id na fila 'instance'.
+func TestC2ValidationTryLockConflictAndAsync202(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+	require.NoError(t, st.W.CreateInstance(ctx, dbq.CreateInstanceParams{
+		ID: "chernarus_1", Name: "Chernarus #1", RootPath: `C:\ToxicLoopZ\instances\chernarus_1`,
+		MissionTemplate: "dayzOffline.chernarusplus", MissionFolder: "ord.chernarusplus",
+		PortSlot: 0, GamePort: 2302, QueryPort: 27016, RconPort: 2310, RconPasswordEnc: "SEGREDO_CIFRADO",
+		CpuCount: 4, LimitFps: 200, CreatedAt: 1, UpdatedAt: 1,
+	}))
+	require.NoError(t, st.W.CreateServerCfg(ctx, dbq.CreateServerCfgParams{
+		InstanceID: "chernarus_1", Hostname: "DIE Chernarus", AdminPasswordEnc: "ADMIN_CIFRADA", MaxPlayers: 60,
+	}))
+
+	sup := &fakeSup{st: st}
+	srv := &api.Server{Store: st, Sup: sup, Audit: audit.New(st), Version: "teste"}
+	t.Cleanup(srv.WaitAsyncOps)
+	h := srv.Handler()
+
+	post := func(path string, body any) *httptest.ResponseRecorder {
+		var raw string
+		if body != nil {
+			b, _ := json.Marshal(body)
+			raw = string(b)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Validacao de borda (400 Bad Request) em StopRequest e RestartRequest.
+	longReason := strings.Repeat("a", 121)
+	badStops := []api.StopRequest{
+		{WarnMins: []int{10, 5, 3, 2, 1, 0}}, // > 5 itens
+		{WarnMins: []int{-1}},
+		{WarnMins: []int{121}},
+		{ForceAfterSec: -1},
+		{ForceAfterSec: 601},
+		{Reason: longReason},
+		{Reason: "manutencao\n#shutdown"},
+		{Reason: "manutencao\r#lock"},
+		{Reason: "bad\x7fchar"},
+	}
+	for _, bs := range badStops {
+		rec := post("/v1/instances/chernarus_1/stop", bs)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "StopRequest invalido deve retornar 400: %+v", bs)
+	}
+
+	six := []int{10, 5, 3, 2, 1, 0}
+	tooBig := []int{121}
+	badRestarts := []api.RestartRequest{
+		{WarnMins: &six},
+		{WarnMins: &tooBig},
+		{Reason: longReason},
+		{Reason: "oi\n#kick 0"},
+	}
+	for _, br := range badRestarts {
+		rec := post("/v1/instances/chernarus_1/restart", br)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "RestartRequest invalido deve retornar 400: %+v", br)
+	}
+
+	// 2. Operacao assincrona 202 Accepted + job_id e bloqueio 409 Conflict (operation_in_progress) para concorrentes.
+	sup.blockStart = make(chan struct{})
+	sup.startHit = make(chan struct{}, 1)
+
+	rec1 := post("/v1/instances/chernarus_1/start", nil)
+	require.Equal(t, http.StatusAccepted, rec1.Code, rec1.Body.String())
+	var ref api.JobRef
+	require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &ref))
+	assert.Equal(t, "chernarus_1", ref.InstanceID)
+	assert.NotEmpty(t, ref.JobID)
+
+	<-sup.startHit
+
+	// Enquanto start esta em andamento, novo start/stop/restart na mesma instancia recebe 409 operation_in_progress.
+	for _, p := range []string{"/v1/instances/chernarus_1/start", "/v1/instances/chernarus_1/stop", "/v1/instances/chernarus_1/restart"} {
+		recBusy := post(p, nil)
+		assert.Equal(t, http.StatusConflict, recBusy.Code, "concorrente em %s deve retornar 409", p)
+		assert.Contains(t, recBusy.Body.String(), "operation_in_progress")
+	}
+
+	close(sup.blockStart)
+	srv.WaitAsyncOps()
+
+	// Verifica que o job foi gravado na fila 'instance' e concluido.
+	j, err := st.R.GetJob(ctx, ref.JobID)
+	require.NoError(t, err)
+	assert.Equal(t, "instance", j.Queue)
+	assert.Equal(t, "start", j.JobType)
+	assert.Equal(t, "completed", j.Status)
+
+	// Stop e Restart tambem respondem 202 + job_id na fila 'instance'.
+	recStop := post("/v1/instances/chernarus_1/stop", api.StopRequest{WarnMins: []int{5, 1}, Reason: "atualizacao", ForceAfterSec: 120})
+	require.Equal(t, http.StatusAccepted, recStop.Code, recStop.Body.String())
+	var stopRef api.JobRef
+	require.NoError(t, json.Unmarshal(recStop.Body.Bytes(), &stopRef))
+	srv.WaitAsyncOps()
+	js, err := st.R.GetJob(ctx, stopRef.JobID)
+	require.NoError(t, err)
+	assert.Equal(t, "instance", js.Queue)
+	assert.Equal(t, "stop", js.JobType)
+	assert.Equal(t, "completed", js.Status)
+
+	recRestart := post("/v1/instances/chernarus_1/restart", api.RestartRequest{Reason: "manutencao"})
+	require.Equal(t, http.StatusAccepted, recRestart.Code, recRestart.Body.String())
+	var restartRef api.JobRef
+	require.NoError(t, json.Unmarshal(recRestart.Body.Bytes(), &restartRef))
+	srv.WaitAsyncOps()
+	jr, err := st.R.GetJob(ctx, restartRef.JobID)
+	require.NoError(t, err)
+	assert.Equal(t, "instance", jr.Queue)
+	assert.Equal(t, "restart", jr.JobType)
+	assert.Equal(t, "completed", jr.Status)
 }

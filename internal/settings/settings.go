@@ -33,26 +33,27 @@ var ErrMissionExclusive = errors.New("settings: o diretorio da missao so pode se
 
 // InstanceSettings sao os campos de instances que afetam o boot ou a automacao.
 type InstanceSettings struct {
-	Name               string   `json:"name"`
-	MissionFolder      string   `json:"mission_folder,omitempty"`
-	CPUCount           int64    `json:"cpu_count"`
-	LimitFPS           int64    `json:"limit_fps"`
-	CPUAffinityMask    *string  `json:"cpu_affinity_mask"`
-	ExtraFlags         []string `json:"extra_flags"`
-	AutoRestart        bool     `json:"auto_restart"`
-	AutoUpdateServer   bool     `json:"auto_update_server"`
-	AutoUpdateMods     bool     `json:"auto_update_mods"`
-	UpdateMode         string   `json:"update_mode"`
-	RestartCron        *string  `json:"restart_cron"`
-	ShutdownWarnMins   []int    `json:"shutdown_warn_mins"`
-	KickBeforeShutdown bool     `json:"kick_before_shutdown"`
-	BackupBeforeUpdate bool     `json:"backup_before_update"`
-	BackupRetention    int64    `json:"backup_retention"`
-	BackupCron         *string  `json:"backup_cron"`
-	ReadyTimeoutSec    *int64   `json:"ready_timeout_sec"`
-	RestartWhenEmpty   bool     `json:"restart_when_empty"`
-	RestartMaxDeferMin int64    `json:"restart_max_defer_min"`
-	MemRestartMB       *int64   `json:"mem_restart_mb"`
+	Name                 string   `json:"name"`
+	MissionFolder        string   `json:"mission_folder,omitempty"`
+	PendingMissionFolder string   `json:"pending_mission_folder,omitempty"`
+	CPUCount             int64    `json:"cpu_count"`
+	LimitFPS             int64    `json:"limit_fps"`
+	CPUAffinityMask      *string  `json:"cpu_affinity_mask"`
+	ExtraFlags           []string `json:"extra_flags"`
+	AutoRestart          bool     `json:"auto_restart"`
+	AutoUpdateServer     bool     `json:"auto_update_server"`
+	AutoUpdateMods       bool     `json:"auto_update_mods"`
+	UpdateMode           string   `json:"update_mode"`
+	RestartCron          *string  `json:"restart_cron"`
+	ShutdownWarnMins     []int    `json:"shutdown_warn_mins"`
+	KickBeforeShutdown   bool     `json:"kick_before_shutdown"`
+	BackupBeforeUpdate   bool     `json:"backup_before_update"`
+	BackupRetention      int64    `json:"backup_retention"`
+	BackupCron           *string  `json:"backup_cron"`
+	ReadyTimeoutSec      *int64   `json:"ready_timeout_sec"`
+	RestartWhenEmpty     bool     `json:"restart_when_empty"`
+	RestartMaxDeferMin   int64    `json:"restart_max_defer_min"`
+	MemRestartMB         *int64   `json:"mem_restart_mb"`
 }
 
 // ServerSettings sao os campos nao sensiveis do serverDZ.cfg.
@@ -102,12 +103,18 @@ type Downloader interface {
 	EnqueueDownload(ctx context.Context, workshopID, requestedBy string) (string, error)
 }
 
+// InstanceLocker serializa operacoes que exigem a instancia parada (satisfeito por *supervisor.Supervisor).
+type InstanceLocker interface {
+	WithStopped(ctx context.Context, id string, fn func(inst dbq.Instance) error) error
+}
+
 // Service implementa as operacoes.
 type Service struct {
 	Cfg   *config.Config
 	Store *store.Store
 	Box   *secrets.Box
 	Mods  Downloader
+	Sup   InstanceLocker // opcional nos testes; no daemon e *supervisor.Supervisor (C4)
 	Log   *slog.Logger
 	Now   func() time.Time
 
@@ -185,7 +192,7 @@ func current(ctx context.Context, q *dbq.Queries, id string) (Snapshot, dbq.Inst
 	}
 	snap := Snapshot{
 		Instance: InstanceSettings{
-			Name: inst.Name, MissionFolder: inst.MissionFolder, CPUCount: inst.CpuCount, LimitFPS: inst.LimitFps, CPUAffinityMask: inst.CpuAffinityMask, ExtraFlags: flags,
+			Name: inst.Name, MissionFolder: inst.MissionFolder, PendingMissionFolder: inst.PendingMissionFolder, CPUCount: inst.CpuCount, LimitFPS: inst.LimitFps, CPUAffinityMask: inst.CpuAffinityMask, ExtraFlags: flags,
 			AutoRestart: inst.AutoRestart == 1, AutoUpdateServer: inst.AutoUpdateServer == 1, AutoUpdateMods: inst.AutoUpdateMods == 1, UpdateMode: inst.UpdateMode,
 			RestartCron: inst.RestartCron, ShutdownWarnMins: warn, KickBeforeShutdown: inst.KickBeforeShutdown == 1,
 			BackupBeforeUpdate: inst.BackupBeforeUpd == 1, BackupRetention: inst.BackupRetention, BackupCron: inst.BackupCron,

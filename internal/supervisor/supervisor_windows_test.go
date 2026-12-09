@@ -5,6 +5,7 @@ package supervisor_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -666,4 +668,169 @@ func TestPrepareRejectsGCPendingModVersion(t *testing.T) {
 	assert.Contains(t, err.Error(), "gc_pending")
 	assert.Equal(t, supervisor.StatusStopped, e.inst().Status)
 	assert.Nil(t, e.inst().Pid)
+}
+
+// T-55 (C1): com um Restart em curso (warn [10]), disparar PRESHUTDOWN (Drain + ShutdownAll) deve
+// cancelar warn(), liberar a trava em < 1 s, enviar #shutdown em < 10 s e impedir qualquer boot apos o sinal.
+func TestT55PreShutdownDrainsActiveRestartAndBlocksBoot(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	e.sup = supervisor.New(supervisor.Options{
+		Config:         e.cfg,
+		Store:          e.st,
+		Box:            e.box,
+		RestartBackoff: 200 * time.Millisecond,
+		StableAfter:    time.Hour,
+		WarnUnit:       2 * time.Second, // warn [10] = 20 s se nao fosse drenado
+	})
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	firstID, ok := e.identity()
+	require.True(t, ok)
+	p, err := proc.Open(firstID)
+	require.NoError(t, err)
+	defer p.Close()
+
+	restartDone := make(chan error, 1)
+	go func() {
+		restartDone <- e.sup.Restart(ctxT(t, 60*time.Second), e.id, supervisor.RestartOptions{
+			WarnMins: []int{10},
+			Reason:   "manutencao",
+		})
+	}()
+
+	// Aguarda o aviso "10 minuto(s)" chegar ao RPT: prova que Restart esta segurando a trava dentro de warn().
+	require.Eventually(t, func() bool {
+		return strings.Contains(rptText(t, e.inst().RootPath), "say -1 O servidor sera reiniciado em 10 minuto(s).")
+	}, 10*time.Second, 50*time.Millisecond, "Restart deveria estar dentro de warn([10])")
+
+	// Dispara PRESHUTDOWN simulado: Drain() seguido de ShutdownAll().
+	t0 := time.Now()
+	e.sup.Drain()
+	e.sup.ShutdownAll(ctxT(t, 15*time.Second))
+	elapsed := time.Since(t0)
+
+	assert.Less(t, elapsed, 10*time.Second, "T-55: instancia deve receber #shutdown e encerrar em < 10 s")
+	assert.False(t, p.Alive(), "processo original deve ter encerrado pelo #shutdown")
+	assert.Contains(t, rptText(t, e.inst().RootPath), "RCON> #shutdown")
+
+	select {
+	case rerr := <-restartDone:
+		require.Error(t, rerr, "Restart interrompido por Drain deve retornar erro sem subir novo boot")
+	case <-time.After(3 * time.Second):
+		t.Fatal("Restart nao liberou apos Drain")
+	}
+
+	// Nenhum boot pode acontecer depois do sinal PRESHUTDOWN.
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	assert.Equal(t, supervisor.StatusRunning, i.DesiredState)
+	assert.Nil(t, i.Pid)
+	err = e.sup.Start(ctxT(t, 5*time.Second), e.id)
+	require.ErrorIs(t, err, supervisor.ErrDraining)
+}
+
+// C4: pending_mission_folder gravada enquanto a instancia rodava e promovida para mission_folder no prepare()/boot.
+func TestC4PendingMissionPromotedOnPrepareAndBoot(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	root := e.inst().RootPath
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "server", "mpmissions", "dayzOffline.enoch"), 0o750))
+	_, err := e.st.Write.Exec(`UPDATE instances SET pending_mission_folder = 'dayzOffline.enoch', config_pending_restart = 1 WHERE id = ?`, e.id)
+	require.NoError(t, err)
+
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	defer func() { _ = e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}) }()
+
+	i := e.inst()
+	assert.Equal(t, "dayzOffline.enoch", i.MissionFolder)
+	assert.Empty(t, i.PendingMissionFolder)
+	assert.EqualValues(t, 0, i.ConfigPendingRestart)
+	cfgBytes, err := os.ReadFile(filepath.Join(root, "configs", "serverDZ.cfg"))
+	require.NoError(t, err)
+	assert.Contains(t, string(cfgBytes), `template = "dayzOffline.enoch";`)
+}
+
+// C9: PID reciclado por processo privilegiado do Windows (PID 4 System -> ERROR_ACCESS_DENIED)
+// e tratado como ErrMismatch na reconciliacao, sem deixar a instancia presa em "running fantasma".
+func TestC9ReconcileAccessDeniedClearsGhostRunning(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	fakePID := int64(4)
+	fakeStart := time.Now().Add(-time.Hour).UnixMilli()
+	fakeExe := filepath.Join(e.inst().RootPath, "server", "DayZServer_x64.exe")
+	_, err := e.st.Write.Exec(
+		`UPDATE instances SET status='running', desired_state='running', pid=?, pid_started_at=?, pid_executable_path=? WHERE id=?`,
+		fakePID, fakeStart, fakeExe, e.id,
+	)
+	require.NoError(t, err)
+
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusCrashed, i.Status, "C9: ERROR_ACCESS_DENIED nao pode deixar instancia em running fantasma")
+	assert.Nil(t, i.Pid)
+}
+
+// C10: falha na persistencia da tupla PID apos CREATE_SUSPENDED termina o processo antes de ResumeThread (zero orfaos).
+func TestC10SuspendedSpawnKillsOnPersistFailure(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	restore := e.sup.SetSaveIdentityForTest(func(context.Context, *dbq.Instance) error {
+		return errors.New("sqlite disk full simulado")
+	})
+	defer restore()
+
+	err := e.sup.Start(ctxT(t, 15*time.Second), e.id)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sqlite disk full simulado")
+
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusStopped, i.Status)
+	assert.Nil(t, i.Pid)
+
+	exe := filepath.Join(i.RootPath, "server", "DayZServer_x64.exe")
+	found, ferr := proc.FindByExe(exe)
+	if found != nil {
+		_ = found.Kill()
+		found.Close()
+	}
+	assert.ErrorIs(t, ferr, proc.ErrNotRunning, "C10: nenhum processo orfao pode restar vivo apos falha ao persistir PID")
+}
+
+// C10: na reconciliacao, processo vivo de <root>\server\DayZServer_x64.exe sem tupla PID no banco e adotado com alerta adopted_process.
+func TestC10ReconcileAdoptsOrphanProcessByExe(t *testing.T) {
+	e := newEnv(t, "normal", nil)
+	var evMu sync.Mutex
+	var events []string
+	e.sup = supervisor.New(supervisor.Options{
+		Config: e.cfg, Store: e.st, Box: e.box, RestartBackoff: 200 * time.Millisecond, StableAfter: time.Hour,
+		OnEvent: func(id, action string, _ map[string]any) {
+			evMu.Lock()
+			events = append(events, id+":"+action)
+			evMu.Unlock()
+		},
+	})
+	require.NoError(t, e.sup.Start(ctxT(t, 30*time.Second), e.id))
+	origID, ok := e.identity()
+	require.True(t, ok)
+
+	// Simula queda do daemon com tupla PID ausente no banco enquanto o processo continua vivo.
+	e.sup.Close()
+	_, err := e.st.Write.Exec(`UPDATE instances SET status='stopped', pid=NULL, pid_started_at=NULL, pid_executable_path=NULL WHERE id=?`, e.id)
+	require.NoError(t, err)
+
+	e.sup = supervisor.New(supervisor.Options{
+		Config: e.cfg, Store: e.st, Box: e.box, RestartBackoff: 200 * time.Millisecond, StableAfter: time.Hour,
+		OnEvent: func(id, action string, _ map[string]any) {
+			evMu.Lock()
+			events = append(events, id+":"+action)
+			evMu.Unlock()
+		},
+	})
+	require.NoError(t, e.sup.Reconcile(ctxT(t, 10*time.Second)))
+	defer func() { _ = e.sup.Stop(ctxT(t, 30*time.Second), e.id, supervisor.StopOptions{}) }()
+
+	i := e.inst()
+	assert.Equal(t, supervisor.StatusRunning, i.Status, "processo orfao deve ser adotado como running")
+	require.NotNil(t, i.Pid)
+	assert.Equal(t, int64(origID.PID), *i.Pid)
+	evMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	evMu.Unlock()
+	assert.Contains(t, gotEvents, e.id+":instance.adopted_process")
 }

@@ -69,7 +69,10 @@ func newRemote(t *testing.T) *remote {
 	srv := &api.Server{Store: st, Sup: sup, Audit: audit.New(st), Auth: svc, Version: "teste",
 		Content: &content.Service{Cfg: &config.Config{ContentMaxFileMB: 1}, Store: st}, ContentMaxMB: 1}
 	hs := httptest.NewServer(srv.RemoteHandler())
-	t.Cleanup(hs.Close)
+	t.Cleanup(func() {
+		hs.Close()
+		srv.WaitAsyncOps()
+	})
 	return &remote{t: t, url: hs.URL, st: st, svc: svc, sup: sup, totp: enr.Secret, now: &now}
 }
 
@@ -193,7 +196,7 @@ func TestRemoteRBACAndMFA(t *testing.T) {
 	assert.Equal(t, "chernarus_1", list[0].ID)
 
 	resp, _ = h.do("POST", "/v1/instances/chernarus_1/start", mod, nil, nil)
-	assert.Equal(t, http.StatusOK, resp.StatusCode, "moderador da start")
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode, "moderador da start (202 Accepted)")
 	resp, _ = h.do("POST", "/v1/instances/deerisle_1/start", mod, nil, nil)
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "outra instancia")
 	resp, _ = h.do("GET", "/v1/instances/deerisle_1", mod, nil, nil)
@@ -875,7 +878,8 @@ func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
 	rec := serveReq(http.MethodPost, "/v1/instances/chernarus_1/start", "[::1]:52001", sess.AccessToken, nil, map[string]string{
 		"CF-Connecting-IP": "2001:0DB8:0000:0000:0000:0000:0000:002A",
 	})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	srv.WaitAsyncOps()
 
 	// Criacao e uso de API key com step-up MFA atras do tunel loopback.
 	otpCode := nextOTP()
@@ -916,13 +920,15 @@ func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
 	rec = serveReq(http.MethodPost, "/v1/instances/chernarus_1/stop", "127.0.0.1:53001", sess.AccessToken, api.StopRequest{}, map[string]string{
 		"CF-Connecting-IP": "",
 	})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	srv.WaitAsyncOps()
 
 	rec = serveReq(http.MethodPost, "/v1/instances/chernarus_1/restart", "[::1]:53002", sess.AccessToken, api.RestartRequest{Reason: "teste"}, map[string]string{
 		"CF-Connecting-IP": "invalido, 1.2.3.4",
 		"X-Forwarded-For":  "198.51.100.99",
 	})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	srv.WaitAsyncOps()
 
 	// (c) Fora de loopback com CF-Connecting-IP forjado ignora o cabecalho e usa RemoteAddr.
 	rec = serveReq(http.MethodPost, "/api/auth/login", "192.0.2.50:44321", "", api.LoginRequest{

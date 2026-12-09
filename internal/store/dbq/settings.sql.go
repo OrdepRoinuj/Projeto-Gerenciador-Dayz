@@ -118,6 +118,22 @@ func (q *Queries) NextRevision(ctx context.Context, instanceID string) (int64, e
 	return next_rev, err
 }
 
+const promotePendingMissionFolder = `-- name: PromotePendingMissionFolder :exec
+UPDATE instances
+SET mission_folder = pending_mission_folder, pending_mission_folder = '', updated_at = ?
+WHERE id = ? AND pending_mission_folder != ''
+`
+
+type PromotePendingMissionFolderParams struct {
+	UpdatedAt int64
+	ID        string
+}
+
+func (q *Queries) PromotePendingMissionFolder(ctx context.Context, arg PromotePendingMissionFolderParams) error {
+	_, err := q.db.ExecContext(ctx, promotePendingMissionFolder, arg.UpdatedAt, arg.ID)
+	return err
+}
+
 const pruneRevisions = `-- name: PruneRevisions :exec
 DELETE FROM config_revisions WHERE instance_id = ?1 AND rev <= CAST(?2 AS INTEGER)
 `
@@ -192,6 +208,21 @@ func (q *Queries) SetJoinPassword(ctx context.Context, arg SetJoinPasswordParams
 	return err
 }
 
+const setPendingMissionFolder = `-- name: SetPendingMissionFolder :exec
+UPDATE instances SET pending_mission_folder = ?, config_pending_restart = 1, updated_at = ? WHERE id = ?
+`
+
+type SetPendingMissionFolderParams struct {
+	PendingMissionFolder string
+	UpdatedAt            int64
+	ID                   string
+}
+
+func (q *Queries) SetPendingMissionFolder(ctx context.Context, arg SetPendingMissionFolderParams) error {
+	_, err := q.db.ExecContext(ctx, setPendingMissionFolder, arg.PendingMissionFolder, arg.UpdatedAt, arg.ID)
+	return err
+}
+
 const setRconPassword = `-- name: SetRconPassword :exec
 UPDATE instances SET rcon_password_enc = ?, rcon_password_ver = rcon_password_ver + 1 WHERE id = ?
 `
@@ -207,7 +238,7 @@ func (q *Queries) SetRconPassword(ctx context.Context, arg SetRconPasswordParams
 }
 
 const updateInstanceMissionFolder = `-- name: UpdateInstanceMissionFolder :exec
-UPDATE instances SET mission_folder = ?, updated_at = ? WHERE id = ?
+UPDATE instances SET mission_folder = ?, pending_mission_folder = '', updated_at = ? WHERE id = ?
 `
 
 type UpdateInstanceMissionFolderParams struct {

@@ -8,7 +8,9 @@ package api
 import (
 	"encoding/json"
 	"path/filepath"
+	"unicode/utf8"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
@@ -54,13 +56,14 @@ type Live struct {
 }
 
 type Paths struct {
-	Root            string `json:"root"`
-	ServerBin       string `json:"server_bin"`
-	Profiles        string `json:"profiles"`
-	BattlEye        string `json:"battleye"`
-	MissionTemplate string `json:"mission_template"`
-	MissionFolder   string `json:"mission_folder"`
-	Storage         string `json:"storage"`
+	Root                 string `json:"root"`
+	ServerBin            string `json:"server_bin"`
+	Profiles             string `json:"profiles"`
+	BattlEye             string `json:"battleye"`
+	MissionTemplate      string `json:"mission_template"`
+	MissionFolder        string `json:"mission_folder"`
+	PendingMissionFolder string `json:"pending_mission_folder,omitempty"`
+	Storage              string `json:"storage"`
 }
 
 type Network struct {
@@ -159,10 +162,55 @@ type StopRequest struct {
 	ForceAfterSec int `json:"force_after_sec,omitempty"`
 }
 
+// Validate valida os limites de borda de StopRequest (C2).
+func (r StopRequest) Validate() error {
+	if r.ForceAfterSec < 0 || r.ForceAfterSec > 600 {
+		return cli.Codef(cli.ExitUsage, "force_after_sec fora da faixa 0..600: %d", r.ForceAfterSec)
+	}
+	if err := validateWarnMins(r.WarnMins); err != nil {
+		return err
+	}
+	return validateReason(r.Reason)
+}
+
 // RestartRequest e o corpo de POST /v1/instances/{id}/restart. Sem warn_mins usa os da instancia.
 type RestartRequest struct {
 	Reason   string `json:"reason,omitempty"`
 	WarnMins *[]int `json:"warn_mins,omitempty"`
+}
+
+// Validate valida os limites de borda de RestartRequest (C2).
+func (r RestartRequest) Validate() error {
+	if r.WarnMins != nil {
+		if err := validateWarnMins(*r.WarnMins); err != nil {
+			return err
+		}
+	}
+	return validateReason(r.Reason)
+}
+
+func validateWarnMins(mins []int) error {
+	if len(mins) > 5 {
+		return cli.Codef(cli.ExitUsage, "warn_mins aceita no maximo 5 itens (recebidos %d)", len(mins))
+	}
+	for _, m := range mins {
+		if m < 0 || m > 120 {
+			return cli.Codef(cli.ExitUsage, "warn_mins fora da faixa 0..120: %d", m)
+		}
+	}
+	return nil
+}
+
+func validateReason(reason string) error {
+	if utf8.RuneCountInString(reason) > 120 {
+		return cli.Codef(cli.ExitUsage, "reason excede o limite de 120 caracteres")
+	}
+	for _, r := range reason {
+		if r < 0x20 || r == 0x7f {
+			return cli.Codef(cli.ExitUsage, "reason contem caractere de controle proibido")
+		}
+	}
+	return nil
 }
 
 // Health e a resposta de GET /v1/health.
@@ -213,7 +261,7 @@ func toInstance(i dbq.Instance, cfg *dbq.InstanceServerCfg, mods []dbq.ListInsta
 		},
 		Paths: Paths{
 			Root: i.RootPath, ServerBin: filepath.Join("server", platform.ServerBinary), Profiles: "profiles", BattlEye: "battleye",
-			MissionTemplate: i.MissionTemplate, MissionFolder: i.MissionFolder,
+			MissionTemplate: i.MissionTemplate, MissionFolder: i.MissionFolder, PendingMissionFolder: i.PendingMissionFolder,
 		},
 		Network:   Network{PortSlot: i.PortSlot, GamePort: i.GamePort, QueryPort: i.QueryPort, RConPort: i.RconPort, RConBindIP: "127.0.0.1"},
 		Resources: Resources{CPUCount: i.CpuCount, LimitFPS: i.LimitFps, CPUAffinityMask: i.CpuAffinityMask, ExtraFlags: extra},

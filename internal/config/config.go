@@ -79,6 +79,7 @@ type Config struct {
 	ModCheckInterval     time.Duration // checagem em lote da Steam Web API (spec §5.1)
 	ServerCheckInterval  time.Duration // checagem do buildid do servidor
 	ClientUpdateMaxDelay time.Duration // atraso maximo de rollout de mods de cliente e do servidor (spec §5.2)
+	ServerUpdateTimeout  time.Duration // prazo maximo do app_update em apply_update (padrao 30m, C10)
 	DepotKeepVersions    int           // versoes recentes mantidas por mod mesmo sem uso (GC)
 	LogRetentionDays     int           // limpeza de logs (spec §5.9)
 	WipeRetentionDays    int           // snapshots de wipe (spec §5.8)
@@ -159,6 +160,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mod_check_interval", "15m")
 	v.SetDefault("server_check_interval", "30m")
 	v.SetDefault("client_update_max_delay", "30m")
+	v.SetDefault("server_update_timeout", "30m")
 	v.SetDefault("depot_keep_versions", 2)
 	v.SetDefault("log_retention_days", 14)
 	v.SetDefault("wipe_retention_days", 30)
@@ -180,7 +182,7 @@ var knownKeys = []string{
 	"master_key_file", "master_key",
 	"shutdown_timeout_sec", "rpt_inspect_sec", "ready_timeout_sec", "liveness_interval_sec", "liveness_failures", "crash_loop_max",
 	"log_level", "log_format", "steamcmd_retries", "steam_user",
-	"mod_check_interval", "server_check_interval", "client_update_max_delay", "depot_keep_versions",
+	"mod_check_interval", "server_check_interval", "client_update_max_delay", "server_update_timeout", "depot_keep_versions",
 	"log_retention_days", "wipe_retention_days", "config_history_max",
 	"api_bind", "api_public_url", "trusted_proxy", "cors_origins", "tls_cert_file", "tls_key_file", "jwt_secret", "jwt_access_ttl", "jwt_refresh_ttl", "discord_webhook_url", "content_max_file_mb", "content_history_max",
 }
@@ -273,6 +275,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		ModCheckInterval:     v.GetDuration("mod_check_interval"),
 		ServerCheckInterval:  v.GetDuration("server_check_interval"),
 		ClientUpdateMaxDelay: v.GetDuration("client_update_max_delay"),
+		ServerUpdateTimeout:  v.GetDuration("server_update_timeout"),
 		DepotKeepVersions:    v.GetInt("depot_keep_versions"),
 		LogRetentionDays:     v.GetInt("log_retention_days"),
 		WipeRetentionDays:    v.GetInt("wipe_retention_days"),
@@ -346,6 +349,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ClientUpdateMaxDelay < 0 || c.DepotKeepVersions < 1 {
 		bad("ORD_CLIENT_UPDATE_MAX_DELAY >= 0 e ORD_DEPOT_KEEP_VERSIONS >= 1")
+	}
+	if c.ServerUpdateTimeout < time.Minute {
+		bad("ORD_SERVER_UPDATE_TIMEOUT precisa ser >= 1m")
 	}
 	if c.SteamCMDRetries < 0 || c.SteamCMDRetries > 10 {
 		bad("ORD_STEAMCMD_RETRIES %d fora de 0..10", c.SteamCMDRetries)

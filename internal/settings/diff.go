@@ -18,7 +18,10 @@ func render(s Snapshot, inst dbq.Instance) (string, error) {
 		pw = masked
 	}
 	extra := string(s.Server.Extra)
-	mission := s.Instance.MissionFolder
+	mission := s.Instance.PendingMissionFolder
+	if mission == "" {
+		mission = s.Instance.MissionFolder
+	}
 	if mission == "" {
 		mission = inst.MissionFolder
 	}

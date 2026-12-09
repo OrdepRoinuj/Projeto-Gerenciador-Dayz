@@ -36,13 +36,21 @@ func (s *Supervisor) Stop(ctx context.Context, id string, opt StopOptions) error
 		return cli.Codef(cli.ExitUsage, "--force-after %s e menor que ORD_SHUTDOWN_TIMEOUT_SEC (%s): o servidor precisa desse tempo para salvar",
 			opt.ForceAfter, s.cfg.ShutdownTimeout)
 	}
-	unlock := s.lock(id)
+	lctx, cancel := s.withLifecycle(ctx)
+	defer cancel()
+	unlock, err := s.lockCtx(lctx, id)
+	if err != nil {
+		if s.draining.Load() {
+			return ErrDraining
+		}
+		return err
+	}
 	defer unlock()
-	inst, err := s.load(ctx, id)
+	inst, err := s.load(lctx, id)
 	if err != nil {
 		return err
 	}
-	return s.stopLocked(ctx, &inst, opt, StatusStopped)
+	return s.stopLocked(lctx, &inst, opt, StatusStopped)
 }
 
 // RestartOptions controla um restart.
@@ -56,28 +64,48 @@ type RestartOptions struct {
 // Restart para graciosamente (com avisos), roda BeforeStart e sobe de novo. Uma instancia parada
 // apenas sobe. Toda a sequencia segura a trava da instancia (spec §3.3).
 func (s *Supervisor) Restart(ctx context.Context, id string, opt RestartOptions) error {
-	unlock := s.lock(id)
+	if s.draining.Load() {
+		return ErrDraining
+	}
+	lctx, cancel := s.withLifecycle(ctx)
+	defer cancel()
+	unlock, err := s.lockCtx(lctx, id)
+	if err != nil {
+		if s.draining.Load() {
+			return ErrDraining
+		}
+		return err
+	}
 	defer unlock()
-	inst, err := s.load(ctx, id)
+	if s.draining.Load() {
+		return ErrDraining
+	}
+	inst, err := s.load(lctx, id)
 	if err != nil {
 		return err
 	}
 	switch inst.Status {
 	case StatusRunning, StatusFrozen:
 		s.log.Info("restart", "instance", id, "reason", opt.Reason, "warn_mins", opt.WarnMins)
-		if err := s.stopLocked(ctx, &inst, StopOptions{WarnMins: opt.WarnMins, Reason: opt.Reason}, StatusRunning); err != nil {
+		if err := s.stopLocked(lctx, &inst, StopOptions{WarnMins: opt.WarnMins, Reason: opt.Reason}, StatusRunning); err != nil {
 			return err
 		}
 	case StatusStopped, StatusCrashed, StatusCrashLoop:
 	default:
 		return conflict("instancia %s em %s; restart indisponivel agora", id, inst.Status)
 	}
+	if s.draining.Load() {
+		return ErrDraining
+	}
 	if opt.BeforeStart != nil {
-		if err := opt.BeforeStart(ctx); err != nil {
+		if err := opt.BeforeStart(lctx); err != nil {
 			return err
 		}
 	}
-	inst, err = s.load(ctx, id)
+	if s.draining.Load() {
+		return ErrDraining
+	}
+	inst, err = s.load(lctx, id)
 	if err != nil {
 		return err
 	}
@@ -85,7 +113,7 @@ func (s *Supervisor) Restart(ctx context.Context, id string, opt RestartOptions)
 		inst.CrashCount, inst.RestartPaused = 0, 0
 	}
 	inst.DesiredState = StatusRunning
-	return s.boot(ctx, &inst)
+	return s.boot(lctx, &inst)
 }
 
 // stopLocked e a parada comum a Stop e Restart. desired e o desired_state final.
@@ -275,9 +303,17 @@ func (s *Supervisor) markStopped(inst *dbq.Instance, w *watcher) {
 
 // Relink recria as junctions de mods a partir do banco (ord instance relink). Exige instancia parada.
 func (s *Supervisor) Relink(ctx context.Context, id string) (depot.RelinkResult, error) {
-	unlock := s.lock(id)
+	lctx, cancel := s.withLifecycle(ctx)
+	defer cancel()
+	unlock, err := s.lockCtx(lctx, id)
+	if err != nil {
+		if s.draining.Load() {
+			return depot.RelinkResult{}, ErrDraining
+		}
+		return depot.RelinkResult{}, err
+	}
 	defer unlock()
-	inst, err := s.load(ctx, id)
+	inst, err := s.load(lctx, id)
 	if err != nil {
 		return depot.RelinkResult{}, err
 	}

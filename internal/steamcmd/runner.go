@@ -13,10 +13,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const maxCapturedOutputBytes = 4 * 1024 * 1024
+const (
+	maxCapturedOutputBytes = 4 * 1024 * 1024
+	// DefaultIdleTimeout e o tempo maximo sem saida em stdout/stderr antes do watchdog encerrar o SteamCMD (C10).
+	DefaultIdleTimeout = 10 * time.Minute
+)
 
 // Codigos de falha classificados a partir da saida.
 const (
@@ -83,10 +88,86 @@ type Runner struct {
 	Retries     int
 	RetriesFunc func() int    // opcional: leitura dinamica de retentativas por execucao (thread-safe)
 	Backoff     time.Duration // base do backoff; padrao 30 s
+	IdleTimeout time.Duration // watchdog de inatividade sem saida; padrao 10 min (C10)
 	Stream      *StreamBroker // opcional: streaming sanitizado da saida/comandos (ADR-05)
 	Log         *slog.Logger
 
 	mu sync.Mutex // uma execucao por vez (spec §3.3: fila global, um job por vez)
+}
+
+func (r *Runner) idleTimeout() time.Duration {
+	if r.IdleTimeout > 0 {
+		return r.IdleTimeout
+	}
+	return DefaultIdleTimeout
+}
+
+// startProcessGuard associa o processo a um Windows Job Object (KILL_ON_JOB_CLOSE) e inicia o
+// watchdog de inatividade e cancelamento de contexto (C10). Chame stop() apos cmd.Wait().
+func (r *Runner) startProcessGuard(ctx context.Context, cmd *exec.Cmd, stdout io.Closer) (*procJob, func(), *atomic.Bool, func()) {
+	log := r.Log
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	job, err := attachProcessJob(cmd.Process.Pid)
+	if err != nil {
+		log.Warn("SteamCMD sem Job Object; usando encerramento direto", "pid", cmd.Process.Pid, "err", err)
+	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	touch := func() { lastActivity.Store(time.Now().UnixNano()) }
+	var timedOut atomic.Bool
+
+	killAll := func() {
+		job.Terminate()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		if stdout != nil {
+			_ = stdout.Close()
+		}
+	}
+
+	timeout := r.idleTimeout()
+	interval := min(timeout/4, 5*time.Second)
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+
+	done := make(chan struct{})
+	wdDone := make(chan struct{})
+	go func() {
+		defer close(wdDone)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				killAll()
+				return
+			case <-t.C:
+				idle := time.Since(time.Unix(0, lastActivity.Load()))
+				if idle >= timeout {
+					timedOut.Store(true)
+					log.Warn("SteamCMD encerrado por inatividade (watchdog)", "pid", cmd.Process.Pid, "idle", idle.Round(time.Millisecond), "limit", timeout)
+					killAll()
+					return
+				}
+			}
+		}
+	}()
+
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(done)
+			<-wdDone
+			job.Close()
+		})
+	}
+	return job, touch, &timedOut, stop
 }
 
 func (r *Runner) maxRetries() int {
@@ -251,6 +332,8 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("steamcmd: iniciando %s: %w", r.Path, err)
 	}
+	job, touch, idleTimedOut, stopGuard := r.startProcessGuard(ctx, cmd, stdout)
+	defer stopGuard()
 	// Instalacoes e downloads terminam com "Success"; consultas (app_info_print) nao.
 	// Apenas +app_info_print precisa reter a saida completa para o parser VDF (evita pico de RAM em downloads).
 	needSuccess := false
@@ -308,6 +391,9 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 	var pending []byte
 	for {
 		n, rerr := stdout.Read(buf)
+		if n > 0 {
+			touch()
+		}
 		pending = append(pending, buf[:n]...)
 		for {
 			i := indexEOL(pending)
@@ -324,6 +410,7 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 			}
 		}
 		if fail != nil && isPrompt(fail.Code) {
+			job.Terminate()
 			_ = cmd.Process.Kill()
 			break
 		}
@@ -334,9 +421,18 @@ func (r *Runner) once(ctx context.Context, args []string, onLine func(Line), emi
 	}
 	_, _ = io.Copy(io.Discard, stdout)
 	err = cmd.Wait()
+	stopGuard()
 	out := all.String()
 	if ctx.Err() != nil {
 		return out, ctx.Err()
+	}
+	if idleTimedOut.Load() {
+		return out, &Error{
+			Code:      FailTimeout,
+			Line:      fmt.Sprintf("watchdog de inatividade: sem saida por %s", r.idleTimeout()),
+			Transient: true,
+			ExitCode:  exitCode(err),
+		}
 	}
 	if fail != nil {
 		fail.ExitCode = exitCode(err)
@@ -433,6 +529,8 @@ func (r *Runner) RunWorkshopBatch(
 	if err := cmd.Start(); err != nil {
 		return res, fmt.Errorf("steamcmd: iniciando %s: %w", r.Path, err)
 	}
+	job, touch, idleTimedOut, stopGuard := r.startProcessGuard(ctx, cmd, stdout)
+	defer stopGuard()
 
 	currentID := ""
 	var fatal *Error
@@ -503,6 +601,9 @@ func (r *Runner) RunWorkshopBatch(
 	var pending []byte
 	for {
 		n, rerr := stdout.Read(buf)
+		if n > 0 {
+			touch()
+		}
 		pending = append(pending, buf[:n]...)
 		for {
 			i := indexEOL(pending)
@@ -519,6 +620,7 @@ func (r *Runner) RunWorkshopBatch(
 			}
 		}
 		if fatal != nil && isPrompt(fatal.Code) {
+			job.Terminate()
 			_ = cmd.Process.Kill()
 			break
 		}
@@ -529,11 +631,24 @@ func (r *Runner) RunWorkshopBatch(
 	}
 	_, _ = io.Copy(io.Discard, stdout)
 	err = cmd.Wait()
+	stopGuard()
 	if ctx.Err() != nil {
 		if emitStream {
 			r.publish(StreamEvent{Kind: KindError, JobID: meta.JobID, Operation: meta.Operation, Text: "execucao cancelada"})
 		}
 		return res, ctx.Err()
+	}
+	if idleTimedOut.Load() {
+		res.Fatal = &Error{
+			Code:      FailTimeout,
+			Line:      fmt.Sprintf("watchdog de inatividade: sem saida por %s", r.idleTimeout()),
+			Transient: true,
+			ExitCode:  exitCode(err),
+		}
+		if emitStream {
+			r.publish(StreamEvent{Kind: KindError, JobID: meta.JobID, Operation: meta.Operation, Text: safeStreamError(res.Fatal)})
+		}
+		return res, res.Fatal
 	}
 	if fatal != nil {
 		fatal.ExitCode = exitCode(err)

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/platform"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/proc"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/supervisor/bootdiag"
 )
@@ -29,7 +31,10 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 }
 
 func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
-	unlock := s.lock(id)
+	unlock, err := s.lockCtx(ctx, id)
+	if err != nil {
+		return
+	}
 	defer unlock()
 	inst, err := s.load(ctx, id)
 	if err != nil {
@@ -38,7 +43,9 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 	log := s.log.With("instance", id, "status", inst.Status)
 
 	var p *proc.Process
+	hadTuple := false
 	if ident, ok := identityOf(inst); ok {
+		hadTuple = true
 		p, err = proc.Open(ident)
 		switch {
 		case err == nil:
@@ -47,6 +54,26 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 		default:
 			log.Error("nao foi possivel verificar o processo; instancia deixada como esta", "err", err)
 			return
+		}
+	}
+	// C10: quando a tupla PID esta ausente (ou nao corresponde), varre processos ativos pelo
+	// image path <root>\server\DayZServer_x64.exe e adota o processo orfao emitindo alerta adopted_process.
+	adoptedByExe := false
+	if p == nil && !hadTuple {
+		expectedExe := filepath.Join(inst.RootPath, "server", platform.ServerBinary)
+		if found, ferr := proc.FindByExe(expectedExe); ferr == nil && found != nil {
+			p = found
+			adoptedByExe = true
+			setIdentity(&inst, p.Identity())
+			log.Warn("ALERTA adopted_process: processo vivo encontrado sem tupla PID e adotado",
+				"alert", "adopted_process", "pid", p.Identity().PID, "exe", p.Identity().Exe)
+			if s.opt.OnEvent != nil {
+				s.opt.OnEvent(id, "instance.adopted_process", map[string]any{
+					"pid": p.Identity().PID,
+					"exe": p.Identity().Exe,
+				})
+			}
+			s.saveBG(&inst)
 		}
 	}
 	alive := p != nil
@@ -120,7 +147,15 @@ func (s *Supervisor) reconcileOne(ctx context.Context, id string) {
 			}
 		}
 		if alive {
-			log.Warn("ALERTA adopted_process: processo vivo de instancia parada adotado como running", "alert", "adopted_process")
+			if !adoptedByExe {
+				log.Warn("ALERTA adopted_process: processo vivo de instancia parada adotado como running", "alert", "adopted_process", "pid", p.Identity().PID)
+				if s.opt.OnEvent != nil {
+					s.opt.OnEvent(id, "instance.adopted_process", map[string]any{
+						"pid": p.Identity().PID,
+						"exe": p.Identity().Exe,
+					})
+				}
+			}
 			inst.Status = StatusRunning
 			s.saveBG(&inst)
 			handed = true
@@ -135,15 +170,19 @@ func (s *Supervisor) resumeBoot(id string, p *proc.Process) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		unlock := s.lock(id)
+		unlock, err := s.lockCtx(s.lifecycleCtx, id)
+		if err != nil {
+			p.Close()
+			return
+		}
 		defer unlock()
-		inst, err := s.load(s.ctx, id)
+		inst, err := s.load(s.lifecycleCtx, id)
 		if err != nil {
 			p.Close()
 			return
 		}
 		inst.Status = StatusStarting
-		if err := s.finishBoot(s.ctx, &inst, p); err != nil && s.ctx.Err() == nil {
+		if err := s.finishBoot(s.lifecycleCtx, &inst, p); err != nil && s.lifecycleCtx.Err() == nil && s.ctx.Err() == nil {
 			s.log.Error("readiness retomada falhou", "instance", id, "err", err)
 		}
 	}()
@@ -155,19 +194,22 @@ func (s *Supervisor) resumeStop(id string, p *proc.Process) {
 	go func() {
 		defer s.wg.Done()
 		defer p.Close()
-		unlock := s.lock(id)
-		defer unlock()
-		inst, err := s.load(s.ctx, id)
+		unlock, err := s.lockCtx(s.lifecycleCtx, id)
 		if err != nil {
 			return
 		}
-		client, err := s.dialRCon(s.ctx, inst)
+		defer unlock()
+		inst, err := s.load(s.lifecycleCtx, id)
+		if err != nil {
+			return
+		}
+		client, err := s.dialRCon(s.lifecycleCtx, inst)
 		if err != nil {
 			s.log.Error("RCon indisponivel ao retomar a parada; instancia segue em stopping", "instance", id, "err", err)
 			return
 		}
 		defer func() { _ = client.Close() }()
-		ctx, cancel := context.WithTimeout(s.ctx, s.cfg.ShutdownTimeout+30*time.Second)
+		ctx, cancel := context.WithTimeout(s.lifecycleCtx, s.cfg.ShutdownTimeout+30*time.Second)
 		defer cancel()
 		if err := s.shutdownAndWait(ctx, &inst, nil, p, client, 0); err != nil {
 			s.log.Warn("parada retomada terminou com erro", "instance", id, "err", err)

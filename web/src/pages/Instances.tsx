@@ -196,6 +196,11 @@ function Row({
             <Icon name="trash" />
           </button>
         )}
+        {act.notice && (
+          <span className="ok small" role="status">
+            {act.notice}
+          </span>
+        )}
         {act.error && <span className="bad small">{act.error}</span>}
         {relinkNote && (
           <span className="ok small" role="status">

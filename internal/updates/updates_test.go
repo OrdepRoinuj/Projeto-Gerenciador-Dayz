@@ -63,8 +63,9 @@ func TestDue(t *testing.T) {
 }
 
 type fakeRestarter struct {
-	mu    sync.Mutex
-	calls []supervisor.RestartOptions
+	mu     sync.Mutex
+	calls  []supervisor.RestartOptions
+	booted int
 }
 
 func (f *fakeRestarter) Restart(ctx context.Context, _ string, opt supervisor.RestartOptions) error {
@@ -72,12 +73,22 @@ func (f *fakeRestarter) Restart(ctx context.Context, _ string, opt supervisor.Re
 	f.calls = append(f.calls, opt)
 	f.mu.Unlock()
 	if opt.BeforeStart != nil {
-		return opt.BeforeStart(ctx)
+		if err := opt.BeforeStart(ctx); err != nil {
+			return err
+		}
 	}
+	f.mu.Lock()
+	f.booted++
+	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeRestarter) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.calls) }
+func (f *fakeRestarter) bootCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.booted
+}
 
 type fakeDownloader struct{ ids []string }
 
@@ -371,4 +382,103 @@ func TestDynamicClientUpdateMaxDelayPauseAndRace(t *testing.T) {
 	}()
 	wg.Wait()
 	e.svc.Wait()
+}
+
+func TestC10ApplyUpdateRefusedWhenQueuePaused(t *testing.T) {
+	e := setup(t, 0)
+	ctx := context.Background()
+	q := jobs.New(e.st, nil)
+	q.SetPaused(true)
+	e.svc.Queue = q
+
+	_, err := e.st.Write.Exec(`UPDATE instances SET update_mode='immediate', auto_update_server=1, server_build_id='100' WHERE id='i1'`)
+	require.NoError(t, err)
+	e.svc.SetBuild(223350, "200")
+
+	e.svc.Tick(ctx)
+	e.svc.Wait()
+	assert.Zero(t, e.sup.count(), "C10: apply_update de servidor deve ser recusado antes de parar a instancia quando Queue.Paused()==true")
+
+	// Ao despausar a fila, o proximo Tick dispara o apply_update normalmente.
+	q.SetPaused(false)
+	e.svc.Tick(ctx)
+	e.svc.Wait()
+	assert.Equal(t, 1, e.sup.count(), "apos retomar a fila, apply_update e executado")
+}
+
+type queueDeployer struct {
+	q *jobs.Queue
+}
+
+func (d *queueDeployer) Redeploy(ctx context.Context, id, by string) (string, error) {
+	return d.q.Add(ctx, jobs.Enqueue{JobType: "deploy", InstanceID: id, Urgent: true, RequestedBy: by})
+}
+
+func TestC10ApplyUpdateTimeoutCancelsJobBootsCurrentAndAlerts(t *testing.T) {
+	e := setup(t, 0)
+	ctx := context.Background()
+	q := jobs.New(e.st, nil)
+	started := make(chan string, 1)
+	cancelled := make(chan struct{}, 1)
+	q.Register("deploy", func(jctx context.Context, job dbq.Job, _ func(int)) error {
+		select {
+		case started <- job.ID:
+		default:
+		}
+		<-jctx.Done()
+		select {
+		case cancelled <- struct{}{}:
+		default:
+		}
+		return jctx.Err()
+	})
+	qctx, stopQ := context.WithCancel(ctx)
+	qdone := make(chan struct{})
+	go func() { q.Run(qctx); close(qdone) }()
+	t.Cleanup(func() { stopQ(); <-qdone })
+
+	var evMu sync.Mutex
+	var events []string
+	e.svc.Queue = q
+	e.svc.Prov = &queueDeployer{q: q}
+	e.svc.ServerUpdateTimeout = 200 * time.Millisecond
+	e.svc.OnEvent = func(id, action string, _ map[string]any) {
+		evMu.Lock()
+		events = append(events, id+":"+action)
+		evMu.Unlock()
+	}
+
+	_, err := e.st.Write.Exec(`UPDATE instances SET update_mode='immediate', auto_update_server=1, server_build_id='100' WHERE id='i1'`)
+	require.NoError(t, err)
+	e.svc.SetBuild(223350, "200")
+
+	e.svc.Tick(ctx)
+	var deployJobID string
+	select {
+	case deployJobID = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("job deploy nao iniciou")
+	}
+	e.svc.Wait()
+
+	// 1. Job de deploy foi cancelado pelo timeout.
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("job deploy nao recebeu cancelamento no timeout")
+	}
+	require.Eventually(t, func() bool {
+		j, err := e.st.R.GetJob(ctx, deployJobID)
+		return err == nil && j.Status == jobs.StatusCancelled
+	}, 3*time.Second, 25*time.Millisecond, "job deploy deve ficar cancelled no banco")
+
+	// 2. A instancia voltou a subir com os binarios atuais (BeforeStart retornou nil no timeout).
+	assert.Equal(t, 1, e.sup.count())
+	assert.Equal(t, 1, e.sup.bootCount(), "C10: instancia deve subir novamente com os binarios atuais apos update_timeout")
+
+	// 3. Alerta update_timeout foi disparado.
+	evMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	evMu.Unlock()
+	assert.Contains(t, gotEvents, "i1:update_timeout")
 }
