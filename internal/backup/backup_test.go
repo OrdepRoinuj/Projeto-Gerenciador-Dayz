@@ -529,3 +529,34 @@ func TestSwapDirProtectsOrphanOldAndRestoreRollsBackOnPromotionFailure(t *testin
 	assert.NoDirExists(t, mission+".ord-old")
 	assert.NoDirExists(t, keysExtra+".ord-old")
 }
+
+func TestCreateStreamsSHA256MatchesDiskAndRestores(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+
+	b, err := e.svc.Create(ctx, "i1", backup.KindManual, "stream-hash", false, "admin")
+	require.NoError(t, err)
+	assert.NoFileExists(t, b.Path+".tmp", "arquivo temporario deve ser promovido atomicamente")
+
+	row, err := e.st.R.GetBackup(ctx, b.ID)
+	require.NoError(t, err)
+
+	diskSum, diskSize := shaOf(t, b.Path)
+	assert.Equal(t, diskSum, row.Sha256, "SHA-256 calculado em fluxo deve coincidir exatamente com o .zip final em disco")
+	assert.Equal(t, diskSize, row.SizeBytes, "tamanho em bytes gravado no banco deve coincidir com o .zip final")
+	assert.Equal(t, diskSize, b.SizeBytes)
+
+	// Confirma que Restore valida o SHA-256 gravado e restaura o conteudo original.
+	mission := filepath.Join(e.root, "server", "mpmissions", "ord.chernarusplus")
+	write(t, filepath.Join(mission, "db", "types.xml"), "<types>alterado</types>")
+	pre, err := e.svc.Restore(ctx, "i1", b.ID, "admin")
+	require.NoError(t, err)
+	assert.Equal(t, "<types>original</types>", read(t, filepath.Join(mission, "db", "types.xml")))
+
+	// O pre_restore tambem deve ter SHA-256 e tamanho exatos em disco.
+	preRow, err := e.st.R.GetBackup(ctx, pre.ID)
+	require.NoError(t, err)
+	preSum, preSize := shaOf(t, pre.Path)
+	assert.Equal(t, preSum, preRow.Sha256)
+	assert.Equal(t, preSize, preRow.SizeBytes)
+}

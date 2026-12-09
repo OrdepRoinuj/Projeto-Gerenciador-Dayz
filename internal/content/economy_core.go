@@ -1001,16 +1001,16 @@ func (s *Service) ImportModTypes(ctx context.Context, id string, req ImportModTy
 		merged = true
 	}
 
-	var toAdd []string
+	var missingNames []string
 	seenInMod := map[string]bool{}
 	skipped := 0
 	for _, mf := range modFiles {
-		for _, t := range mf.Doc.Root.ChildrenNamed("type") {
-			n, _ := t.Attr("name")
+		for _, t := range mf.Types {
+			n := strings.TrimSpace(t.Name)
 			if n == "" {
 				continue
 			}
-			ln := strings.ToLower(strings.TrimSpace(n))
+			ln := strings.ToLower(n)
 			if seenInMod[ln] {
 				continue
 			}
@@ -1019,12 +1019,17 @@ func (s *Service) ImportModTypes(ctx context.Context, id string, req ImportModTy
 				skipped++
 				continue
 			}
-			toAdd = append(toAdd, dedentTypeBlock(mf.Doc, t))
+			missingNames = append(missingNames, n)
 		}
 	}
 
-	if len(toAdd) == 0 && merged && alreadyRegistered {
+	if len(missingNames) == 0 && merged && alreadyRegistered {
 		return ImportModTypesResult{}, cli.Codef(cli.ExitConflict, "todos os %d itens do mod ja constam na economia (%s)", skipped, targetKey)
+	}
+
+	toAdd, err := extractModTypeFragments(modFiles, missingNames)
+	if err != nil {
+		return ImportModTypesResult{}, err
 	}
 
 	editors := map[string]*xmlpatch.Editor{}

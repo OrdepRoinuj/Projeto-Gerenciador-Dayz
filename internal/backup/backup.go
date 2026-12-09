@@ -211,7 +211,9 @@ func (s *Service) create(ctx context.Context, inst dbq.Instance, kind, label, co
 	if err != nil {
 		return Backup{}, err
 	}
-	zw := zip.NewWriter(f)
+	hasher := sha256.New()
+	var written byteCounter
+	zw := zip.NewWriter(io.MultiWriter(f, hasher, &written))
 	fail := func(err error) (Backup, error) {
 		_ = zw.Close()
 		_ = f.Close()
@@ -256,6 +258,11 @@ func (s *Service) create(ctx context.Context, inst dbq.Instance, kind, label, co
 		_ = os.Remove(tmp)
 		return Backup{}, err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return Backup{}, err
+	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return Backup{}, err
@@ -264,10 +271,8 @@ func (s *Service) create(ctx context.Context, inst dbq.Instance, kind, label, co
 		_ = os.Remove(tmp)
 		return Backup{}, err
 	}
-	sum, size, err := fileSHA(final)
-	if err != nil {
-		return Backup{}, err
-	}
+	sum := hex.EncodeToString(hasher.Sum(nil))
+	size := int64(written)
 	var lbl *string
 	if label != "" {
 		lbl = &label
@@ -346,6 +351,13 @@ func addFile(zw *zip.Writer, name, path string, m *Manifest) error {
 	}
 	m.Files = append(m.Files, ManifestFile{Path: name, Size: n, SHA256: hex.EncodeToString(h.Sum(nil))})
 	return nil
+}
+
+type byteCounter int64
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
 }
 
 func fileSHA(path string) (string, int64, error) {

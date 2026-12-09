@@ -58,16 +58,20 @@ type Server struct {
 	Log      *slog.Logger
 	Version  string
 
-	CORSOrigins       []string               // ORD_CORS_ORIGINS (so desenvolvimento)
-	TrustedProxy      string                 // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
-	Web               fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
-	Content           ContentControl         // [F3] editor de conteudo; opcional nos testes
-	ContentMaxMB      int                    // ORD_CONTENT_MAX_FILE_MB
-	Service           ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
-	Policies          PolicyControl          // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
-	SteamStream       *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
-	MaxWSPerPrincipal int                    // 0 = DefaultMaxWSPerPrincipal (8)
-	MaxWSPerInstance  int                    // 0 = DefaultMaxWSPerInstance (16)
+	CORSOrigins              []string               // ORD_CORS_ORIGINS (so desenvolvimento)
+	TrustedProxy             string                 // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
+	Web                      fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
+	Content                  ContentControl         // [F3] editor de conteudo; opcional nos testes
+	ContentMaxMB             int                    // ORD_CONTENT_MAX_FILE_MB
+	Service                  ServiceControl         // [F2 / CR-001] controle de servico e subsistemas; opcional nos testes
+	Policies                 PolicyControl          // politicas operacionais nao sensiveis em daemon_settings; opcional nos testes
+	SteamStream              *steamcmd.StreamBroker // opcional: streaming sanitizado do SteamCMD
+	MaxWSPerPrincipal        int                    // 0 = DefaultMaxWSPerPrincipal (8)
+	MaxWSPerInstance         int                    // 0 = DefaultMaxWSPerInstance (16)
+	MaxLogFollowPerPrincipal int                    // 0 = DefaultMaxLogFollowPerPrincipal (4)
+	MaxLogFollowPerInstance  int                    // 0 = DefaultMaxLogFollowPerInstance (8)
+	ReadHeaderTimeout        time.Duration          // 0 = DefaultReadHeaderTimeout (10s)
+	ReadTimeout              time.Duration          // 0 = DefaultReadTimeout (30s)
 
 	// ctx do daemon: as operacoes de ciclo de vida usam este contexto, nao o da requisicao,
 	// para que fechar a CLI no meio de um start nao abandone a readiness.
@@ -75,7 +79,8 @@ type Server struct {
 	ctx            context.Context
 	events         hub // WebSocket /api/events
 	consoleClients atomic.Int32
-	wsLim          wsLimiter
+	wsLim          streamLimiter
+	followLim      streamLimiter
 
 	opMu         sync.Mutex
 	inFlight     map[string]bool
@@ -149,10 +154,37 @@ func (s *Server) ServeRemote(ctx context.Context, ln net.Listener, certFile, key
 	return s.serve(ctx, ln, s.RemoteHandler(), certFile, keyFile)
 }
 
-func (s *Server) serve(ctx context.Context, ln net.Listener, h http.Handler, certFile, keyFile string) error {
+// Timeouts padrao do servidor HTTP.
+const (
+	DefaultReadHeaderTimeout = 10 * time.Second
+	DefaultReadTimeout       = 30 * time.Second
+)
+
+func (s *Server) readHeaderTimeout() time.Duration {
+	if s.ReadHeaderTimeout > 0 {
+		return s.ReadHeaderTimeout
+	}
+	return DefaultReadHeaderTimeout
+}
+
+func (s *Server) readTimeout() time.Duration {
+	if s.ReadTimeout > 0 {
+		return s.ReadTimeout
+	}
+	return DefaultReadTimeout
+}
+
+// clearReadDeadline remove o deadline de leitura herdado de http.Server.ReadTimeout antes de
+// upgrades WebSocket ou streams HTTP longos (follow=1), evitando encerramento apos 30 s.
+func clearReadDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+}
+
+func (s *Server) newHTTPServer(ctx context.Context, h http.Handler, certFile string) *http.Server {
 	hs := &http.Server{
 		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: s.readHeaderTimeout(),
+		ReadTimeout:       s.readTimeout(),
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -160,6 +192,11 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, h http.Handler, cer
 	if certFile != "" {
 		hs.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	}
+	return hs
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener, h http.Handler, certFile, keyFile string) error {
+	hs := s.newHTTPServer(ctx, h, certFile)
 	errc := make(chan error, 1)
 	go func() {
 		if certFile != "" {

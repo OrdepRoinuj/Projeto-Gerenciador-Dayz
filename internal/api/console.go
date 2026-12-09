@@ -105,6 +105,7 @@ func (s *Server) consoleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clearReadDeadline(w)
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.originPatterns()})
 	if err != nil {
 		return

@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -36,16 +35,20 @@ var commonPragmas = []string{
 	"journal_mode(WAL)",
 }
 
+const readPoolConns = 4
+
 // writerPragmas garante fsync real em cada commit do pool de escrita (C6: diarios content_batches,
-// wipes, tupla PID e cadeia de auditoria).
+// wipes, tupla PID e cadeia de auditoria) e limita o crescimento do arquivo -wal em 64 MiB.
 var writerPragmas = []string{
 	"synchronous(FULL)",
+	"journal_size_limit(67108864)",
 }
 
-// readerPragmas mantem o pool de leitura somente leitura sem impactar performance de consultas.
+// readerPragmas mantem o pool de leitura somente leitura e com cache enxuto (~1 MiB por conexao).
 var readerPragmas = []string{
 	"synchronous(NORMAL)",
 	"query_only(1)",
+	"cache_size(-1024)",
 }
 
 // Store agrupa os dois pools e as queries geradas pelo sqlc.
@@ -115,9 +118,8 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = w.Close()
 		return nil, fmt.Errorf("store: abrindo pool de leitura: %w", err)
 	}
-	n := max(runtime.NumCPU(), 4)
-	r.SetMaxOpenConns(n)
-	r.SetMaxIdleConns(n)
+	r.SetMaxOpenConns(readPoolConns)
+	r.SetMaxIdleConns(readPoolConns)
 	r.SetConnMaxIdleTime(5 * time.Minute)
 
 	s := &Store{Write: w, Read: r, W: dbq.New(w), R: dbq.New(r)}
@@ -133,9 +135,32 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return s, nil
 }
 
-// Close fecha os dois pools.
+// CheckpointTruncate executa PRAGMA wal_checkpoint(TRUNCATE) no pool de escrita para
+// incorporar paginas do WAL e truncar o arquivo -wal.
+func (s *Store) CheckpointTruncate(ctx context.Context) error {
+	if s == nil || s.Write == nil {
+		return errors.New("store: pool de escrita indisponivel")
+	}
+	var busy, logPages, checkpointed int
+	if err := s.Write.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logPages, &checkpointed); err != nil {
+		return fmt.Errorf("store: wal_checkpoint(TRUNCATE): %w", err)
+	}
+	return nil
+}
+
+// Close executa PRAGMA optimize (best-effort) no pool de escrita e fecha os dois pools.
 func (s *Store) Close() error {
-	return errors.Join(s.Write.Close(), s.Read.Close())
+	var werr, rerr error
+	if s.Write != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = s.Write.ExecContext(ctx, "PRAGMA optimize;")
+		cancel()
+		werr = s.Write.Close()
+	}
+	if s.Read != nil {
+		rerr = s.Read.Close()
+	}
+	return errors.Join(werr, rerr)
 }
 
 // RevokeActiveRefreshTokens revoga todos os refresh tokens ainda ativos (revoked_at IS NULL)

@@ -292,6 +292,16 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	if lines <= 0 || lines > 10000 {
 		lines = 200
 	}
+	follow := r.URL.Query().Get("follow") == "1" && r.URL.Query().Get("file") == ""
+	if follow {
+		releaseFollow, limitReason, ok := s.acquireLogFollow(principalOf(r), id)
+		if !ok {
+			writeJSON(w, http.StatusTooManyRequests, Error{Message: limitReason, ExitCode: cli.ExitAuth})
+			return
+		}
+		defer releaseFollow()
+		clearReadDeadline(w)
+	}
 	dir := filepath.Join(inst.RootPath, "profiles")
 	var path string
 	if file := r.URL.Query().Get("file"); file != "" {
@@ -320,7 +330,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(data) //nolint:gosec // log em texto puro com nosniff, nunca HTML
-	if r.URL.Query().Get("follow") != "1" || r.URL.Query().Get("file") != "" {
+	if !follow {
 		return
 	}
 	flusher, _ := w.(http.Flusher)

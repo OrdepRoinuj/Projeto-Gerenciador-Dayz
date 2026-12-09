@@ -41,11 +41,11 @@ func TestDSNCarriesPragmas(t *testing.T) {
 	}
 	w := store.DSN(path, true)
 	assert.True(t, strings.HasPrefix(w, prefix), w)
-	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28FULL%29", "_txlock=immediate"} {
+	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28FULL%29", "journal_size_limit%2867108864%29", "_txlock=immediate"} {
 		assert.Contains(t, w, p)
 	}
 	r := store.DSN(path, false)
-	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28NORMAL%29", "query_only%281%29"} {
+	for _, p := range []string{"foreign_keys%281%29", "busy_timeout%285000%29", "journal_mode%28WAL%29", "synchronous%28NORMAL%29", "query_only%281%29", "cache_size%28-1024%29"} {
 		assert.Contains(t, r, p)
 	}
 	assert.NotContains(t, r, "_txlock")
@@ -102,15 +102,52 @@ func TestPragmasApplyToEveryConnection(t *testing.T) {
 		assert.Equal(t, "wal", mode, name)
 		assert.Equal(t, 5000, busy, name)
 		if name == "escrita" {
+			var journalLimit int64
+			require.NoError(t, db.QueryRowContext(ctx, "PRAGMA journal_size_limit").Scan(&journalLimit), name)
 			assert.Equal(t, 2, syncMode, "C6: pool de escrita deve operar com PRAGMA synchronous = 2 (FULL)")
 			assert.Equal(t, 0, queryOnly, "pool de escrita permite mutacoes")
+			assert.EqualValues(t, 67108864, journalLimit, "pool de escrita limita o WAL em 64 MiB")
 		} else {
+			var cacheSize int
+			require.NoError(t, db.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheSize), name)
 			assert.Equal(t, 1, syncMode, "pool de leitura mantem synchronous = 1 (NORMAL)")
 			assert.Equal(t, 1, queryOnly, "pool de leitura opera em modo somente leitura")
+			assert.Equal(t, -1024, cacheSize, "pool de leitura usa cache_size = -1024 (~1 MiB por conexao)")
 		}
 	}
+	assert.Equal(t, 4, s.Read.Stats().MaxOpenConnections, "pool de leitura fixo em 4 conexoes")
 	_, err := s.Read.ExecContext(ctx, "DELETE FROM instances")
 	require.Error(t, err, "pool de leitura deve recusar escritas")
+}
+
+func TestCheckpointTruncateAndCloseOptimize(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "data", "ord.db")
+	s, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	_, err = s.Migrate(ctx)
+	require.NoError(t, err)
+
+	// Gera paginas no WAL via escritas e confere que CheckpointTruncate executa sem erro.
+	for i := range 20 {
+		insertInstance(t, s, strings.Repeat("i", 1)+string(rune('a'+i)), int64(i))
+	}
+	require.NoError(t, s.CheckpointTruncate(ctx))
+
+	// Apos truncate sem leitores pendentes, o arquivo -wal (se existir) fica truncado em 0 bytes.
+	if st, statErr := os.Stat(dbPath + "-wal"); statErr == nil {
+		assert.Zero(t, st.Size(), "CheckpointTruncate deve truncar o arquivo -wal")
+	}
+
+	// Close roda PRAGMA optimize (best-effort) e fecha ambos os pools sem erro.
+	require.NoError(t, s.Close())
+	// Reabrir o banco confirma integridade e que os dados sobreviveram ao checkpoint + optimize.
+	s2, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s2.Close()) }()
+	insts, err := s2.R.ListInstances(ctx)
+	require.NoError(t, err)
+	assert.Len(t, insts, 20)
 }
 
 func TestAuditLogIsAppendOnly(t *testing.T) { // T-10
