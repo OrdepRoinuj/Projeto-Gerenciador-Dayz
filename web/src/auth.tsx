@@ -4,6 +4,40 @@ import { api, login as apiLogin, logout as apiLogout, refresh, setAccessToken, s
 
 type Status = "loading" | "anon" | "authed";
 
+const PWA_SESSION_KEY = "ord_pwa_session";
+
+/** Retorna true quando o app esta aberto em modo PWA instalado (iOS Safari ou Android/Desktop standalone). */
+export function isStandalonePWA(): boolean {
+  if (typeof window === "undefined") return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  if (nav.standalone === true) return true;
+  return Boolean(window.matchMedia?.("(display-mode: standalone)").matches);
+}
+
+function hasPWASessionFlag(): boolean {
+  try {
+    return sessionStorage.getItem(PWA_SESSION_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setPWASessionFlag(): void {
+  try {
+    sessionStorage.setItem(PWA_SESSION_KEY, "1");
+  } catch {
+    // Storage indisponivel/restrito: segue operando somente em memoria.
+  }
+}
+
+function clearPWASessionFlag(): void {
+  try {
+    sessionStorage.removeItem(PWA_SESSION_KEY);
+  } catch {
+    // Storage indisponivel/restrito.
+  }
+}
+
 interface AuthState {
   status: Status;
   me: Me | null;
@@ -40,6 +74,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let alive = true;
     const epoch = sessionEpochRef.current;
     (async () => {
+      // Em PWA standalone (iOS Safari / Android WebAPK), o cookie de sessao pode sobreviver
+      // ao fechamento na multitarefa. Sem a flag efemera em sessionStorage, revoga o cookie
+      // best-effort e exige novo login.
+      if (isStandalonePWA() && !hasPWASessionFlag()) {
+        setAccessToken(null);
+        setMe(null);
+        setStatus("anon");
+        void apiLogout();
+        return;
+      }
       const ok = await refresh();
       if (!alive || epoch !== sessionEpochRef.current) return;
       if (!ok) {
@@ -66,6 +110,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUnauthenticatedHandler(() => {
       const wasAuthed = statusRef.current === "authed";
       sessionEpochRef.current += 1;
+      clearPWASessionFlag();
       setAccessToken(null);
       setMe(null);
       setStatus("anon");
@@ -93,7 +138,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         try {
           await apiLogin(username, password);
           await loadMe();
+          setPWASessionFlag();
         } catch (err) {
+          clearPWASessionFlag();
           setAccessToken(null);
           setMe(null);
           setStatus("anon");
@@ -103,6 +150,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       logout: async () => {
         sessionEpochRef.current += 1;
         setSessionExpired(false);
+        clearPWASessionFlag();
         setMe(null);
         setStatus("anon");
         qc?.clear();
