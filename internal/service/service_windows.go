@@ -151,7 +151,7 @@ func Install(exe string, args []string, preshutdown time.Duration) error {
 	}
 	s, err := m.CreateService(Name, exe, mgr.Config{
 		DisplayName:      "ToxicLoopZ Daemon",
-		Description:      "Gerenciador de servidores DayZ — Ord Modding",
+		Description:      "Gerenciador de servidores DayZ — ORD Modding",
 		StartType:        mgr.StartAutomatic,
 		ServiceStartName: Account,
 	}, args...)

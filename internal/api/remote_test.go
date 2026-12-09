@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -173,8 +174,10 @@ func TestRemoteRBACAndMFA(t *testing.T) {
 	ctx := context.Background()
 	owner, _ := h.login("dono", ownerPW)
 
-	// owner cria um moderador da chernarus_1 (sem TOTP)
-	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "mod", Password: "senha-do-mod-123"}, nil)
+	// owner cria um moderador da chernarus_1 (sem TOTP); criacao de usuario exige MFA (C7)
+	resp, _ := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "mod", Password: "senha-do-mod-123"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "criar usuario exige MFA")
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "mod", Password: "senha-do-mod-123"}, map[string]string{api.OTPHeader: h.otp()})
 	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
 	var created api.UserCreated
 	require.NoError(t, json.Unmarshal(body, &created))
@@ -285,7 +288,7 @@ func TestSPA(t *testing.T) {
 func TestRemotePlayersWipesAndAuditFilters(t *testing.T) {
 	h := newRemote(t)
 	owner, _ := h.login("dono", ownerPW)
-	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, nil)
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, map[string]string{api.OTPHeader: h.otp()})
 	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
 	var created api.UserCreated
 	require.NoError(t, json.Unmarshal(body, &created))
@@ -395,7 +398,7 @@ func TestRemoteContentDraft(t *testing.T) {
 	require.NoError(t, err)
 
 	owner, _ := h.login("dono", ownerPW)
-	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, nil)
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, map[string]string{api.OTPHeader: h.otp()})
 	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
 	var cu api.UserCreated
 	require.NoError(t, json.Unmarshal(body, &cu))
@@ -495,7 +498,7 @@ func TestSessionCookieAttributesAndLogout(t *testing.T) {
 	}
 	_, _, err = svc.InitOwner(ctx, "dono", ownerPW)
 	require.NoError(t, err)
-	srv := &api.Server{Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	srv := &api.Server{Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: svc, TrustedProxy: api.TrustedProxyCloudflare, Version: "teste"}
 	handler := srv.RemoteHandler()
 
 	// 1. HTTPS direto (TLS): Secure=true, HttpOnly=true, SameSite=Strict, sem Max-Age/Expires persistente.
@@ -610,90 +613,115 @@ func TestClientIP(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name       string
+		mode       string
 		remoteAddr string
 		headers    http.Header
 		want       string
 	}{
 		{
-			name:       "loopback_ipv4_com_cf_ipv4_valido",
+			name:       "padrao_none_ignora_cf_e_xff_mesmo_em_loopback",
+			mode:       api.TrustedProxyNone,
+			remoteAddr: "127.0.0.1:54321",
+			headers: http.Header{
+				"Cf-Connecting-Ip": {"203.0.113.42"},
+				"X-Forwarded-For":  {"198.51.100.99"},
+			},
+			want: "127.0.0.1",
+		},
+		{
+			name:       "cloudflare_loopback_ipv4_com_cf_ipv4_valido",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.42"}},
 			want:       "203.0.113.42",
 		},
 		{
-			name:       "loopback_ipv6_com_cf_ipv6_normalizado",
+			name:       "cloudflare_loopback_ipv6_com_cf_ipv6_normalizado",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::1]:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"  2001:0DB8:0000:0000:0000:0000:0000:0009  "}},
 			want:       "2001:db8::9",
 		},
 		{
-			name:       "loopback_ipv6_com_zona_windows_e_cf_valido",
+			name:       "cloudflare_loopback_ipv6_com_zona_windows_e_cf_valido",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::1%1]:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"198.51.100.12"}},
 			want:       "198.51.100.12",
 		},
 		{
-			name:       "loopback_ipv4_mapped_ipv6_desmapeia_cf_ip",
+			name:       "cloudflare_loopback_ipv4_mapped_ipv6_desmapeia_cf_ip",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::ffff:127.0.0.1]:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"::ffff:203.0.113.77"}},
 			want:       "203.0.113.77",
 		},
 		{
-			name:       "loopback_chave_nao_canonica_no_mapa_header",
+			name:       "cloudflare_loopback_chave_nao_canonica_no_mapa_header",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers:    http.Header{"CF-Connecting-IP": {"198.51.100.33"}},
 			want:       "198.51.100.33",
 		},
 		{
-			name:       "loopback_sem_cf_ignora_x_forwarded_for",
+			name:       "cloudflare_loopback_sem_cf_ignora_x_forwarded_for",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::1]:54321",
 			headers:    http.Header{"X-Forwarded-For": {"198.51.100.99"}},
 			want:       "::1",
 		},
 		{
-			name:       "loopback_cf_vazio_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_vazio_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"   "}},
 			want:       "127.0.0.1",
 		},
 		{
-			name:       "loopback_cf_texto_invalido_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_texto_invalido_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::1]:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"nao-e-um-ip"}},
 			want:       "::1",
 		},
 		{
-			name:       "loopback_cf_lista_com_virgula_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_lista_com_virgula_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.1, 10.0.0.1"}},
 			want:       "127.0.0.1",
 		},
 		{
-			name:       "loopback_cf_com_porta_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_com_porta_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.1:8443"}},
 			want:       "127.0.0.1",
 		},
 		{
-			name:       "loopback_cf_com_zona_ipv6_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_com_zona_ipv6_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::1]:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"fe80::1%eth0"}},
 			want:       "::1",
 		},
 		{
-			name:       "loopback_cf_nao_especificado_zero_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_nao_especificado_zero_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"0.0.0.0"}},
 			want:       "127.0.0.1",
 		},
 		{
-			name:       "loopback_cf_ipv6_nao_especificado_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_ipv6_nao_especificado_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[::1]:54321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"::"}},
 			want:       "::1",
 		},
 		{
-			name:       "loopback_cf_duplicado_rejeitado_cai_no_remote_addr",
+			name:       "cloudflare_loopback_cf_duplicado_rejeitado_cai_no_remote_addr",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "127.0.0.1:54321",
 			headers: http.Header{
 				"Cf-Connecting-Ip": {"203.0.113.1", "203.0.113.2"},
@@ -701,35 +729,73 @@ func TestClientIP(t *testing.T) {
 			want: "127.0.0.1",
 		},
 		{
-			name:       "fora_do_loopback_ipv4_ignora_cf_forjado",
+			name:       "cloudflare_fora_do_loopback_ipv4_ignora_cf_forjado",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "192.0.2.50:44321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.99"}},
 			want:       "192.0.2.50",
 		},
 		{
-			name:       "fora_do_loopback_ipv6_ignora_cf_forjado_e_normaliza_host",
+			name:       "cloudflare_fora_do_loopback_ipv6_ignora_cf_forjado_e_normaliza_host",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "[2001:0DB8::0050]:44321",
 			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.99"}},
 			want:       "2001:db8::50",
 		},
 		{
-			name:       "fora_do_loopback_lan_privada_ignora_cf_forjado",
+			name:       "cloudflare_fora_do_loopback_lan_privada_ignora_cf_forjado",
+			mode:       api.TrustedProxyCloudflare,
 			remoteAddr: "10.0.0.25:55111",
 			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.99"}},
 			want:       "10.0.0.25",
 		},
+		{
+			name:       "xff_loopback_aceita_primeiro_ip_valido",
+			mode:       api.TrustedProxyXFF,
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"X-Forwarded-For": {"203.0.113.15, 10.0.0.1"}},
+			want:       "203.0.113.15",
+		},
+		{
+			name:       "xff_loopback_pula_token_invalido_e_aceita_primeiro_valido",
+			mode:       api.TrustedProxyXFF,
+			remoteAddr: "[::1]:54321",
+			headers:    http.Header{"X-Forwarded-For": {"invalido, 0.0.0.0, 2001:0DB8::0010, 198.51.100.1"}},
+			want:       "2001:db8::10",
+		},
+		{
+			name:       "xff_loopback_ignora_cf_connecting_ip",
+			mode:       api.TrustedProxyXFF,
+			remoteAddr: "127.0.0.1:54321",
+			headers:    http.Header{"Cf-Connecting-Ip": {"203.0.113.42"}},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "xff_fora_do_loopback_ignora_xff_forjado",
+			mode:       api.TrustedProxyXFF,
+			remoteAddr: "192.0.2.50:44321",
+			headers:    http.Header{"X-Forwarded-For": {"203.0.113.15"}},
+			want:       "192.0.2.50",
+		},
 	}
 
 	assert.Empty(t, api.ClientIP(nil))
+	assert.Empty(t, api.ClientIPWithProxy(nil, api.TrustedProxyCloudflare))
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			req := httptest.NewRequest(http.MethodGet, "http://panel.local/v1/health", nil)
 			req.RemoteAddr = tc.remoteAddr
 			req.Header = tc.headers.Clone()
-			assert.Equal(t, tc.want, api.ClientIP(req))
+			assert.Equal(t, tc.want, api.ClientIPWithProxy(req, tc.mode))
 		})
 	}
+	// ClientIP padrao sempre usa modo "none".
+	defReq := httptest.NewRequest(http.MethodGet, "http://panel.local/v1/health", nil)
+	defReq.RemoteAddr = "127.0.0.1:54321"
+	defReq.Header.Set("CF-Connecting-IP", "203.0.113.42")
+	defReq.Header.Set("X-Forwarded-For", "198.51.100.99")
+	assert.Equal(t, "127.0.0.1", api.ClientIP(defReq))
 }
 
 func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
@@ -762,7 +828,7 @@ func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
 	_, enr, err := svc.InitOwner(ctx, "dono", ownerPW)
 	require.NoError(t, err)
 
-	srv := &api.Server{Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	srv := &api.Server{Store: st, Sup: &fakeSup{st: st}, Audit: audit.New(st), Auth: svc, TrustedProxy: api.TrustedProxyCloudflare, Version: "teste"}
 	handler := srv.RemoteHandler()
 
 	nextOTP := func() string {
@@ -839,7 +905,7 @@ func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
 	blocked := serveReq(http.MethodPost, "/api/auth/login", "[::1]:52011", "", api.LoginRequest{
 		Username: "dono", Password: ownerPW,
 	}, map[string]string{"CF-Connecting-IP": "198.51.100.66"})
-	assert.Equal(t, http.StatusUnauthorized, blocked.Code, "IP atacante fica em lockout")
+	assert.Equal(t, http.StatusTooManyRequests, blocked.Code, "IP atacante fica em lockout (429)")
 
 	legit := serveReq(http.MethodPost, "/api/auth/login", "[::1]:52012", "", api.LoginRequest{
 		Username: "dono", Password: ownerPW,
@@ -912,4 +978,263 @@ func TestRemoteCFConnectingIPAuditAndSpoofing(t *testing.T) {
 	assert.Contains(t, ipByAction["instance.stop:success"], "127.0.0.1", "CF-Connecting-IP vazio cai em 127.0.0.1")
 	assert.Contains(t, ipByAction["instance.restart:success"], "::1", "CF-Connecting-IP invalido cai em ::1")
 	assert.Contains(t, ipByAction["access.denied:denied"], "2001:db8::50", "access.denied fora de loopback ignora CF-Connecting-IP forjado")
+}
+
+// TestT56ContentSecurityHardening valida o criterio T-56 (C3):
+//   - Viewer lendo storage_1/players.db recebe 400;
+//   - Admin gravando storage_1/players.db recebe 400;
+//   - Save com bytes nao-UTF-8 ou extensao proibida (.bin, .db, .exe) retorna 400.
+func TestT56ContentSecurityHardening(t *testing.T) {
+	h := newRemote(t)
+	root := t.TempDir()
+	mission := filepath.Join(root, "server", "mpmissions", "f")
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "db"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "storage_1"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "profiles"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "db", "types.xml"), []byte("<types/>\n"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "storage_1", "players.db"), []byte("SQLite format 3"), 0o640))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "profiles", "DayZServer.RPT"), []byte("rpt"), 0o640))
+	_, err := h.st.Write.Exec(`UPDATE instances SET root_path = ? WHERE id = 'chernarus_1'`, root)
+	require.NoError(t, err)
+
+	owner, _ := h.login("dono", ownerPW)
+
+	// Cria Viewer e Admin de instancia.
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "olheiro", Password: "senha-do-olheiro"}, map[string]string{api.OTPHeader: h.otp()})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var viewerUser api.UserCreated
+	require.NoError(t, json.Unmarshal(body, &viewerUser))
+	resp, _ = h.do("POST", "/v1/auth/users/"+viewerUser.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "viewer"}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	viewer, _ := h.login("olheiro", "senha-do-olheiro")
+
+	resp, body = h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "adm1", Password: "senha-do-admin-123"}, map[string]string{api.OTPHeader: h.otp()})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var adminUser api.UserCreated
+	require.NoError(t, json.Unmarshal(body, &adminUser))
+	resp, _ = h.do("POST", "/v1/auth/users/"+adminUser.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "admin"}, map[string]string{api.OTPHeader: h.otp()})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	adminTok, _ := h.login("adm1", "senha-do-admin-123")
+
+	// Viewer tentando ler storage_1/players.db ou profiles -> 400.
+	resp, _ = h.do("GET", "/v1/instances/chernarus_1/content/file?path=storage_1/players.db", viewer, nil, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "T-56: Viewer lendo storage_1/players.db deve receber 400")
+	resp, _ = h.do("GET", "/v1/instances/chernarus_1/content/file?path=profiles/DayZServer.RPT", viewer, nil, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "Viewer lendo profiles deve receber 400")
+
+	// Admin tentando gravar storage_1/players.db -> 400.
+	resp, _ = h.do("PUT", "/v1/instances/chernarus_1/content/file?path=storage_1/players.db", adminTok, api.ContentSave{Content: "overwrite", DraftRev: 0}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "T-56: Admin gravando storage_1/players.db deve receber 400")
+
+	// Extensoes proibidas -> 400.
+	for _, p := range []string{"db/blob.bin", "db/data.db", "db/run.exe"} {
+		resp, _ = h.do("PUT", "/v1/instances/chernarus_1/content/file?path="+p, adminTok, api.ContentSave{Content: "abc", DraftRev: 0}, nil)
+		assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "extensao proibida %s deve retornar 400", p)
+	}
+
+	// Payload HTTP com bytes nao-UTF-8 -> 400.
+	rawInvalidUTF8 := []byte(`{"content":"` + string([]byte{0xff, 0xfe}) + `","draft_rev":0}`)
+	req, err := http.NewRequest(http.MethodPut, h.url+"/v1/instances/chernarus_1/content/file?path=db/types.xml", bytes.NewReader(rawInvalidUTF8))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	req.Header.Set("Content-Type", "application/json")
+	httpResp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = httpResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, httpResp.StatusCode, "bytes nao-UTF-8 devem retornar 400")
+}
+
+func TestRemoteC7MFAHardening(t *testing.T) {
+	h := newRemote(t)
+	ctx := context.Background()
+	owner, _ := h.login("dono", ownerPW)
+
+	// 1. POST /v1/auth/users exige MFA.
+	resp, _ := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "novo1", Password: "senha-do-novo-123"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	resp, body := h.do("POST", "/v1/auth/users", owner, api.UserCreate{Username: "novo1", Password: "senha-do-novo-123"}, map[string]string{api.OTPHeader: h.otp()})
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+	var created api.UserCreated
+	require.NoError(t, json.Unmarshal(body, &created))
+
+	// 2. POST /v1/auth/users/{uid}/roles: viewer/moderator nao exigem MFA; admin/owner exigem MFA.
+	resp, _ = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "viewer"}, nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	resp, _ = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "admin"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "conceder admin exige MFA")
+	resp, _ = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "chernarus_1", Role: "admin"}, map[string]string{api.OTPHeader: h.otp()})
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	resp, _ = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "", Role: "owner"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "conceder owner exige MFA")
+	resp, _ = h.do("POST", "/v1/auth/users/"+created.User.ID+"/roles", owner, api.RoleSet{InstanceID: "", Role: "owner"}, map[string]string{api.OTPHeader: h.otp()})
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// 3. Enrolamento TOTP em duas etapas (POST /api/auth/totp + POST /api/auth/totp/confirm).
+	userTok, _ := h.login("novo1", "senha-do-novo-123")
+	resp, _ = h.do("POST", "/api/auth/totp", userTok, api.TOTPEnrollRequest{}, nil)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "senha atual obrigatoria")
+	resp, _ = h.do("POST", "/api/auth/totp", userTok, api.TOTPEnrollRequest{CurrentPassword: "senha-errada-123"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "senha atual incorreta")
+
+	resp, body = h.do("POST", "/api/auth/totp", userTok, api.TOTPEnrollRequest{CurrentPassword: "senha-do-novo-123"}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	var enr auth.Enrollment
+	require.NoError(t, json.Unmarshal(body, &enr))
+	require.NotEmpty(t, enr.Secret)
+
+	// Ainda nao esta ativo antes de confirmar.
+	resp, body = h.do("GET", "/api/auth/me", userTok, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var me api.Me
+	require.NoError(t, json.Unmarshal(body, &me))
+	assert.False(t, me.HasTOTP, "segredo pendente nao ativa TOTP antes da confirmacao")
+
+	// Confirmacao com codigo errado falha e nao ativa.
+	resp, _ = h.do("POST", "/api/auth/totp/confirm", userTok, api.TOTPConfirmRequest{Code: "000000"}, nil)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	// Confirmacao com codigo valido ativa o TOTP.
+	*h.now = h.now.Add(30 * time.Second)
+	confirmCode, err := totp.GenerateCode(enr.Secret, *h.now)
+	require.NoError(t, err)
+	resp, _ = h.do("POST", "/api/auth/totp/confirm", userTok, api.TOTPConfirmRequest{Code: confirmCode}, nil)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+	resp, body = h.do("GET", "/api/auth/me", userTok, nil, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NoError(t, json.Unmarshal(body, &me))
+	assert.True(t, me.HasTOTP, "TOTP ativo apos confirmacao")
+
+	// 4. Lockout apos 5 falhas consecutivas de TOTP -> HTTP 429 + auditoria mfa.locked sem vazamento.
+	for range 4 {
+		resp, _ = h.do("POST", "/v1/auth/keys", userTok, api.KeyCreate{Name: "k", Role: "viewer"}, map[string]string{api.OTPHeader: "999999"})
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	}
+	resp, _ = h.do("POST", "/v1/auth/keys", userTok, api.KeyCreate{Name: "k", Role: "viewer"}, map[string]string{api.OTPHeader: "999999"})
+	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode, "5a falha consecutiva bloqueia TOTP (429)")
+
+	*h.now = h.now.Add(30 * time.Second)
+	goodWhileLocked, err := totp.GenerateCode(enr.Secret, *h.now)
+	require.NoError(t, err)
+	resp, _ = h.do("POST", "/v1/auth/keys", userTok, api.KeyCreate{Name: "k", Role: "viewer"}, map[string]string{api.OTPHeader: goodWhileLocked})
+	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode, "codigo valido recusado durante lockout")
+
+	nVerified, err := audit.Verify(ctx, h.st)
+	require.NoError(t, err)
+	assert.Greater(t, nVerified, 0)
+	rows, err := h.st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	foundLocked := false
+	for _, r := range rows {
+		if r.Action == "mfa.locked" {
+			foundLocked = true
+		}
+		assert.NotContains(t, r.MetadataJson, enr.Secret)
+		assert.NotContains(t, r.MetadataJson, confirmCode)
+		assert.NotContains(t, r.MetadataJson, "999999")
+		assert.NotContains(t, r.MetadataJson, "senha-do-novo-123")
+	}
+	assert.True(t, foundLocked, "evento mfa.locked deve ser auditado")
+}
+
+func TestRemoteC8TrustedProxyAndArgon429(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ord.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.Migrate(ctx)
+	require.NoError(t, err)
+
+	key, err := secrets.GenerateKey()
+	require.NoError(t, err)
+	box, err := secrets.NewBox(key)
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	svc := &auth.Service{
+		Store: st, Box: box, Secret: []byte("0123456789abcdef0123456789abcdef"),
+		AccessTTL: 15 * time.Minute, RefreshTTL: time.Hour,
+		Now: func() time.Time { return now },
+	}
+	_, _, err = svc.InitOwner(ctx, "dono", ownerPW)
+	require.NoError(t, err)
+
+	loginReq := func(handler http.Handler, remoteAddr string, hdr map[string]string) *httptest.ResponseRecorder {
+		b, merr := json.Marshal(api.LoginRequest{Username: "dono", Password: ownerPW})
+		require.NoError(t, merr)
+		req := httptest.NewRequest(http.MethodPost, "http://panel.local/api/auth/login", bytes.NewReader(b))
+		req.RemoteAddr = remoteAddr
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Padrao TrustedProxy="" ("none") ignora CF-Connecting-IP e X-Forwarded-For mesmo de loopback.
+	srvNone := &api.Server{Store: st, Audit: audit.New(st), Auth: svc, Version: "teste"}
+	rec := loginReq(srvNone.RemoteHandler(), "127.0.0.1:50001", map[string]string{
+		"CF-Connecting-IP": "203.0.113.11",
+		"X-Forwarded-For":  "198.51.100.22",
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 2. TrustedProxy="xff" aceita primeiro IP valido de X-Forwarded-For apenas de loopback.
+	srvXFF := &api.Server{Store: st, Audit: audit.New(st), Auth: svc, TrustedProxy: api.TrustedProxyXFF, Version: "teste"}
+	rec = loginReq(srvXFF.RemoteHandler(), "127.0.0.1:50002", map[string]string{
+		"X-Forwarded-For": "198.51.100.77, 10.0.0.2",
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	rec = loginReq(srvXFF.RemoteHandler(), "192.0.2.80:50003", map[string]string{
+		"X-Forwarded-For": "198.51.100.88",
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 3. Semaforo Argon2id (2 slots) sob logins simultaneos -> HTTP 429 Too Many Requests.
+	const burst = 12
+	ready := make(chan struct{})
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	hNone := srvNone.RemoteHandler()
+	for i := range burst {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-ready
+			r := loginReq(hNone, "127.0.0.1:"+strconv.Itoa(51000+idx), nil)
+			codes <- r.Code
+		}(i)
+	}
+	close(ready)
+	wg.Wait()
+	close(codes)
+
+	got200, got429 := 0, 0
+	for code := range codes {
+		switch code {
+		case http.StatusOK:
+			got200++
+		case http.StatusTooManyRequests:
+			got429++
+		default:
+			t.Fatalf("status inesperado sob concorrencia de login: %d", code)
+		}
+	}
+	assert.GreaterOrEqual(t, got200, 1, "pelo menos um login valido deve completar")
+	assert.GreaterOrEqual(t, got429, 1, "semaforo Argon2id de 2 slots deve retornar HTTP 429 sob rajada simultanea")
+
+	rows, err := st.R.ListAuditChain(ctx)
+	require.NoError(t, err)
+	var ips []string
+	for _, r := range rows {
+		if r.Action == "auth.login" && r.Result == audit.ResultSuccess {
+			ips = append(ips, r.ActorIp)
+		}
+	}
+	assert.Contains(t, ips, "127.0.0.1", "modo none usa RemoteAddr")
+	assert.NotContains(t, ips, "203.0.113.11", "modo none ignora CF-Connecting-IP")
+	assert.NotContains(t, ips, "198.51.100.22", "modo none ignora X-Forwarded-For")
+	assert.Contains(t, ips, "198.51.100.77", "modo xff aceita primeiro IP valido de loopback")
+	assert.Contains(t, ips, "192.0.2.80", "modo xff ignora XFF fora de loopback")
+	assert.NotContains(t, ips, "198.51.100.88")
 }

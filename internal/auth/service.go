@@ -22,44 +22,63 @@ import (
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/audit"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/secrets"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/store/dbq"
 )
 
-// Erros de autenticacao. ErrUnauthenticated vira HTTP 401; os demais (exit 5) viram 403.
+// Erros de autenticacao. ErrUnauthenticated vira HTTP 401; ErrRateLimited, ErrMFALocked e
+// ErrAuthBusy viram HTTP 429; os demais (exit 5) viram 403.
 var (
 	ErrUnauthenticated = errors.New("auth: nao autenticado")
 	ErrMFARequired     = errors.New("auth: esta acao exige o codigo TOTP (cabecalho X-Ord-OTP)")
+	ErrRateLimited     = errors.New("auth: muitas tentativas; tente de novo em alguns minutos")
+	ErrMFALocked       = errors.New("auth: TOTP bloqueado temporariamente por muitas tentativas invalidas; tente novamente em alguns minutos")
 )
 
 const (
-	issuer      = "toxicloopz"
-	keyPrefix   = "ord_sk_"
-	totpPeriod  = 30
-	maxFailures = 5
-	lockout     = 15 * time.Minute
+	issuer            = "toxicloopz"
+	keyPrefix         = "ord_sk_"
+	totpPeriod        = 30
+	maxFailures       = 5
+	lockout           = 15 * time.Minute
+	maxIPFailures     = 15
+	ipFailureWindow   = 15 * time.Minute
+	maxUserFailures   = 20
+	userFailureWindow = time.Hour
+	maxTOTPFailures   = 5
+	totpLockout       = 15 * time.Minute
+	pendingTOTPTTL    = 10 * time.Minute
+	maxPendingTOTP    = 1024
 )
 
 var usernameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{2,31}$`)
 
 // Service concentra as regras de identidade.
 type Service struct {
-	Store      *store.Store
-	Box        *secrets.Box
-	Secret     []byte // ORD_JWT_SECRET
-	AccessTTL  time.Duration
-	RefreshTTL time.Duration
-	Now        func() time.Time
+	Store             *store.Store
+	Box               *secrets.Box
+	Secret            []byte // ORD_JWT_SECRET
+	AccessTTL         time.Duration
+	RefreshTTL        time.Duration
+	Now               func() time.Time
+	Audit             *audit.Logger                                // opcional: cai em audit.New(Store) se nil
+	OnEvent           func(id, action string, meta map[string]any) // opcional: alertas Discord (ex.: mfa.locked)
+	MaxFailureEntries int                                          // teto por mapa de falhas em memoria (padrao 4096)
 
-	mu       sync.Mutex
-	failures map[string]*failure // usuario|ip -> falhas recentes
+	mu           sync.Mutex
+	failures     *failureTracker // usuario|ip -> falhas recentes
+	ipFailures   *failureTracker // ip -> falhas recentes
+	userFailures *failureTracker // usuario -> falhas globais (independente de IP)
+	totpFailures *failureTracker // userID -> falhas consecutivas de TOTP
+	pendingTOTP  map[string]pendingTOTPEntry
 }
 
-type failure struct {
-	n     int
-	until time.Time
+type pendingTOTPEntry struct {
+	secretEnc string
+	expiresAt time.Time
 }
 
 func (s *Service) now() time.Time {
@@ -134,8 +153,9 @@ func (s *Service) CreateUser(ctx context.Context, username, password string, wit
 	return u, enr, nil
 }
 
-// EnrollTOTP troca (ou cria) o segredo TOTP do usuario.
-func (s *Service) EnrollTOTP(ctx context.Context, userID string) (Enrollment, error) {
+// ResetTOTP troca imediatamente o segredo TOTP de um usuario (uso administrativo: CLI offline ou
+// Owner com MFA) e limpa eventual enrolamento pendente ou lockout de TOTP.
+func (s *Service) ResetTOTP(ctx context.Context, userID string) (Enrollment, error) {
 	u, err := s.Store.R.GetUser(ctx, userID)
 	if err != nil {
 		return Enrollment{}, cli.Codef(cli.ExitUsage, "usuario nao existe")
@@ -144,7 +164,124 @@ func (s *Service) EnrollTOTP(ctx context.Context, userID string) (Enrollment, er
 	if err != nil {
 		return Enrollment{}, err
 	}
-	return enr, s.Store.W.SetUserTOTP(ctx, dbq.SetUserTOTPParams{TotpSecretEnc: enc, ID: userID})
+	if err := s.Store.W.SetUserTOTP(ctx, dbq.SetUserTOTPParams{TotpSecretEnc: enc, ID: userID}); err != nil {
+		return Enrollment{}, err
+	}
+	s.mu.Lock()
+	delete(s.pendingTOTP, userID)
+	if s.totpFailures != nil {
+		s.totpFailures.clear(userID)
+	}
+	s.mu.Unlock()
+	return enr, nil
+}
+
+// EnrollTOTP inicia o enrolamento TOTP em duas etapas (C7): exige a senha atual do usuario e gera
+// um segredo pendente em memoria (ainda inativo ate confirmacao via ConfirmTOTP).
+func (s *Service) EnrollTOTP(ctx context.Context, userID, currentPassword, ip string) (Enrollment, error) {
+	if currentPassword == "" {
+		return Enrollment{}, cli.Codef(cli.ExitUsage, "senha atual obrigatoria")
+	}
+	u, err := s.Store.R.GetUser(ctx, userID)
+	if err != nil {
+		return Enrollment{}, cli.Codef(cli.ExitUsage, "usuario nao existe")
+	}
+	if _, err := s.CheckPassword(ctx, u.Username, currentPassword, ip); err != nil {
+		if errors.Is(err, ErrRateLimited) || errors.Is(err, ErrAuthBusy) {
+			return Enrollment{}, err
+		}
+		return Enrollment{}, cli.Codef(cli.ExitAuth, "senha atual incorreta")
+	}
+	enr, enc, err := s.newTOTP(u.Username)
+	if err != nil {
+		return Enrollment{}, err
+	}
+	now := s.now()
+	s.mu.Lock()
+	if s.pendingTOTP == nil {
+		s.pendingTOTP = make(map[string]pendingTOTPEntry)
+	}
+	s.prunePendingLocked(now)
+	if _, exists := s.pendingTOTP[userID]; !exists && len(s.pendingTOTP) >= maxPendingTOTP {
+		// Remove a entrada que expira mais cedo para manter o mapa limitado.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.pendingTOTP {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey, oldestExp = k, v.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.pendingTOTP, oldestKey)
+		}
+	}
+	s.pendingTOTP[userID] = pendingTOTPEntry{
+		secretEnc: *enc,
+		expiresAt: now.Add(pendingTOTPTTL),
+	}
+	s.mu.Unlock()
+	return enr, nil
+}
+
+// ConfirmTOTP valida 1 codigo TOTP contra o segredo pendente do usuario e so entao ativa o TOTP
+// no banco (consumindo o passo confirmado para impedir replay imediato).
+func (s *Service) ConfirmTOTP(ctx context.Context, userID, code string) error {
+	if s.isTOTPLocked(userID) {
+		return cli.WithCode(cli.ExitAuth, ErrMFALocked)
+	}
+	u, err := s.Store.R.GetUser(ctx, userID)
+	if err != nil {
+		return cli.Codef(cli.ExitUsage, "usuario nao existe")
+	}
+	now := s.now()
+	s.mu.Lock()
+	pending, ok := s.pendingTOTP[userID]
+	if ok && !now.Before(pending.expiresAt) {
+		delete(s.pendingTOTP, userID)
+		ok = false
+	}
+	s.mu.Unlock()
+	if !ok {
+		return cli.Codef(cli.ExitUsage, "nenhum enrolamento TOTP pendente ou expirado; inicie novamente")
+	}
+	secret, err := s.Box.Decrypt(pending.secretEnc)
+	if err != nil {
+		return err
+	}
+	matchedStep, ok, err := matchTOTPCode(secret, code, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if locked := s.failTOTP(ctx, u); locked {
+			s.mu.Lock()
+			delete(s.pendingTOTP, userID)
+			s.mu.Unlock()
+			return cli.WithCode(cli.ExitAuth, ErrMFALocked)
+		}
+		return cli.WithCode(cli.ExitAuth, errors.New("auth: codigo TOTP invalido"))
+	}
+	if err := s.Store.W.SetUserTOTP(ctx, dbq.SetUserTOTPParams{TotpSecretEnc: &pending.secretEnc, ID: userID}); err != nil {
+		return err
+	}
+	if _, err := s.Store.W.AdvanceTOTPStep(ctx, dbq.AdvanceTOTPStepParams{Step: matchedStep, ID: userID}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.pendingTOTP, userID)
+	if s.totpFailures != nil {
+		s.totpFailures.clear(userID)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) prunePendingLocked(now time.Time) {
+	for k, v := range s.pendingTOTP {
+		if !now.Before(v.expiresAt) {
+			delete(s.pendingTOTP, k)
+		}
+	}
 }
 
 func (s *Service) newTOTP(username string) (Enrollment, *string, error) {
@@ -257,36 +394,113 @@ func (s *Service) guardLastOwner(ctx context.Context, userID string) error {
 
 // ---------- login, refresh, logout ----------
 
-func (s *Service) limited(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f := s.failures[key]
-	return f != nil && f.n >= maxFailures && s.now().Before(f.until)
+func (s *Service) ensureTrackersLocked() {
+	maxEntries := s.MaxFailureEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxFailureEntries
+	}
+	if s.failures == nil {
+		s.failures = newFailureTracker(maxEntries)
+	}
+	if s.ipFailures == nil {
+		s.ipFailures = newFailureTracker(maxEntries)
+	}
+	if s.userFailures == nil {
+		s.userFailures = newFailureTracker(maxEntries)
+	}
+	if s.totpFailures == nil {
+		s.totpFailures = newFailureTracker(maxEntries)
+	}
 }
 
-func (s *Service) fail(key string) {
+func (s *Service) checkLoginLimits(username, ip string) bool {
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.failures == nil {
-		s.failures = map[string]*failure{}
+	if ip != "" && s.ipFailures.isLimited(ip, now, maxIPFailures) {
+		return true
 	}
-	f := s.failures[key]
-	if f == nil || s.now().After(f.until) {
-		f = &failure{}
-		s.failures[key] = f
+	if username != "" && s.userFailures.isLimited(username, now, maxUserFailures) {
+		return true
 	}
-	f.n++
-	f.until = s.now().Add(lockout)
+	return s.failures.isLimited(username+"|"+ip, now, maxFailures)
+}
+
+func (s *Service) recordLoginFailure(username, ip string) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureTrackersLocked()
+	s.failures.fail(username+"|"+ip, now, lockout, maxFailures, true)
+	if ip != "" {
+		s.ipFailures.fail(ip, now, ipFailureWindow, maxIPFailures, false)
+	}
+	if username != "" {
+		s.userFailures.fail(username, now, userFailureWindow, maxUserFailures, false)
+	}
 }
 
 func (s *Service) clearFailures(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.failures, key)
+	s.failures.clear(key)
 }
 
-// Login confere usuario e senha e abre uma familia nova de refresh tokens. Depois de 5 falhas
-// seguidas para o mesmo usuario e IP, recusa por 15 minutos (protecao contra forca bruta).
+func (s *Service) isTOTPLocked(userID string) bool {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.totpFailures.isLimited(userID, now, maxTOTPFailures)
+}
+
+func (s *Service) clearTOTPFailures(userID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.totpFailures.clear(userID)
+}
+
+func (s *Service) failTOTP(ctx context.Context, u dbq.User) bool {
+	now := s.now()
+	s.mu.Lock()
+	s.ensureTrackersLocked()
+	count, justLocked := s.totpFailures.fail(u.ID, now, totpLockout, maxTOTPFailures, true)
+	s.mu.Unlock()
+	if justLocked {
+		meta := map[string]any{
+			"user_id":         u.ID,
+			"username":        u.Username,
+			"attempts":        count,
+			"lockout_minutes": int(totpLockout / time.Minute),
+		}
+		s.recordAudit(ctx, audit.Entry{
+			ActorType: audit.ActorUser,
+			ActorID:   u.Username,
+			Action:    "mfa.locked",
+			Result:    audit.ResultDenied,
+			Metadata:  meta,
+		})
+		if s.OnEvent != nil {
+			s.OnEvent("", "mfa.locked", meta)
+		}
+	}
+	return count >= maxTOTPFailures
+}
+
+func (s *Service) recordAudit(ctx context.Context, e audit.Entry) {
+	l := s.Audit
+	if l == nil && s.Store != nil {
+		l = audit.New(s.Store)
+	}
+	if l == nil {
+		return
+	}
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = l.Record(actx, e)
+}
+
+// Login confere usuario e senha e abre uma familia nova de refresh tokens. Aplica limites por IP,
+// por usuario+IP e limite global por usuario (20 falhas/hora) antes do hash Argon2id.
 func (s *Service) Login(ctx context.Context, username, password, ip string) (Session, error) {
 	u, err := s.CheckPassword(ctx, username, password, ip)
 	if err != nil {
@@ -298,21 +512,25 @@ func (s *Service) Login(ctx context.Context, username, password, ip string) (Ses
 }
 
 // CheckPassword confere usuario e senha com a mesma protecao contra forca bruta do login, sem
-// abrir sessao (usado tambem na troca da propria senha).
+// abrir sessao (usado tambem na troca da propria senha e no enrolamento TOTP).
 func (s *Service) CheckPassword(ctx context.Context, username, password, ip string) (dbq.User, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
+	ip = strings.TrimSpace(ip)
 	key := username + "|" + ip
-	if s.limited(key) {
-		return dbq.User{}, cli.WithCode(cli.ExitAuth, fmt.Errorf("%w: muitas tentativas; tente de novo em alguns minutos", ErrUnauthenticated))
+	if s.checkLoginLimits(username, ip) {
+		return dbq.User{}, cli.WithCode(cli.ExitAuth, ErrRateLimited)
 	}
 	u, err := s.Store.R.GetUserByName(ctx, username)
 	hash := dummyHash
 	if err == nil {
 		hash = u.PasswordHash
 	}
-	ok, verr := VerifyPassword(hash, password)
+	ok, verr := VerifyPasswordContext(ctx, hash, password)
+	if errors.Is(verr, ErrAuthBusy) || errors.Is(verr, context.Canceled) || errors.Is(verr, context.DeadlineExceeded) {
+		return dbq.User{}, verr
+	}
 	if err != nil || verr != nil || !ok || u.Disabled == 1 {
-		s.fail(key)
+		s.recordLoginFailure(username, ip)
 		return dbq.User{}, cli.WithCode(cli.ExitAuth, fmt.Errorf("%w: usuario ou senha invalidos", ErrUnauthenticated))
 	}
 	s.clearFailures(key)
@@ -499,9 +717,29 @@ func (s *Service) authKey(ctx context.Context, tok, ip string) (Principal, error
 
 // ---------- TOTP ----------
 
+func matchTOTPCode(secret, code string, now time.Time) (int64, bool, error) {
+	code = strings.TrimSpace(code)
+	step := now.Unix() / totpPeriod
+	for _, d := range []int64{0, -1, 1} {
+		st := step + d
+		want, err := totp.GenerateCodeCustom(secret, time.Unix(st*totpPeriod, 0), totp.ValidateOpts{Period: totpPeriod, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
+		if err != nil {
+			return 0, false, err
+		}
+		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
+			return st, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
 // VerifyOTP confere o codigo TOTP (janela de +-1 passo) e consome o passo: o mesmo codigo nao
-// passa duas vezes.
+// passa duas vezes. Apos 5 falhas consecutivas do usuario, bloqueia o TOTP por 15 minutos,
+// registra evento de auditoria mfa.locked e dispara alerta no Discord (quando configurado).
 func (s *Service) VerifyOTP(ctx context.Context, userID, code string) error {
+	if s.isTOTPLocked(userID) {
+		return cli.WithCode(cli.ExitAuth, ErrMFALocked)
+	}
 	bad := cli.WithCode(cli.ExitAuth, errors.New("auth: codigo TOTP invalido ou ja usado"))
 	u, err := s.Store.R.GetUser(ctx, userID)
 	if err != nil || u.TotpSecretEnc == nil {
@@ -511,25 +749,22 @@ func (s *Service) VerifyOTP(ctx context.Context, userID, code string) error {
 	if err != nil {
 		return err
 	}
-	code = strings.TrimSpace(code)
-	now := s.now()
-	step := now.Unix() / totpPeriod
-	for _, d := range []int64{0, -1, 1} {
-		st := step + d
-		want, err := totp.GenerateCodeCustom(secret, time.Unix(st*totpPeriod, 0), totp.ValidateOpts{Period: totpPeriod, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
+	st, matched, err := matchTOTPCode(secret, code, s.now())
+	if err != nil {
+		return err
+	}
+	if matched {
+		n, err := s.Store.W.AdvanceTOTPStep(ctx, dbq.AdvanceTOTPStepParams{Step: st, ID: userID})
 		if err != nil {
 			return err
 		}
-		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			n, err := s.Store.W.AdvanceTOTPStep(ctx, dbq.AdvanceTOTPStepParams{Step: st, ID: userID})
-			if err != nil {
-				return err
-			}
-			if n == 0 {
-				return bad
-			}
+		if n > 0 {
+			s.clearTOTPFailures(userID)
 			return nil
 		}
+	}
+	if locked := s.failTOTP(ctx, u); locked {
+		return cli.WithCode(cli.ExitAuth, ErrMFALocked)
 	}
 	return bad
 }
@@ -600,9 +835,18 @@ func (s *Service) RevokeAPIKey(ctx context.Context, id string) error {
 	return nil
 }
 
-// Prune apaga refresh tokens vencidos.
+// Prune apaga refresh tokens vencidos e limpa contadores de falha e enrolamentos pendentes expirados.
 func (s *Service) Prune(ctx context.Context) error {
-	err := s.Store.W.PruneRefreshTokens(ctx, s.now().UnixMilli())
+	now := s.now()
+	s.mu.Lock()
+	s.failures.pruneExpired(now)
+	s.ipFailures.pruneExpired(now)
+	s.userFailures.pruneExpired(now)
+	s.totpFailures.pruneExpired(now)
+	s.prunePendingLocked(now)
+	s.mu.Unlock()
+
+	err := s.Store.W.PruneRefreshTokens(ctx, now.UnixMilli())
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

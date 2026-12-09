@@ -90,6 +90,7 @@ type Config struct {
 	// API HTTP/WS [F2]. Sem JWTSecret a API HTTP nao sobe (so o pipe local).
 	APIBind       string
 	APIPublicURL  string
+	TrustedProxy  string // "none" (padrao), "cloudflare" ou "xff"
 	CORSOrigins   []string
 	TLSCertFile   string
 	TLSKeyFile    string
@@ -165,6 +166,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("log_level", "info")
 	v.SetDefault("log_format", "json")
 	v.SetDefault("api_bind", "127.0.0.1:8740")
+	v.SetDefault("trusted_proxy", "none")
 	v.SetDefault("content_max_file_mb", 50)
 	v.SetDefault("content_history_max", 50)
 	v.SetDefault("jwt_access_ttl", "15m")
@@ -180,7 +182,7 @@ var knownKeys = []string{
 	"log_level", "log_format", "steamcmd_retries", "steam_user",
 	"mod_check_interval", "server_check_interval", "client_update_max_delay", "depot_keep_versions",
 	"log_retention_days", "wipe_retention_days", "config_history_max",
-	"api_bind", "api_public_url", "cors_origins", "tls_cert_file", "tls_key_file", "jwt_secret", "jwt_access_ttl", "jwt_refresh_ttl", "discord_webhook_url", "content_max_file_mb", "content_history_max",
+	"api_bind", "api_public_url", "trusted_proxy", "cors_origins", "tls_cert_file", "tls_key_file", "jwt_secret", "jwt_access_ttl", "jwt_refresh_ttl", "discord_webhook_url", "content_max_file_mb", "content_history_max",
 }
 
 // Load monta a configuracao. fs pode ser nil (sem flags). getenv permite testes isolados do ambiente real.
@@ -250,6 +252,7 @@ func Load(fs *pflag.FlagSet, getenv func(string) string) (*Config, error) {
 		MasterKey:            v.GetString("master_key"),
 		APIBind:              v.GetString("api_bind"),
 		APIPublicURL:         v.GetString("api_public_url"),
+		TrustedProxy:         strings.ToLower(strings.TrimSpace(v.GetString("trusted_proxy"))),
 		CORSOrigins:          splitCSV(v.GetString("cors_origins")),
 		TLSCertFile:          v.GetString("tls_cert_file"),
 		TLSKeyFile:           v.GetString("tls_key_file"),
@@ -375,6 +378,9 @@ func (c *Config) Validate() error {
 		bad("ORD_API_BIND %q invalido (host:porta)", c.APIBind)
 	} else if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && host != "localhost" && c.TLSCertFile == "" {
 		bad("ORD_API_BIND %q fora do loopback exige TLS (ORD_TLS_CERT_FILE) ou um proxy/tunel em 127.0.0.1", c.APIBind)
+	}
+	if !slices.Contains([]string{"none", "cloudflare", "xff"}, c.TrustedProxy) {
+		bad("ORD_TRUSTED_PROXY %q (use none, cloudflare ou xff)", c.TrustedProxy)
 	}
 	if len(c.CORSOrigins) > 0 && !c.Development() {
 		bad("ORD_CORS_ORIGINS so e aceito com ORD_ENV=development")

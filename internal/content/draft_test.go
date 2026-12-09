@@ -146,3 +146,42 @@ func TestMapOfPrioritizesActiveMissionFolder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, float64(12800), info.WorldSize)
 }
+
+func TestC3BlockedPathsUTF8AndExtAllowlist(t *testing.T) {
+	s, mission := setup(t)
+	ctx := context.Background()
+
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "storage_1"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "storage_1", "players.db"), []byte("sqlite"), 0o640))
+	require.NoError(t, os.MkdirAll(filepath.Join(mission, "profiles"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mission, "profiles", "server.txt"), []byte("log"), 0o640))
+
+	for _, blocked := range []string{"storage_1/players.db", "STORAGE_1/data.xml", "profiles/server.txt", "PROFILES/cfg.json"} {
+		_, err := s.Read(ctx, "chernarus_1", blocked)
+		require.ErrorIs(t, err, content.ErrBadPath, "Read deve bloquear %s", blocked)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+		_, err = s.Save(ctx, "chernarus_1", blocked, []byte("<x/>"), 0, "admin")
+		require.ErrorIs(t, err, content.ErrBadPath, "Save deve bloquear %s", blocked)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	}
+
+	// Extensoes fora da allowlist (.xml, .json, .c, .txt) devem falhar com ExitUsage (HTTP 400).
+	for _, forbidden := range []string{"db/payload.bin", "db/players.db", "db/tool.exe", "db/sem_extensao", "db/config.cfg"} {
+		_, err := s.Save(ctx, "chernarus_1", forbidden, []byte("abc"), 0, "admin")
+		require.Error(t, err, "Save deve recusar %s", forbidden)
+		assert.Equal(t, cli.ExitUsage, cli.Code(err))
+	}
+
+	// Bytes nao-UTF-8 devem falhar com ExitUsage (HTTP 400).
+	_, err := s.Save(ctx, "chernarus_1", "db/types.xml", []byte{0xff, 0xfe, 0x00, 0x80}, 0, "admin")
+	require.Error(t, err, "Save deve recusar conteudo nao-UTF-8")
+	assert.Equal(t, cli.ExitUsage, cli.Code(err))
+
+	// Extensoes permitidas (case-insensitive) com UTF-8 valido sao aceitas.
+	rev := int64(0)
+	for _, okPath := range []string{"custom/a.XML", "custom/b.json", "custom/c.C", "custom/d.TXT"} {
+		rev, err = s.Save(ctx, "chernarus_1", okPath, []byte("conteudo valido utf-8"), rev, "admin")
+		require.NoError(t, err, "Save deve aceitar %s", okPath)
+	}
+}

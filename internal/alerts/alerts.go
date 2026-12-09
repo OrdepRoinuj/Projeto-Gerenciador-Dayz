@@ -135,6 +135,9 @@ func (s *Service) Event(id, action string, meta map[string]any) {
 			Text: fmt.Sprintf("%v erro(s) e %v aviso(s). Veja 'ord content validate %s' ou o Validador na web.", meta["errors"], meta["warnings"], id)})
 	case "content.publish_failed":
 		s.Notify(Message{Title: "Publicação de conteúdo falhou", Instance: id, Color: colorBad, Text: fmt.Sprintf("%v", meta["error"])})
+	case "mfa.locked":
+		s.Notify(Message{Title: "MFA bloqueado por falhas consecutivas", Color: colorBad,
+			Text: fmt.Sprintf("Usuário %v atingiu %v falhas consecutivas de TOTP; MFA bloqueado por %v minutos.", meta["username"], meta["attempts"], meta["lockout_minutes"])})
 	}
 }
 
@@ -264,7 +267,7 @@ func (s *Service) post(ctx context.Context, m Message) {
 	e := embed{Title: title, Description: m.Text, Color: m.Color, Timestamp: s.now().UTC().Format(time.RFC3339)}
 	e.Footer = &struct {
 		Text string `json:"text"`
-	}{Text: "ToxicLoopZ · Ord Modding"}
+	}{Text: "ToxicLoopZ · ORD Modding"}
 	body, _ := json.Marshal(map[string]any{"username": "ToxicLoopZ", "embeds": []embed{e}, "allowed_mentions": map[string]any{"parse": []string{}}})
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body))

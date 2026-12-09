@@ -308,7 +308,7 @@ func newAuthCmd(load loader, asJSON *bool) *cobra.Command {
 			if err != nil {
 				return cli.Codef(cli.ExitUsage, "usuario %s nao existe", args[0])
 			}
-			enr, err := e.svc.EnrollTOTP(cmd.Context(), u.ID)
+			enr, err := e.svc.ResetTOTP(cmd.Context(), u.ID)
 			if err != nil {
 				return err
 			}

@@ -4,6 +4,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -12,17 +13,25 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/argon2"
+
+	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 )
 
 // Parametros Argon2id: perfil minimo da OWASP (19 MiB, t=2, p=1). Mantem o pico de memoria de um
 // login abaixo da meta de < 40 MB do daemon (spec §2.2).
 const (
-	argonMemory  = 19 * 1024
-	argonTime    = 2
-	argonThreads = 1
-	argonKeyLen  = 32
-	argonSaltLen = 16
+	argonMemory        = 19 * 1024
+	argonTime          = 2
+	argonThreads       = 1
+	argonKeyLen        = 32
+	argonSaltLen       = 16
+	argonMaxConcurrent = 2
 )
+
+// ErrAuthBusy indica que o semaforo do Argon2id esta saturado (traduzido para HTTP 429).
+var ErrAuthBusy = errors.New("auth: muitas autenticacoes simultaneas; tente novamente em instantes")
+
+var argonSem = make(chan struct{}, argonMaxConcurrent)
 
 // MinPasswordLen e o tamanho minimo de senha de usuario.
 const MinPasswordLen = 12
@@ -43,8 +52,15 @@ func HashPassword(password string) (string, error) {
 		b64.EncodeToString(salt), b64.EncodeToString(key)), nil
 }
 
-// VerifyPassword confere a senha contra a string PHC (comparacao em tempo constante).
+// VerifyPassword confere a senha contra a string PHC (comparacao em tempo constante), respeitando
+// o semaforo de concorrencia do Argon2id.
 func VerifyPassword(phc, password string) (bool, error) {
+	return VerifyPasswordContext(context.Background(), phc, password)
+}
+
+// VerifyPasswordContext confere a senha contra a string PHC sob semaforo de 2 slots do Argon2id,
+// rejeitando imediatamente com ErrAuthBusy (HTTP 429) quando saturado para evitar pico de memoria.
+func VerifyPasswordContext(ctx context.Context, phc, password string) (bool, error) {
 	parts := strings.Split(phc, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false, errors.New("auth: hash de senha em formato desconhecido")
@@ -66,6 +82,16 @@ func VerifyPassword(phc, password string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	select {
+	case argonSem <- struct{}{}:
+	default:
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, cli.WithCode(cli.ExitAuth, ErrAuthBusy)
+	}
+	defer func() { <-argonSem }()
+
 	got := argon2.IDKey([]byte(password), salt, t, mem, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }

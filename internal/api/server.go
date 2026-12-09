@@ -58,6 +58,7 @@ type Server struct {
 	Version  string
 
 	CORSOrigins  []string               // ORD_CORS_ORIGINS (so desenvolvimento)
+	TrustedProxy string                 // ORD_TRUSTED_PROXY: none (padrao), cloudflare ou xff
 	Web          fs.FS                  // build do ord-web (web.Dist()); nil = sem interface web
 	Content      ContentControl         // [F3] editor de conteudo; opcional nos testes
 	ContentMaxMB int                    // ORD_CONTENT_MAX_FILE_MB
@@ -282,7 +283,7 @@ func (s *Server) recordResult(r *http.Request, id, action, res string, meta map[
 	}
 	actorIP := p.IP
 	if actorIP == "" && p.Kind != auth.KindLocal {
-		actorIP = clientIP(r)
+		actorIP = s.clientIP(r)
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.opCtx()), 5*time.Second)
 	defer cancel()
@@ -432,6 +433,8 @@ func writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, supervisor.ErrNotFound):
 		code, status = cli.ExitUsage, http.StatusNotFound
+	case errors.Is(err, auth.ErrAuthBusy) || errors.Is(err, auth.ErrRateLimited) || errors.Is(err, auth.ErrMFALocked):
+		code, status = cli.ExitAuth, http.StatusTooManyRequests
 	case errors.Is(err, auth.ErrUnauthenticated):
 		code, status = cli.ExitAuth, http.StatusUnauthorized
 	case code == cli.ExitUsage:

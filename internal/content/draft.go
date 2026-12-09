@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/cli"
 	"github.com/OrdepRoinuj/Projeto-Gerenciador-Dayz/internal/config"
@@ -193,6 +196,25 @@ func sameSHA(a, b *string) bool {
 	return *a == *b
 }
 
+// allowedContentExts define a allowlist estrita de extensoes editaveis no rascunho de conteudo (C3).
+var allowedContentExts = map[string]bool{
+	".xml":  true,
+	".json": true,
+	".c":    true,
+	".txt":  true,
+}
+
+func validateEditableContent(rel string, data []byte) error {
+	ext := strings.ToLower(path.Ext(rel))
+	if !allowedContentExts[ext] {
+		return cli.Codef(cli.ExitUsage, "extensao %q nao permitida no editor de conteudo (permitidas: .xml, .json, .c, .txt)", ext)
+	}
+	if !utf8.Valid(data) {
+		return cli.Codef(cli.ExitUsage, "conteudo de %s nao e texto UTF-8 valido", rel)
+	}
+	return nil
+}
+
 // Save grava o conteudo novo de um arquivo no rascunho. expectRev e o draft_rev lido: se outra
 // pessoa gravou antes, a gravacao e recusada (409). Conteudo igual ao do disco tira o arquivo do
 // rascunho. Devolve o draft_rev novo.
@@ -202,6 +224,13 @@ func (s *Service) Save(ctx context.Context, id, rel string, content []byte, expe
 	}
 	if len(content) > s.Cfg.ContentMaxFileMB<<20 {
 		return 0, cli.Codef(cli.ExitUsage, "conteudo acima de ORD_CONTENT_MAX_FILE_MB=%d", s.Cfg.ContentMaxFileMB)
+	}
+	key, err := CleanRelPath(rel)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateEditableContent(key, content); err != nil {
+		return 0, err
 	}
 	return s.change(ctx, id, rel, expectRev, by, func(q *dbq.Queries, key string, disk []byte, exists bool) error {
 		prev, err := q.GetDraftFile(ctx, dbq.GetDraftFileParams{InstanceID: id, RelPath: key})
@@ -328,6 +357,9 @@ func (s *Service) saveBatch(ctx context.Context, id string, files map[string][]b
 		}
 		if len(data) > s.Cfg.ContentMaxFileMB<<20 {
 			return 0, nil, cli.Codef(cli.ExitUsage, "%s acima de ORD_CONTENT_MAX_FILE_MB=%d", key, s.Cfg.ContentMaxFileMB)
+		}
+		if err := validateEditableContent(key, data); err != nil {
+			return 0, nil, err
 		}
 		disk, exists, err := s.readDisk(inst, rel)
 		if err != nil {

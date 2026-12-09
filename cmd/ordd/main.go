@@ -41,7 +41,7 @@ func newRoot(out io.Writer) *cobra.Command {
 	var asJSON bool
 	root := &cobra.Command{
 		Use:           "ordd",
-		Short:         "Daemon do ToxicLoopZ (gerenciador de servidores DayZ — Ord Modding)",
+		Short:         "Daemon do ToxicLoopZ (gerenciador de servidores DayZ — ORD Modding)",
 		Version:       fmt.Sprintf("%s (%s)", version, commit),
 		SilenceUsage:  true,
 		SilenceErrors: true,

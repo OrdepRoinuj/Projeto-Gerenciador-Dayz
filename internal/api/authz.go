@@ -140,8 +140,8 @@ var policies = map[string]policy{
 	"PUT /v1/maps/{map}/image":                                       global(auth.RoleAdmin),
 	// identidade e acesso: so Owner
 	"GET /v1/auth/users":                 global(auth.RoleOwner),
-	"POST /v1/auth/users":                global(auth.RoleOwner),
-	"POST /v1/auth/users/{uid}/roles":    global(auth.RoleOwner),
+	"POST /v1/auth/users":                global(auth.RoleOwner).withMFA(),
+	"POST /v1/auth/users/{uid}/roles":    global(auth.RoleOwner), // papel >= admin pede MFA no handler
 	"POST /v1/auth/users/{uid}/disabled": global(auth.RoleOwner),
 	"POST /v1/auth/users/{uid}/password": global(auth.RoleOwner).withMFA(),
 	"POST /v1/auth/users/{uid}/totp":     global(auth.RoleOwner).withMFA(),

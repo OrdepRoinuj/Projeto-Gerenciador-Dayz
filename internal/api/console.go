@@ -116,7 +116,7 @@ func (s *Server) consoleWS(w http.ResponseWriter, r *http.Request) {
 		_ = c.Close(websocket.StatusPolicyViolation, "auth esperado")
 		return
 	}
-	p, err := s.Auth.Authenticate(r.Context(), "Bearer "+authMsg.Token, clientIP(r))
+	p, err := s.Auth.Authenticate(r.Context(), "Bearer "+authMsg.Token, s.clientIP(r))
 	if err != nil {
 		_ = c.Close(websocket.StatusPolicyViolation, "nao autenticado")
 		return

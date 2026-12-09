@@ -172,6 +172,9 @@ func (s *Service) Publish(ctx context.Context, id, by string, restart bool) (Pub
 	}
 	res := PublishResult{}
 	for _, f := range files {
+		if _, err := CleanRelPath(f.RelPath); err != nil {
+			return PublishResult{}, err
+		}
 		res.Files = append(res.Files, f.RelPath)
 	}
 	probs, err := s.Validate(ctx, id)

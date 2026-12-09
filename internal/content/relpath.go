@@ -48,7 +48,12 @@ func cleanRelPath(p string, windows bool) (string, error) {
 	if strings.ContainsRune(p, ':') {
 		return "", bad("':' (drive ou alternate data stream): %q", p)
 	}
-	for _, seg := range strings.Split(p, "/") {
+	segs := strings.Split(p, "/")
+	first := strings.ToLower(segs[0])
+	if first == "profiles" || strings.HasPrefix(first, "storage_") {
+		return "", bad("pasta protegida nao permitida: %q", segs[0])
+	}
+	for _, seg := range segs {
 		switch {
 		case seg == "" || seg == ".":
 			return "", bad("segmento vazio: %q", p)
