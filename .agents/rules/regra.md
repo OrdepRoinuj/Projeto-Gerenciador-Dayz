@@ -76,7 +76,7 @@ trigger: always_on
 ---
 
 ## 7. Documentação Oficial, Releases (`CR-00X`) e Git
-- **Padrão visual de documentos (`ord-docs`):** Todo relatório, manual, especificação de `CR-00X` ou descritivo em PDF/HTML **deve** usar obrigatoriamente a skill `ord-docs` (identidade `ToxicLoopZ` · `DIE · Divisão ADM` · `by OrdepRoinuj` · `Powered by Gemi & Gravi`).
+- **Padrão visual de documentos (`ord-docs`):** Todo relatório, manual, especificação de `CR-00X` ou descritivo em PDF/HTML **deve** usar obrigatoriamente a skill `ord-docs` (identidade `ToxicLoopZ` · `Ord Modding` · `by OrdepRoinuj` · `Powered by Gemi & Gravi`).
 - **Unidade de entrega:** Toda feature ou bloco de melhoria entra via Change Request numerado (`CR-001`, `CR-002`, ..., `CR-00X`).
 - **Tags de release:** Seguir o padrão semântico acoplado ao CR: `v0.<minor>.<patch>-cr<NNN>` (ex.: `v0.4.0-cr005`).
 - **Critério de merge de um CR:**

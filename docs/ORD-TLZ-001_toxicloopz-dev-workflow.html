@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>ORD-TLZ-001 — toxicloopz-dev-workflow</title>
+  <link rel="stylesheet" href="./ord-doc.css" />
+  <style>
+    :root {
+      --footer-left: "Ord Modding · by OrdepRoinuj · Powered by Gemi & Gravi";
+      --footer-right: "ORD-TLZ-001 · toxicloopz-dev-workflow";
+    }
+
+    .sub-head {
+      font-size: 9.4pt;
+      font-weight: 700;
+      color: var(--ink);
+      margin: 10px 0 4px 0;
+      break-after: avoid;
+    }
+
+    .compact-table {
+      break-inside: avoid;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- HERO HEADER OFICIAL -->
+  <header class="doc-hero">
+    <div class="hero-left">
+      <img class="hero-logo" data-logo="adm" alt="Ord Modding — ToxicLoopZ" />
+      <div class="brand-stack">
+        <div class="brand-title">ToxicLoop<span class="accent-z">Z</span></div>
+        <div class="brand-division">Ord Modding</div>
+        <div class="brand-author">by OrdepRoinuj</div>
+        <div class="brand-powered">Powered by Gemi &amp; Gravi</div>
+        <span class="brand-spec-pill">ORD-TLZ-001 · SKILL REF</span>
+      </div>
+    </div>
+    <div class="hero-right">
+      <span class="hero-badge">ORD-TLZ-001 · DEV WORKFLOW</span>
+      <h1 class="hero-doc-title">Referência Oficial: toxicloopz-dev-workflow</h1>
+      <p class="hero-doc-source">Diretrizes de Engenharia, Segurança (ADRs 01–09), Git Assistido e SemVer</p>
+    </div>
+  </header>
+
+  <!-- GRADE DE 4 INDICADORES -->
+  <section class="meta-grid">
+    <div class="meta-card">
+      <div class="meta-label">Código</div>
+      <div class="meta-value">ORD-TLZ-001</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Skill / Artefato</div>
+      <div class="meta-value">toxicloopz-dev-workflow</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Projeto / Stack</div>
+      <div class="meta-value">ToxicLoopZ (Go + React/Vite + SQLite)</div>
+    </div>
+    <div class="meta-card">
+      <div class="meta-label">Divisão</div>
+      <div class="meta-value">Ord Modding</div>
+    </div>
+  </section>
+
+  <!-- RESUMO EXECUTIVO -->
+  <section class="summary-box">
+    <strong>Propósito da Skill:</strong> Consolidar as diretrizes permanentes de engenharia, segurança arquitetural
+    (<code>ADR-01</code> a <code>ADR-09</code>), fluxo de Git assistido passo a passo, Versionamento Semântico
+    (<strong>SemVer</strong>) e cuidados operacionais para entregas no ecossistema <strong>ToxicLoopZ</strong>
+    (<code>ordd.exe</code>, <code>ord.exe</code>, <code>ToxicLoopZDaemon</code>, <code>internal/</code> e <code>web/</code>),
+    além de estabelecer orientação clara e segura de Git aplicável a outros projetos.
+  </section>
+
+  <!-- SEÇÃO 1: GATILHOS DE USO -->
+  <div class="section-head">
+    <h2>1. Gatilhos de Uso (When to Use)</h2>
+    <span class="section-ref">§1.0 · Ativação da Skill</span>
+  </div>
+
+  <article class="item-card accent-blue">
+    <div class="item-head">
+      <h3 class="item-title">Cenários Obrigatórios de Ativação</h3>
+      <span class="route-pill">P2 · TRIGGER</span>
+    </div>
+    <ol>
+      <li>
+        <strong>Entregas e governança no ToxicLoopZ:</strong> planejamento, implementação, revisão técnica, deploy no Windows
+        ou geração de prompts para os componentes <code>ordd.exe</code>, <code>ord.exe</code>, <code>ToxicLoopZDaemon</code>,
+        <code>internal/</code> e <code>web/</code>.
+      </li>
+      <li>
+        <strong>Operações e dúvidas de Git:</strong> qualquer orientação ou execução envolvendo <code>branch</code>,
+        <code>commit</code>, <code>merge</code>, <code>push</code>, remoção de branches ou criação/publicação de tags.
+      </li>
+      <li>
+        <strong>Gestão de versões e releases:</strong> definição de números de versão, criação de tags SemVer ou transição
+        entre estágios <code>-alpha</code>, <code>-beta</code>, <code>-rc</code> e versão estável.
+      </li>
+    </ol>
+  </article>
+
+  <!-- SEÇÃO 2: REGRAS ARQUITETURAIS E DE SEGURANÇA -->
+  <div class="section-head">
+    <h2>2. Regras Arquiteturais e de Segurança (ADRs 01–09)</h2>
+    <span class="section-ref">§2.0 · Invariantes ToxicLoopZ</span>
+  </div>
+
+  <div class="callout callout-danger">
+    <h4 class="callout-title">Invariantes Críticas — ADR-03 (Isolamento de Processos) e ADR-05 (Auditoria Encadeada e Zero Segredos)</h4>
+    <ul>
+      <li>
+        <strong>ADR-03 — Proteção absoluta do servidor de jogo:</strong> operações no daemon (<code>ToxicLoopZDaemon</code> /
+        <code>ordd.exe</code>), fila do SteamCMD, criação/remoção de junctions NTFS ou alterações de configuração
+        <strong>nunca</strong> podem encerrar ou reiniciar processos <code>DayZServer_x64.exe</code> em execução.
+      </li>
+      <li>
+        <strong>ADR-05 — Zero vazamento de segredos:</strong> nenhum segredo (senhas, tokens, hashes, segredos TOTP,
+        credenciais Steam, <code>RConPassword</code> ou chaves DPAPI) pode vazar em logs, registros de auditoria
+        (<code>audit_logs</code>), frames WebSocket, diffs ou respostas JSON.
+      </li>
+    </ul>
+  </div>
+
+  <div class="callout callout-warn">
+    <h4 class="callout-title">Cuidados Operacionais — ADR-07 (Reuso, Rascunho e Escrita Atômica)</h4>
+    <ul>
+      <li>
+        Reutilizar obrigatoriamente os pacotes <code>internal/content</code> (<code>xmlpatch</code>, <code>jsonpatch</code>,
+        <code>diff</code>), <code>internal/backup</code> e <code>internal/audit</code> em vez de duplicar lógica de escrita ou auditoria.
+      </li>
+      <li>
+        Operar alterações da Central Economy no fluxo de rascunho (<code>draft</code>) antes de publicar em <code>mpmissions/</code>
+        via escrita atômica no Windows.
+      </li>
+      <li>
+        <strong>Proibições explícitas:</strong> nunca apagar <code>storage_1/data/types.bin</code> automaticamente; nunca expor
+        navegador de pastas do host na UI; nunca marcar erros de sintaxe XML/JSON (<code>syntax</code>) como alterações pendentes.
+      </li>
+    </ul>
+  </div>
+
+  <table class="ord-table">
+    <thead>
+      <tr>
+        <th style="width: 78px;">ADR</th>
+        <th style="width: 175px;">Domínio</th>
+        <th>Diretriz Obrigatória e Critério de Conformidade</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span class="id-pill">ADR-01</span></td>
+        <td><strong>Binário Único com UI Embutida</strong></td>
+        <td>
+          A SPA React/Vite é incorporada diretamente ao daemon Go. Sempre executar <code>npm --prefix web run build</code>
+          <strong>antes</strong> de compilar <code>go build -o .\ordd.exe .\cmd\ordd</code>.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-02</span></td>
+        <td><strong>Persistência Local em SQLite</strong></td>
+        <td>
+          Estado persistido em <code>ord.db</code> com migrações versionadas via <strong>Goose</strong> e queries tipadas
+          geradas por <code>sqlc</code>. Sempre executar <code>ordd.exe migrate up</code> antes de subir o daemon quando
+          houver nova migração.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-03</span></td>
+        <td><strong>Isolamento de Processos</strong></td>
+        <td>
+          Processos <code>DayZServer_x64.exe</code> são desacoplados do ciclo de vida do daemon e devem permanecer
+          intocados durante manutenções, atualizações do <code>ordd.exe</code>, SteamCMD ou ajustes de configuração.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-04</span></td>
+        <td><strong>Autenticação e MFA</strong></td>
+        <td>
+          Hashing de senhas com <strong>Argon2id</strong> e step-up <strong>TOTP</strong> obrigatório para ações críticas ou
+          destrutivas. Sessão web mantida exclusivamente em memória com cookie de refresh não persistente.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-05</span></td>
+        <td><strong>Auditoria Encadeada e Zero Segredos</strong></td>
+        <td>
+          Mutações administrativas gravam em <code>audit_logs</code> preservando a cadeia SHA-256 verificável por
+          <code>audit.Verify</code> e <code>ordd doctor</code>, com higienização estrita para impedir vazamento de segredos.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-06</span></td>
+        <td><strong>Console e WebSocket</strong></td>
+        <td>
+          Streams de console e eventos WebSocket devem redigir <strong>IPv4</strong>, <strong>IPv6</strong> e
+          <strong>GUIDs</strong> para perfis <code>Viewer</code> sem corromper timestamps ou formatação de log.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-07</span></td>
+        <td><strong>Central Economy e Escrita Atômica</strong></td>
+        <td>
+          Reuso de <code>internal/content</code>, fluxo <code>draft</code> pré-publicação e escrita atômica em
+          <code>mpmissions/</code>, protegendo <code>storage_1/data/types.bin</code> e bloqueando erros <code>syntax</code>.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-08</span></td>
+        <td><strong>Semântica de Erro e RBAC</strong></td>
+        <td>
+          Diferenciar estritamente <code>401</code>/<code>403</code> (autenticação/autorização), <code>409</code>/<code>412</code>
+          (conflito de revisão/lock) e <code>5xx</code>/erro de rede (indisponibilidade sem derrubar sessão). Garantir RBAC
+          somente leitura para <code>Viewer</code>.
+        </td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">ADR-09</span></td>
+        <td><strong>Portões de Qualidade Obrigatórios</strong></td>
+        <td>
+          Backend: <code>gofmt</code>, <code>go vet ./...</code>, <code>golangci-lint run ./...</code>,
+          <code>go test -race -count=1 ./...</code> (com <code>CGO_ENABLED=1</code> temporário no Windows),
+          <code>TestEveryRouteHasPolicy</code> e <code>audit.Verify</code>.<br />
+          Frontend: <code>npm --prefix web run typecheck</code>, <code>npm --prefix web run test</code> e
+          <code>npm --prefix web run build</code>.
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- SEÇÃO 3: ORIENTAÇÃO PASSO A PASSO DE GIT -->
+  <div class="section-head">
+    <h2>3. Orientação Passo a Passo de Git</h2>
+    <span class="section-ref">§3.0 · Fluxo Assistido</span>
+  </div>
+
+  <article class="item-card accent-blue">
+    <div class="item-head">
+      <h3 class="item-title">Etapa 1 — Explicar o Escopo Antes de Rodar</h3>
+      <span class="route-pill">P2 · GIT 01</span>
+    </div>
+    <p>
+      Antes de propor ou executar qualquer comando Git, informar explicitamente se o efeito ocorre apenas no
+      <strong>repositório local</strong> (ex.: <code>checkout</code>, <code>commit</code>, <code>tag</code>) ou também no
+      <strong>repositório remoto / GitHub</strong> (ex.: <code>push</code>, deleção de ref remota).
+    </p>
+  </article>
+
+  <article class="item-card accent-blue">
+    <div class="item-head">
+      <h3 class="item-title">Etapa 2 — Verificar Antes de Agir</h3>
+      <span class="route-pill">P2 · GIT 02</span>
+    </div>
+    <p>
+      Sempre inspecionar o estado atual com <code>git branch --show-current</code> e <code>git status</code> antes de criar
+      branches, commitar ou integrar código, declarando a <strong>saída esperada</strong> (branch correta e árvore limpa ou
+      apenas os arquivos previstos).
+    </p>
+  </article>
+
+  <article class="item-card accent-blue">
+    <div class="item-head">
+      <h3 class="item-title">Etapa 3 — Uma Branch Curta por Frente</h3>
+      <span class="route-pill">P2 · GIT 03</span>
+    </div>
+    <p>
+      Isolar cada entrega em uma branch curta criada a partir da <code>main</code> limpa, seguindo a convenção de prefixos:
+      <code>feat/&lt;nome&gt;</code> (nova funcionalidade), <code>fix/&lt;nome&gt;</code> (correção de defeito) ou
+      <code>chore/&lt;nome&gt;</code> (manutenção, build ou documentação).
+    </p>
+  </article>
+
+  <article class="item-card accent-blue">
+    <div class="item-head">
+      <h3 class="item-title">Etapa 4 — Proteger Contra Binários e Arquivos Indevidos</h3>
+      <span class="route-pill">P2 · GIT 04</span>
+    </div>
+    <p>
+      Fazer stage adicionando caminhos <strong>explicitamente</strong> (evitando <code>git add .</code> cego). Bloquear
+      qualquer inclusão acidental de binários compilados (<code>ordd.exe</code>, <code>ord.exe</code>), bancos locais
+      (<code>ord.db</code>) ou arquivos de segredo/credenciais.
+    </p>
+  </article>
+
+  <article class="item-card accent-blue">
+    <div class="item-head">
+      <h3 class="item-title">Etapa 5 — Integrar por Completo e Limpar</h3>
+      <span class="route-pill">P2 · GIT 05</span>
+    </div>
+    <p>
+      Integrar a frente inteira na <code>main</code> com <code>git checkout main</code> seguido de
+      <code>git merge --no-ff &lt;branch&gt;</code> (evitando <code>cherry-pick</code> parcial que fragmenta o histórico),
+      publicar com <code>git push origin main</code> e remover a branch local com <code>git branch -d &lt;branch&gt;</code>
+      — recorrendo a <code>-D</code> somente após conferir equivalência com <code>git cherry -v</code>.
+    </p>
+  </article>
+
+  <!-- SEÇÃO 4: VERSIONAMENTO SEMÂNTICO (SEMVER) -->
+  <div class="section-head">
+    <h2>4. Versionamento Semântico (SemVer)</h2>
+    <span class="section-ref">§4.0 · Releases &amp; Tags</span>
+  </div>
+
+  <div class="sub-head">4.1 Regras de Incremento Base (MAJOR.MINOR.PATCH)</div>
+  <table class="ord-table compact-table">
+    <thead>
+      <tr>
+        <th style="width: 140px;">Segmento</th>
+        <th style="width: 110px;">Formato</th>
+        <th>Quando Incrementar</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span class="id-pill">MAJOR</span></td>
+        <td><code>X.0.0</code></td>
+        <td>Mudanças incompatíveis (<em>breaking changes</em>) de API, CLI, schema ou contrato operacional.</td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">MINOR</span></td>
+        <td><code>0.X.0</code></td>
+        <td>Novas funcionalidades compatíveis retroativamente com instâncias e clientes existentes.</td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">PATCH</span></td>
+        <td><code>0.0.X</code></td>
+        <td>Correções de bugs, ajustes de segurança ou melhorias pontuais sem alteração de contrato.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="sub-head">4.2 Estágios de Pré-Lançamento e Promoção</div>
+  <table class="ord-table compact-table">
+    <thead>
+      <tr>
+        <th style="width: 120px;">Estágio</th>
+        <th style="width: 230px;">Exemplos de Versão</th>
+        <th style="width: 95px;">Fase</th>
+        <th>Objetivo e Critério de Promoção</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><span class="id-pill">-alpha</span></td>
+        <td><code>1.0.0-alpha</code>, <code>1.0.0-alpha.1</code>, <code>1.0.0-alpha.2</code></td>
+        <td><span class="badge badge-err">Interno</span></td>
+        <td>Teste interno e validação de funções iniciais em desenvolvimento ativo.</td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">-beta</span></td>
+        <td><code>1.0.0-beta</code>, <code>1.0.0-beta.1</code>, <code>1.0.0-beta.2</code></td>
+        <td><span class="badge badge-warn">Público</span></td>
+        <td>Teste público controlado e estabilização de fluxos completos.</td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">-rc</span></td>
+        <td><code>1.0.0-rc.1</code>, <code>1.0.0-rc.2</code></td>
+        <td><span class="badge badge-info">Candidato</span></td>
+        <td>Candidato a lançamento (<em>Release Candidate</em>); escopo congelado para validação final.</td>
+      </tr>
+      <tr>
+        <td><span class="id-pill">Estável</span></td>
+        <td><code>1.0.0</code></td>
+        <td><span class="badge badge-ok">Produção</span></td>
+        <td>Versão final de produção — remove integralmente o sufixo de pré-lançamento.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="sub-head">4.3 Comandos Padrão de Tag SemVer (PowerShell)</div>
+  <pre class="code-block"><code># 1. [LOCAL] Confirmar branch atual e árvore limpa antes de criar a tag
+git branch --show-current
+git status
+
+# 2. [LOCAL] Criar tag anotada SemVer na revisão validada
+git tag -a v1.0.0-alpha.1 -m "Release v1.0.0-alpha.1"
+
+# 3. [REMOTO / GitHub] Publicar a tag no repositório remoto
+git push origin v1.0.0-alpha.1
+
+# 4. [LOCAL] Conferir histórico recente e decoração da tag aplicada
+git log --oneline --decorate -n 3</code></pre>
+
+  <!-- SEÇÃO 5: GOTCHAS OPERACIONAIS -->
+  <div class="section-head">
+    <h2>5. Gotchas Operacionais</h2>
+    <span class="section-ref">§5.0 · Prevenção de Incidentes</span>
+  </div>
+
+  <article class="item-card accent-red">
+    <div class="item-head">
+      <h3 class="item-title">5.1 Queda Inesperada na Contagem de Testes</h3>
+      <span class="route-pill">P1 · GOTCHA 01</span>
+    </div>
+    <p>
+      Se o total de testes <strong>Vitest</strong> ou <strong>Go</strong> cair inesperadamente durante uma validação,
+      <strong>pare imediatamente</strong> e inspecione <code>git branch --show-current</code> e <code>git log</code> antes
+      de compilar <code>ordd.exe</code>. Quedas na contagem de testes são forte indicador de branch dessincronizada ou base
+      desatualizada em relação à <code>main</code>.
+    </p>
+  </article>
+
+  <article class="item-card accent-red">
+    <div class="item-head">
+      <h3 class="item-title">5.2 Deploy Seguro do Daemon no Windows</h3>
+      <span class="route-pill">P1 · GOTCHA 02</span>
+    </div>
+    <p>
+      Ao atualizar o binário instalado em <code>C:\Program Files\ToxicLoopZ\ordd.exe</code>, registrar obrigatoriamente
+      <code>Id</code> e <code>StartTime</code> de todos os processos <code>DayZServer_x64</code> <strong>antes</strong> e
+      <strong>depois</strong> de parar e iniciar o serviço <code>ToxicLoopZDaemon</code> (comprovando conformidade com a
+      <code>ADR-03</code>), e executar <code>ordd.exe doctor</code> ao final para validar saúde e cadeia de auditoria.
+    </p>
+  </article>
+
+  <article class="item-card accent-red">
+    <div class="item-head">
+      <h3 class="item-title">5.3 Seleção de Modelo e Esforço no Gravi</h3>
+      <span class="route-pill">P1 · GOTCHA 03</span>
+    </div>
+    <ul>
+      <li>
+        Informar explicitamente o modelo e o nível de esforço recomendados no título da etapa do prompt, acompanhados de uma
+        breve justificativa técnica:
+      </li>
+      <li>
+        <code>Gemini 4 Neon · High</code> — obrigatório para backend crítico, concorrência <code>-race</code>, segurança,
+        SQLite/migrações ou chamadas Win32.
+      </li>
+      <li>
+        <code>Gemini 4 Neon · Medium</code> — adequado para frontend determinístico, documentação técnica ou ajustes pontuais.
+      </li>
+      <li>
+        Quando a entrega cruzar ambas as frentes, dividir obrigatoriamente em <strong>Parte 1 (Backend · High)</strong> e
+        <strong>Parte 2 (Frontend · Medium)</strong>.
+      </li>
+    </ul>
+  </article>
+
+  <article class="item-card accent-red">
+    <div class="item-head">
+      <h3 class="item-title">5.4 Checklist Obrigatório em Prompts para Agentes Externos (ex.: Gravi)</h3>
+      <span class="route-pill">P1 · GOTCHA 04</span>
+    </div>
+    <p>
+      Todo prompt destinado a agentes externos deve incluir explicitamente: (1) <strong>branch esperada</strong>,
+      (2) <strong>modelo e nível de esforço recomendados</strong>, (3) restrições invioláveis das
+      <code>ADR-03</code>, <code>ADR-05</code> e <code>ADR-08</code>, (4) portões de qualidade da <code>ADR-09</code> e
+      (5) instrução expressa para <strong>não executar commit</strong> nem reiniciar <code>ToxicLoopZDaemon</code>
+      automaticamente.
+    </p>
+  </article>
+
+</body>
+</html>
