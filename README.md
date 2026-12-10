@@ -95,7 +95,7 @@ Remove-Item Env:CGO_ENABLED
 ````
 ## Créditos
 
-* **Idealização, Arquitetura e Desenvolvimento:** **OrdepRoinuj** — **Ord Modding**
+* **Idealização, Arquitetura e Desenvolvimento:** **OrdepRoinuj** — **Ord Modding**<img width="76" height="76" alt="logo_cabecalho" src="https://github.com/user-attachments/assets/e83f69c6-9eb7-4382-bfb8-9fdb69105140" />
 * **Ecossistema e Bibliotecas Open-Source:** construído sobre projetos da comunidade como [Go](https://go.dev/), [React](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), [Vite](https://vite.dev/), [SQLite](https://www.sqlite.org/), [sqlc](https://sqlc.dev/), [Goose](https://github.com/pressly/goose), [Leaflet](https://leafletjs.com/) e [coder/websocket](https://github.com/coder/websocket).
 * **Governança Clean-Room e Aviso de Marcas:**
   * O módulo de Central Economy foi desenvolvido do zero sob diretrizes *clean-room*, sem cópia de código, textos ou assets de ferramentas de terceiros.
