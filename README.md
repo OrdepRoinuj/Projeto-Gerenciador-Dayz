@@ -1,4 +1,5 @@
-# ToxicLoopZ
+<p align="center">
+<img width="600"   alt="ToxicLoopZ" src="https://github.com/user-attachments/assets/68241dd6-b071-47b5-b164-b2674f5d1f86" />
 
 **Gerenciador profissional de servidores DayZ para Windows — binário único em Go, interface web PWA embutida, isolamento de processos e editor completo da Central Economy.**
 
