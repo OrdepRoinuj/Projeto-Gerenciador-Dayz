@@ -52,7 +52,7 @@ code, .mono { font-family: var(--mono); }
 }
 .side-top { display: flex; flex-direction: column; gap: 18px; }
 .brand { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; }
-.brand img { width: 112px; height: 112px; object-fit: cover; object-position: center; border-radius: 50%; flex: none; }
+.brand img { width: 112px; height: 112px; object-fit: contain; object-position: center; background: transparent; filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.55)); flex: none; }
 .brand-lines { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 0; }
 .brand-name { font-family: var(--title); font-weight: 700; font-size: 22px; letter-spacing: 0.04em; text-transform: none; line-height: 1.15; }
 .brand-name span, .login-card h1 span { color: var(--red); }
