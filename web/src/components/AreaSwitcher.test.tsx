@@ -169,11 +169,13 @@ describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () 
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("T-45: renderiza logo OrdModding Dev Lab e preserva ToxicLoopZ sem 'DIE · Divisão ADM' (omite versao quando ausente)", () => {
+  it("T-45: renderiza logo oficial ORD Modding e preserva ToxicLoopZ sem 'DIE · Divisão ADM' (omite versao quando ausente)", () => {
     const { container, rerender } = render(<BrandLogo version="0.1.0" />);
 
-    const img = screen.getByAltText("ToxicLoopZ — OrdModding Dev Lab") as HTMLImageElement;
-    expect(img.getAttribute("src")).toContain("logo-ordmodding");
+    const img = screen.getByAltText("ToxicLoopZ — ORD Modding") as HTMLImageElement;
+    expect(img.getAttribute("src")).toContain("logo-ordmodding-256");
+    expect(img.getAttribute("width")).toBe("112");
+    expect(img.getAttribute("height")).toBe("112");
 
     const nameEl = container.querySelector(".brand-name");
     expect(nameEl?.textContent).toBe("ToxicLoopZ");
@@ -188,6 +190,17 @@ describe("AreaSwitcher, BrandLogo e Arquitetura Anti-Flicker (T-44 / T-45)", () 
     // Sem versao (ex.: tela de login): omite o badge de versao
     rerender(<BrandLogo />);
     expect(container.querySelector(".brand-version")).toBeNull();
+  });
+
+  it("renderiza variante compacta do BrandLogo com asset ORD Modding e dimensoes 44x44", () => {
+    const { container } = render(<BrandLogo version="1.0.0-alpha.1" compact />);
+    expect(container.querySelector(".brand.brand-compact")).not.toBeNull();
+
+    const img = screen.getByAltText("ToxicLoopZ — ORD Modding") as HTMLImageElement;
+    expect(img.getAttribute("src")).toContain("logo-ordmodding-256");
+    expect(img.getAttribute("width")).toBe("44");
+    expect(img.getAttribute("height")).toBe("44");
+    expect(screen.getByText("v1.0.0-alpha.1")).toBeTruthy();
   });
 
   it("T-45: dropdown exibe apenas as 2 areas, fecha com Esc (devolvendo foco) e clique fora", async () => {
