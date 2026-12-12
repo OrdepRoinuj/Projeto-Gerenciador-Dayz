@@ -1,102 +1,129 @@
 <p align="center">
-<img width="600"   alt="ToxicLoopZ" src="https://github.com/user-attachments/assets/68241dd6-b071-47b5-b164-b2674f5d1f86" />
+<img width="600" alt="ToxicLoopZ" src="https://github.com/user-attachments/assets/68241dd6-b071-47b5-b164-b2674f5d1f86" />
 
-**Gerenciador profissional de servidores DayZ para Windows — binário único em Go, interface web PWA embutida, isolamento de processos e editor completo da Central Economy.**
+**Professional DayZ server manager for Windows — a single Go binary, built-in PWA web interface, process isolation, and a comprehensive Central Economy editor.**
 
-![Versão](https://img.shields.io/badge/vers%C3%A3o-v1.0.0--alpha.4-b91c1c?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.0.0--alpha.4-b91c1c?style=flat-square)
 ![Go](https://img.shields.io/badge/Go-CGO__ENABLED%3D0-00ADD8?style=flat-square&logo=go&logoColor=white)
 ![React](https://img.shields.io/badge/React%20%2B%20TypeScript-Vite%20PWA-61DAFB?style=flat-square&logo=react&logoColor=black)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL%20%2B%20sqlc-003B57?style=flat-square&logo=sqlite&logoColor=white)
-![Plataforma](https://img.shields.io/badge/Windows-Service%20%7C%20NTFS-0078D6?style=flat-square&logo=windows&logoColor=white)
-![Licença](https://img.shields.io/badge/Licen%C3%A7a-Todos%20os%20direitos%20reservados-334155?style=flat-square)
+![Platform](https://img.shields.io/badge/Windows-Service%20%7C%20NTFS-0078D6?style=flat-square&logo=windows&logoColor=white)
+![License](https://img.shields.io/badge/License-All%20rights%20reserved-334155?style=flat-square)
 
 ---
 
-## Sobre o Projeto
+## About the Project
 
-O **ToxicLoopZ** é um sistema de gerenciamento operacional e de conteúdo para servidores dedicados de **DayZ** em ambientes Windows. Ele combina um serviço nativo (`ToxicLoopZDaemon` / `ordd.exe`), uma ferramenta de linha de comando (`ord.exe`) e um painel web responsivo embutido diretamente no executável — sem exigir servidores web externos ou bancos de dados adicionais.
+**ToxicLoopZ** is an operational management system for... ...content for **DayZ** dedicated servers in Windows environments. It combines a native service (`ToxicLoopZDaemon` / `ordd.exe`), a command-line tool (`ord.exe`), and a responsive web dashboard built directly into the executable—requiring no external web servers or additional databases.
 
-Projetado com foco em **estabilidade de produção, segurança operacional e baixo consumo de recursos**, o ToxicLoopZ garante que atualizações, reinícios do daemon, operações na fila do SteamCMD ou edições de configuração nunca derrubem instâncias `DayZServer_x64.exe` em execução.
-
----
-
-## Principais Funcionalidades
-
-### Operação e Ciclo de Vida de Instâncias
-* **Isolamento estrito de processos:** parar, atualizar ou reiniciar o serviço `ToxicLoopZDaemon` (`restart-self`) mantém todos os processos `DayZServer_x64.exe` ativos online.
-* **Controle assíncrono e resiliente:** operações de `start`, `stop` e `restart` executam via fila de jobs (`202 Accepted`), com suporte a `PRESHUTDOWN` do Windows (preservando `desired_state` no reboot do host) e prazo duro de encerramento do daemon para evitar travamentos em `STOP_PENDING`.
-* **Monitoramento e RCon em tempo real:** broker BattlEye RCon persistente, sondas A2S/liveness, console e stream de logs (`RPT`/`ADM`) via WebSocket e HTTP (`follow=1`), além de alertas via Discord.
-* **Configuração segura de instâncias:** edição atômica de `configs/serverDZ.cfg`, seleção exclusiva e protegida do diretório de missão (`mpmissions`), backups agendados em streaming com verificação SHA-256, wipes reversíveis e assistente de migração do Omega Manager.
-* **Diagnóstico integrado (`ordd doctor`):** verifica chave mestra (DPAPI), migrações SQLite, integridade da cadeia de auditoria, SteamCMD, ACLs, disco, subsistemas, *junctions* NTFS e conflitos em `messages.xml`.
-
-### Gestão de Mods, Depósito e SteamCMD
-* **Depósito versionado com *junctions* NTFS:** gerenciamento centralizado de mods do Steam Workshop e mods locais com links `@<NomeDoMod>`, reconstrução sob demanda (**Recriar Links** / `ord instance relink`) e remoção individual ou em massa com proteção contra exclusão em instâncias ativas.
-* **Fila SteamCMD e reparo seguro:** downloads em lote, modo **Reparar** (`validate`) com publicação imutável sob trava do supervisor, console de acompanhamento em tempo real e pré-checagens na UI antes de aplicar atualizações (status da fila SteamCMD, saúde RCon e espaço livre em disco).
-* **Importação controlada de mods locais:** restrita exclusivamente a subdiretórios validados dentro de `<ORD_DATA_DIR>\imports\`, com proteção contra *path traversal* e *symlinks* externos.
-
-### Editor Completo da Central Economy (CE)
-* **Fluxo seguro em rascunho (*draft*):** todas as edições ocorrem em rascunho isolado e só chegam a `mpmissions/` na publicação, com validação prévia, diff unificado, backup versionado e escrita atômica — sem nunca apagar `storage_1/data/types.bin` automaticamente.
-* **Saúde da Economia em *streaming*:** cruza `types.xml`, `mapgroupproto.xml`, `mapgrouppos.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgrandompresets.xml` e `areaflags.map` (leitura binária via `io.ReaderAt`) mantendo baixo consumo de memória, detectando loot morto, sobrecarga e raridade efetiva.
-* **Ferramentas estruturadas de CE:** Validador interativo com autofix (`xmlpatch` preservando formatação e comentários byte a byte) e marcação de pendentes, Definições (`cfglimitsdefinition*.xml`) com *Find usages*, gestão de `cfgeconomycore.xml` + **Type Splitter**, Clima (`cfgweather.xml`), Configs da Missão, Loadouts, Spawns e Territórios sobre mapa interativo (`Leaflet CRS.Simple`).
-
-### Segurança, RBAC, Auditoria e Acesso Remoto (PWA)
-* **Autenticação e MFA:** senhas protegidas com **Argon2id**, autenticação em dois fatores (**TOTP**) obrigatória para ações críticas/destrutivas e sessões web mantidas apenas em memória (expiram ao fechar o navegador ou reiniciar o daemon).
-* **RBAC granular:** papéis `Viewer`, `Moderator`, `Admin` e `Owner` com escopo global e por instância, filtro de visibilidade de jobs e redação automática de IPv4, IPv6 e GUIDs para `Viewer` no console WebSocket e nos logs REST.
-* **Auditoria à prova de adulteração:** tabela `audit_logs` encadeada e assinada com **HMAC-SHA256** (chave derivada da `master_key` via HKDF), validada por `audit.Verify` e `ordd doctor`, com política estrita de zero vazamento de segredos.
-* **Endurecimento de host e rede:** variáveis `ORD_*` filtradas do ambiente de processos filhos, credenciais Steam enviadas apenas via `stdin`, suporte nativo a **Cloudflare Tunnel** (`ORD_TRUSTED_PROXY=cloudflare`) + **Cloudflare Access**, timeouts HTTP e limites concorrentes para WebSockets, `follow=1` e uploads em streaming.
-* **PWA instalável:** interface *Tactical Dark & Crimson* otimizada para desktop e dispositivos móveis (Android/iOS), com Service Worker que faz cache apenas de assets estáticos (nunca de rotas de API ou tokens).
+Designed with a focus on **production stability, operational security, and low resource consumption**, ToxicLoopZ ensures that updates, daemon restarts, SteamCMD queue operations, or configuration edits never take down running `DayZServer_x64.exe` instances.
 
 ---
 
-## Arquitetura e Stack
+## Key Features
 
-| Componente | Tecnologia / Implementação |
-| :--- | :--- |
-| **Daemon e CLI** | Go (`ordd.exe`, `ord.exe`, build puro `CGO_ENABLED=0`) |
-| **Interface Web** | React, TypeScript, Vite, Leaflet (`web/dist` embutido em `ordd.exe`) |
-| **Persistência** | SQLite em modo WAL (`synchronous=FULL`, migrações Goose, queries `sqlc`) |
-| **Serviço Windows** | Windows SCM (`ToxicLoopZDaemon`), DPAPI, ACLs NTFS e *junctions* |
-| **Segurança** | Argon2id, TOTP (RFC 6238), HMAC-SHA256 (HKDF), RBAC por rota |
+### Instance Operation and Lifecycle
+* **Strict process isolation:** Stopping, updating, or restarting the `ToxicLoopZDaemon` service (`restart-self`) keeps all `DayZServer_x64.exe` processes active and online.
+* **Asynchronous and resilient control:** `start`, `stop`, and `restart` operations are handled via a job queue (`202 Accepted`), with support for Windows `PRESHUTDOWN` (preserving the `desired_state` across host reboots) and a hard-timeout mechanism for the daemon to prevent it from getting stuck in a `STOP_PENDING` state.
+* **Real-time monitoring and RCon:** Includes a persistent BattlEye RCon broker, A2S/liveness probes, console access, and log streaming (`RPT`/`ADM`) via WebSocket and HTTP (`follow=1`), as well as Discord alerts.
+* **Secure instance configuration:** Atomic editing of `configs/serverDZ.cfg`, protected and exclusive selection of the mission directory (`mpmissions`), scheduled streaming backups with SHA-256 verification, reversible wipes, and an Omega Manager migration assistant. * **Integrated diagnostics (`ordd doctor`):** checks the master key (DPAPI), SQLite migrations, audit trail integrity, SteamCMD, ACLs, disk status, subsystems, NTFS junctions, and conflicts within `messages.xml`.
+
+### Mod Management, Repository, and SteamCMD
+* **Versioned repository using NTFS junctions:** centralized management of Steam Workshop and local mods via `@<ModName>` links; on-demand reconstruction (**Recreate Links** / `ord instance relink`); and individual or bulk removal, with safeguards against deletion while instances are active.
+* **SteamCMD queue and safe repair:** batch downloads, a **Repair** (`validate`) mode with immutable publishing under supervisor lock, real-time console monitoring, and UI-based pre-checks before applying updates (SteamCMD queue status, RCon health, and available disk space).
+* **Controlled import of local mods:** restricted exclusively to validated subdirectories within `<ORD_DATA_DIR>\imports\`, with protection against path traversal and external symlinks.
+
+### Comprehensive Central Economy (CE) Editor
+* **Secure draft-based workflow:** all edits occur within an isolated draft and are only deployed to `mpmissions/` upon publication. This includes pre-validation, unified diffs, versioned backups, and atomic write operations—ensuring that `storage_1/data/types.bin` is never automatically deleted. * **Streaming Economy Health:** Cross-references `types.xml`, `mapgroupproto.xml`, `mapgrouppos.xml`, `events.xml`, `cfgspawnabletypes.xml`, `cfgrandompresets.xml`, and `areaflags.map` (using binary reading via `io.ReaderAt`) while maintaining low memory usage; detects "dead" loot, over-saturation, and effective rarity.
+* **Structured CE (Central Economy) Tools:** Interactive validator with auto-fix capabilities (using `xmlpatch` to preserve formatting and comments byte-for-byte) and a "pending tasks" flag system. Includes definitions (`cfglimitsdefinition*.xml`) with "Find Usages" functionality, management of `cfgeconomycore.xml` (plus a **Type Splitter**), weather configuration (`cfgweather.xml`), mission configs, loadouts, spawn points, and territories—all visualized on an interactive map (`Leaflet CRS.Simple`).
+
+### Security, RBAC, Auditing, and Remote Access (PWA)
+* **Authentication and MFA:** Passwords are secured using **Argon2id**; two-factor authentication (**TOTP**) is mandatory for critical or destructive actions. Web sessions are stored exclusively in memory (expiring upon closure).
+---
+
+## How It Works
+
+```mermaid
+flowchart TB
+    subgraph CLIENTS["Access & Clients"]
+        WEB["Web Dashboard (HTTPS)<br/>React/Vite embedded · Cloudflare Tunnel & Access"]
+        CLI["Admin CLI (ord.exe)<br/>Named Pipe · Instance, config & mission commands"]
+        REC["Local Recovery (ordd auth)<br/>user-list · reset-password · reset-totp · ordd doctor"]
+        DISC["Discord Webhooks<br/>Operational alerts & daily audit chain anchor"]
+    end
+
+    subgraph GW["Security & Gateway (internal/api)"]
+        AUTH["Auth & MFA (ADR-04)<br/>Argon2id · TOTP 6-digit · Session cookie revoked on boot"]
+        RBAC["RBAC & Error Semantics<br/>Owner / Admin / Viewer · Strict 401/403 vs 409 vs 5xx"]
+        WS["WebSocket Brokers<br/>Live RCon/Logs & SteamCMD console · IP & GUID redaction"]
+    end
+
+    subgraph CORE["Daemon Core (ordd.exe · ToxicLoopZDaemon)"]
+        SUP["Instance Supervisor<br/>Readiness, A2S/RCon liveness, crash loop & restart-self"]
+        CE["Central Economy Engine<br/>Draft -> Validate -> Diff -> Backup -> Atomic Publish"]
+        MOD["SteamCMD & Mod Depot<br/>Job queue, versioned depot & NTFS junctions"]
+        BKP["Backup & Maintenance<br/>Scheduled ZIP + SHA-256 backups, wipes & depot GC"]
+    end
+
+    subgraph HOSTS["Isolated Game Hosts (ADR-03)"]
+        DAYZ["DayZServer_x64.exe<br/>Isolated OS processes · Stays online during daemon restarts"]
+        RCON["BattlEye RCon & Steam A2S<br/>Persistent RCon broker & server health probes"]
+        MISS["mpmissions/ & configs/<br/>Atomic serverDZ.cfg, types.xml & cfgeconomycore.xml"]
+    end
+
+    subgraph STORE["Local Storage & Audit (C:\\ToxicLoopZ)"]
+        DB["SQLite WAL (ord.db) & Hash-Chained Audit<br/>Goose + sqlc · InstanceLocks · audit_logs (audit.Verify)<br/>Zero secret leakage (ADR-05)"]
+    end
+
+    WEB & CLI & REC -- "HTTPS / WS / Named Pipe" --> GW
+    GW -- "RBAC & MFA checked" --> CORE
+    SUP & RCON -. "Isolated control (no crash on restart)" .-> DAYZ
+    CORE -- "Isolated control & health probes" --> HOSTS
+    CE & MOD -- "Atomic patch & NTFS junctions" --> MISS
+    CORE <--> DB
+    CORE -- "Alert payloads & audit anchor" --> DISC
+
+    classDef client fill:#26262c,stroke:#5a5a64,color:#ececf1,stroke-width:1.5px;
+    classDef gw fill:#30291a,stroke:#e0b341,color:#ececf1,stroke-width:1.5px;
+    classDef core fill:#1e2f23,stroke:#4caf50,color:#ececf1,stroke-width:1.5px;
+    classDef host fill:#331e1e,stroke:#e05252,color:#ececf1,stroke-width:1.5px;
+    classDef store fill:#1c2536,stroke:#4b7bec,color:#ececf1,stroke-width:1.5px;
+
+    class WEB,CLI,REC,DISC client;
+    class AUTH,RBAC,WS gw;
+    class SUP,CE,MOD,BKP core;
+    class DAYZ,RCON,MISS host;
+    class DB store;
+```
 
 ---
 
-## Documentação
+## Compilation and Verification (Development)
 
-A documentação completa de operação, arquitetura e manutenção está organizada no repositório:
-
-* **[Manual do Administrador](docs/ADMIN_MANUAL.md)** — instalação, operação diária, papéis RBAC, pré-checagens, importação de mods locais, `ordd doctor`, Cloudflare Tunnel e *troubleshooting*.
-* **[Manual Técnico](docs/TECHNICAL_MANUAL.md)** — arquitetura detalhada, ADRs (ADR-01 a ADR-09), esquema de migrações, invariantes de segurança/concorrência, leitor binário `areaflags.map` e portões de qualidade.
-* **[Mapa do Repositório](REPO_MAP.md)** — índice de pacotes Go (`cmd/`, `internal/`) e módulos do frontend (`web/src/`).
-* **[Status e Handoff](HANDOFF.md)** — histórico consolidado de entregas, validações e estado atual da release.
-
----
-
-## Compilação e Verificação (Desenvolvimento)
-
-**Requisitos:** Go 1.24+, Node.js 20+, `golangci-lint`, `sqlc` e ambiente Windows (com `gcc` via WinLibs para execução do detector `-race`).
+**Requirements:** Go 1.24+, Node.js 20+, `golangci-lint`, `sqlc`, and a Windows environment (with `gcc` via WinLibs for running the `-race` detector).
 
 ```powershell
-# 1. Build e testes do frontend (gera web/dist embutido no ordd.exe)
+# 1. Frontend build and tests (generates web/dist, which is embedded into ordd.exe)
 npm --prefix web run typecheck
 npm --prefix web run test
 npm --prefix web run build
 
-# 2. Análise estática e testes Go com detector de concorrência
+# 2. Static analysis and Go tests with the race detector enabled
 go vet ./...
 golangci-lint run ./...
 $env:CGO_ENABLED="1"; go test -race -count=1 ./...; Remove-Item Env:CGO_ENABLED
 
-# 3. Compilação dos binários finais (Go puro)
+# 3. Compiling the final binaries (pure Go)
 $tag = "v1.0.0-alpha.4"
 $env:CGO_ENABLED="0"
 go build -ldflags "-X main.version=$tag" -o .\bin\ordd.exe .\cmd\ordd
 go build -ldflags "-X main.version=$tag" -o .\bin\ord.exe .\cmd\ord
 Remove-Item Env:CGO_ENABLED
 ````
-## Créditos
+## Credits
 
-* **Idealização, Arquitetura e Desenvolvimento:** **OrdepRoinuj** — **Ord Modding**<img width="76" height="76" alt="logo_cabecalho" src="https://github.com/user-attachments/assets/e83f69c6-9eb7-4382-bfb8-9fdb69105140" />
-* **Ecossistema e Bibliotecas Open-Source:** construído sobre projetos da comunidade como [Go](https://go.dev/), [React](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), [Vite](https://vite.dev/), [SQLite](https://www.sqlite.org/), [sqlc](https://sqlc.dev/), [Goose](https://github.com/pressly/goose), [Leaflet](https://leafletjs.com/) e [coder/websocket](https://github.com/coder/websocket).
-* **Governança Clean-Room e Aviso de Marcas:**
-  * O módulo de Central Economy foi desenvolvido do zero sob diretrizes *clean-room*, sem cópia de código, textos ou assets de ferramentas de terceiros.
-  * **DayZ®** e **Bohemia Interactive®** são marcas registradas da Bohemia Interactive a.s. **Steam®** e **SteamCMD** são marcas registradas da Valve Corporation. O **ToxicLoopZ** é um projeto independente e não possui afiliação, patrocínio ou endosso oficial da Bohemia Interactive ou da Valve Corporation.
+* **Conception, Architecture, and Development:** **OrdepRoinuj** — **Ord Modding**<img width="76" height="76" alt="logo_cabecalho" src="https://github.com/user-attachments/assets/e83f69c6-9eb7-4382-bfb8-9fdb69105140" />
+* **Open-Source Ecosystem and Libraries:** Built upon community projects such as [Go](https://go.dev/), [React](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), [Vite](https://vite.dev/), [SQLite](https://www.sqlite.org/), [sqlc](https://sqlc.dev/), [Goose](https://github.com/pressly/goose), [Leaflet](https://leafletjs.com/), and [coder/websocket](https://github.com/coder/websocket).
+* **Clean-Room Governance and Trademark Notice:**
+* The Central Economy module was developed from scratch following *clean-room* guidelines, with no copying of code, text, or assets from third-party tools. 
+* **DayZ®** and **Bohemia Interactive®** are registered trademarks of Bohemia Interactive a.s. **Steam®** and **SteamCMD** are registered trademarks of Valve Corporation. **ToxicLoopZ** is an independent project and has no affiliation with, sponsorship from, or official endorsement by Bohemia Interactive or Valve Corporation.
